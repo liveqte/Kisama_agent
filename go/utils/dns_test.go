@@ -1,6 +1,6 @@
 package utils
 
-// 内置加密 DNS (DoH, docs/API.MD 第十八节) 单元测试。
+// 内置加密 DNS (DoH, docs/API.MD 3.5) 单元测试。
 // 全部 mock 网络层 (dnsQueryFn 注入 / httptest 本地服务器), 不依赖外网。
 
 import (

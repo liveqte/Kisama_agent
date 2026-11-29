@@ -12,7 +12,7 @@ import (
 	"github.com/liveqte/kisama_agent/go/utils"
 )
 
-// BaseInfo 分级缓存 (docs/API.MD 第十六节):
+// BaseInfo 分级缓存 (docs/API.MD 4.4):
 //
 //	P     = 进程级静态, 只探测一次, 轮换/TTL 均不清空;
 //	local = disk/mem/swap, 30s TTL;
@@ -53,7 +53,7 @@ var (
 )
 
 // taskStoreEnabledFn returns whether encrypted task persistence is enabled
-// (docs/API.MD 十三). It is a variable so offline tests can replace it.
+// (docs/API.MD 7.1). It is a variable so offline tests can replace it.
 // InitTaskManager runs during router construction (kisama/service.go newRouter),
 // before any HTTP request, so the value is settled ahead of the first baseinfo.
 var taskStoreEnabledFn = func() bool {
@@ -61,9 +61,9 @@ var taskStoreEnabledFn = func() bool {
 }
 
 // appendConfigMarks appends the config-derived marks after the host-probed ones
-// (kstore/kmode1/kmode2, docs/API.MD 15.8-15.10). These reflect the agent's own
+// (kstore/kmode1/kmode2, docs/API.MD 4.3.8-4.3.10). These reflect the agent's own
 // startup configuration, not host capabilities, and apply on every platform.
-// Go does not implement KMODE (docs/API.MD 九), so only kstore can ever hit.
+// Go does not implement KMODE (docs/API.MD 3.3), so only kstore can ever hit.
 func appendConfigMarks(marks []string, storeEnabled bool) []string {
 	if storeEnabled {
 		marks = append(marks, "kstore")
@@ -93,7 +93,7 @@ var (
 
 // InvalidateSecretCaches 密钥轮换后仅失效 status 缓存。
 // baseinfo 的 P/T 快照不含任何凭证, 轮换只替换响应阶段装配的 session_key/noise_key,
-// 因此不得清空系统快照, 也不得触发任何重探 (docs/API.MD 16.4 第 4 条)。
+// 因此不得清空系统快照, 也不得触发任何重探 (docs/API.MD 4.4.3 第 4 条)。
 func InvalidateSecretCaches() {
 	statusMu.Lock()
 	statusCacheTime = 0
@@ -117,7 +117,7 @@ func getBaseInfoP() baseInfoPFields {
 	if baseInfoP.Marks == nil {
 		baseInfoP.Marks = []string{}
 	}
-	// 配置类标记 (docs/API.MD 15.8-15.10): 追加在主机探测标记末尾, 进程内恒定, 进 P 快照无时效问题.
+	// 配置类标记 (docs/API.MD 4.3.8-4.3.10): 追加在主机探测标记末尾, 进程内恒定, 进 P 快照无时效问题.
 	baseInfoP.Marks = appendConfigMarks(baseInfoP.Marks, taskStoreEnabledFn())
 	// P 级失败也只写兜底值并置 ready, 进程内不再重试.
 	baseInfoPReady = true

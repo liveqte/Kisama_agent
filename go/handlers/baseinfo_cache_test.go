@@ -197,7 +197,7 @@ func TestBaseInfoResponseJSONHasMarksArray(t *testing.T) {
 	_ = local
 }
 
-// ---------- 配置类 marks: kstore (docs/API.MD 15.8; go 未实现 KMODE, 无 kmode 标记) ----------
+// ---------- 配置类 marks: kstore (docs/API.MD 4.3.8; go 未实现 KMODE, 无 kmode 标记) ----------
 
 func TestAppendConfigMarks(t *testing.T) {
 	got := appendConfigMarks([]string{}, false)

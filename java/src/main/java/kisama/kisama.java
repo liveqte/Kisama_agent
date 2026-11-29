@@ -61,9 +61,9 @@ public class kisama {
     private final String KPATH;
     private final String KNAME;
     private final String KNAME_KEY;
-    // KMODE=3 kisama-hub 中继 (docs/API.MD 十九): KHUB=hub 基址 (ws/wss 由 scheme 推导),
+    // KMODE=3 kisama-hub 中继 (docs/API.MD 十二): KHUB=hub 基址 (ws/wss 由 scheme 推导),
     // KHUB_PORTS=HUB 组反代白名单 env 下限 (逗号分隔, 缺省空=禁用; 非法条目忽略),
-    // KPROXY_PORTS=本地组反代白名单 env 下限 (0.6.7 续批六分组口径), 两组互不影响 (docs/API.MD 20.2);
+    // KPROXY_PORTS=本地组反代白名单 env 下限 (0.6.7 续批六分组口径), 两组互不影响 (docs/API.MD 11.2.2);
     // 行为参数 env 可调 (KISAMA_HUB_*), 存毫秒便于统一比较; 不进烘焙构造 (决策: 避免插件仓同步负担)
     private final String KHUB;
     // KHUB_PUBLIC_URL=hub 对面板/客户端暴露的公网基址覆盖值 (可选, 0.6.6 续批二): 注册时经
@@ -71,6 +71,10 @@ public class kisama {
     //（直连为配置基址，别名为本轮解析出的真实基址），本变量用于内网 KHUB 等派生值 ≠ 公网地址的部署
     // 非法值告警并回退本轮实际 Hub 基址（hubPublicUrlError 判定）
     private final String KHUB_PUBLIC_URL;
+    // KHUB_GROUP=节点分组 (可选, 0.6.10 起): 注册时经 group 字段上报, hub /sub 可按组过滤订阅
+    //（docs/API.MD 12.2/12.3）; 空缺省=根组（无组, 行为与不配置完全一致）; 与 11.2.8 反代白名单
+    // 分组无关; 非法值在 HubTunnelManager 构造时告警回退根组, 不阻断注册（hubGroupError 判定）
+    private final String KHUB_GROUP;
     private final java.util.Set<Integer> KHUB_PORTS;
     private final java.util.Set<Integer> KPROXY_PORTS;
     private final long KISAMA_HUB_RETRY_BASE_MS;
@@ -133,7 +137,7 @@ public class kisama {
             rand.nextBytes(sk);
             this.SESSION_KEY = sk;
             // status 有缓存且含动态数据, 必须同步失效; baseinfo 的 P/T 系统快照不含凭证,
-            // 轮换只换响应阶段装配的凭证, 不再清空 (docs/API.MD 16.4 第 4 条)
+            // 轮换只换响应阶段装配的凭证, 不再清空 (docs/API.MD 4.4.3 第 4 条)
             synchronized (statusCacheLock) { statusCache = null; lastStatusCacheTime = 0; }
             log("[SECURITY] 🔄 临时密钥过期, 已轮换 SESSION_KEY 与控制端 Noise 密钥对 (合法控制端需重新认证获取 baseinfo 新密钥)");
         } catch (Exception e) {
@@ -143,7 +147,7 @@ public class kisama {
 
     private final TempKeyManager tempKeyManager = new TempKeyManager();
     private final ArgoTunnelManager argoTunnelManager = new ArgoTunnelManager();
-    // KMODE=3 hub 注册表 (0.6.6 续批, docs/API.MD 19.10): KMODE=3 静态项 (source=startup) 与
+    // KMODE=3 hub 注册表 (0.6.6 续批, docs/API.MD 端点 12.10): KMODE=3 静态项 (source=startup) 与
     // POST /api/hub 动态项 (source=dynamic, 持久化 kstore data.hubregs) 共存, kname 唯一键
     private final HubTunnelRegistrar hubRegistrar = new HubTunnelRegistrar();
     // KMODE=3 静态注册成功的 kname (GET /api/hub 的 tunnel 兼容字段指向该实例; 0.6.6 消费方语义)
@@ -157,7 +161,7 @@ public class kisama {
     // 🔧 0.5.6 cron 修复: 记录上次 tick 所在分钟, 防止 30s 间隔在同一分钟内触发两次执行
     private volatile String lastCronTickMinute = "";
 
-    // ==================== 任务持久化 (0.5.7, docs/API.MD 十三) ====================
+    // ==================== 任务持久化 (0.5.7, docs/API.MD 7.1) ====================
     // - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
     //   持久化关闭 (fail-closed, 绝不明文落盘)
     // - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc
@@ -236,15 +240,17 @@ public class kisama {
         return merged;
     }
 
-    private static final int TEMPKEY_DEFAULT_TTL_HOURS = Integer.parseInt(DOTENV.getOrDefault("TEMPKEY_TTL", "24"));
-    private static final int TEMPKEY_MAX_TTL_HOURS = Integer.parseInt(DOTENV.getOrDefault("TEMPKEY_MAX_TTL", "168"));
-    // 🔐 0.6.1 M10 下载加密契约 (docs/API.MD 下载加密小节): x-dl-enc:1 且文件 ≤ 此值(字节)时,
+    // 0.6.9: 默认/上限 24→8760 小时 (365 天, docs/API.MD 端点 25); 幂等/ttl 变更轮换语义不变。
+    // 不进烘焙构造 (决策: 凭证期限属运行期安全调优, 宿主无构建期固定需求, 仿 KISAMA_HUB_* 行为参数口径)
+    private static final int TEMPKEY_DEFAULT_TTL_HOURS = Integer.parseInt(DOTENV.getOrDefault("TEMPKEY_TTL", "8760"));
+    private static final int TEMPKEY_MAX_TTL_HOURS = Integer.parseInt(DOTENV.getOrDefault("TEMPKEY_MAX_TTL", "8760"));
+    // 🔐 0.6.1 M10 下载加密契约 (docs/API.MD 端点 9 下载加密契约): x-dl-enc:1 且文件 ≤ 此值(字节)时,
     // /api/file/download 响应走 0.5.6 AES-256-GCM(session_key) 容器并盖 X-Encrypted: true;
     // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与
     // 整读内存的代价。0 = 关闭加密 (恒明文)。
     private static final long DOWNLOAD_ENCRYPT_MAX = Long.parseLong(DOTENV.getOrDefault("DOWNLOAD_ENCRYPT_MAX", "4194304"));
-    private static final String AGENT_VERSION = "0.6.9-java";
-    // 内置加密 DNS (DoH, docs/API.MD 第十八节): off=系统解析 (默认, 零行为变化);
+    private static final String AGENT_VERSION = "0.7.0-java";
+    // 内置加密 DNS (DoH, docs/API.MD 3.5): off=系统解析 (默认, 零行为变化);
     // on=全部出站域名解析走 DoH JSON API 防污染。KISAMA_DOH_SERVERS 逗号分隔自定义链,
     // 缺省 阿里 223.5.5.5 → Cloudflare 1.1.1.1 → Google 8.8.8.8
     private static final String DNS_MODE = DOTENV.getOrDefault("KISAMA_DNS", "off").trim().toLowerCase();
@@ -256,7 +262,7 @@ public class kisama {
             "https://8.8.8.8/resolve"         // Google DoH
     };
 
-    // baseinfo 三组快照 (docs/API.MD 十六): P 级进程内只建一次; T-local 30s; T-net 3600s.
+    // baseinfo 三组快照 (docs/API.MD 4.4): P 级进程内只建一次; T-local 30s; T-net 3600s.
     // 快照只含系统字段, 凭证在路由层按请求装配, 轮换不再清空
     private Map<String, Object> baseInfoPSnapshot = null;
     private Map<String, Object> baseInfoLocalSnapshot = null;
@@ -292,9 +298,10 @@ public class kisama {
         this.KNAME_KEY = knameKey.isEmpty() ? kname : knameKey;
         // 域名文件路径, 缺省 $HOME/domain.txt, 支持 $HOME / ~ 前缀
         this.KPATH = DOTENV.getOrDefault("KPATH", "");
-        // KMODE=3 kisama-hub 中继 (docs/API.MD 十九): 纯 DOTENV 解析 (无参/独立运行无烘焙通道)
+        // KMODE=3 kisama-hub 中继 (docs/API.MD 十二): 纯 DOTENV 解析 (无参/独立运行无烘焙通道)
         this.KHUB = normalizeHubUrl(DOTENV.get("KHUB"));
         this.KHUB_PUBLIC_URL = trimHubUrl(DOTENV.get("KHUB_PUBLIC_URL"));
+        this.KHUB_GROUP = normalizeHubGroup(DOTENV.get("KHUB_GROUP"));
         this.KHUB_PORTS = parseHubPorts(DOTENV.get("KHUB_PORTS"));
         this.KPROXY_PORTS = parseHubPorts(DOTENV.get("KPROXY_PORTS"));
         this.KISAMA_HUB_RETRY_BASE_MS = parseHubSecondsMs(DOTENV.get("KISAMA_HUB_RETRY_BASE_SECONDS"), 2000L);
@@ -364,10 +371,11 @@ public class kisama {
         this.KNAME = kname2;
         this.KNAME_KEY = knameKey2.isEmpty() ? kname2 : knameKey2;
         this.KPATH = resolveSetting("KPATH", bakedKpath, "");
-        // KMODE=3 kisama-hub 中继 (docs/API.MD 十九): resolveSetting 统一优先级 (真实 env > .env > 位置烘焙实参 > 烘焙设置 Map > 内置缺省);
+        // KMODE=3 kisama-hub 中继 (docs/API.MD 十二): resolveSetting 统一优先级 (真实 env > .env > 位置烘焙实参 > 烘焙设置 Map > 内置缺省);
         // 0.6.8 起 Owner 拍板: KHUB 家族经烘焙设置 Map 通道纳入烘焙 (原"不进烘焙构造"决策撤销), 位置实参保持 null
         this.KHUB = normalizeHubUrl(resolveSetting("KHUB", null, ""));
         this.KHUB_PUBLIC_URL = trimHubUrl(resolveSetting("KHUB_PUBLIC_URL", null, ""));
+        this.KHUB_GROUP = normalizeHubGroup(resolveSetting("KHUB_GROUP", null, ""));
         this.KHUB_PORTS = parseHubPorts(resolveSetting("KHUB_PORTS", null, ""));
         this.KPROXY_PORTS = parseHubPorts(resolveSetting("KPROXY_PORTS", null, ""));
         this.KISAMA_HUB_RETRY_BASE_MS = parseHubSecondsMs(resolveSetting("KISAMA_HUB_RETRY_BASE_SECONDS", null, ""), 2000L);
@@ -492,7 +500,7 @@ public class kisama {
         }
 
         webSocket("/api/ws/*", new KisamaWebSocketHandler(this));
-        // 📡 本地端口反代 WS 透传 (0.6.7, docs/API.MD 20.6): 白名单唯一门禁, 匿名放行
+        // 📡 本地端口反代 WS 透传 (0.6.7, docs/API.MD 11.2.6): 白名单唯一门禁, 匿名放行
         webSocket("/api/proxyws/*", new ProxyWebSocketHandler(this));
         port(this.PORT);
         ipAddress(this.HOST);
@@ -502,7 +510,7 @@ public class kisama {
 
         initCrypto();
 
-        // 💾 任务持久化恢复 (0.5.7, docs/API.MD 十三): 离线自治
+        // 💾 任务持久化恢复 (0.5.7, docs/API.MD 7.1): 离线自治
         // - 恢复启动任务: 后台执行一次 (不阻塞 HTTP 就绪), 执行前置位 ONETIME_EXECUTED,
         //   远端再 POST /api/task/onetime 不会二次触发 (单次执行语义)
         // - 恢复定时任务: 直接写入 crons, 既有 30s tick 调度循环按表达式执行
@@ -672,7 +680,7 @@ public class kisama {
             // 执行货真价实的 ECDSA 椭圆曲线数字签名校验 (静态密钥优先, 无果再尝试有效期内临时密钥)
             try {
                 // 🔐 签名绑定 method/path/body 摘要：/api/fileraw (大文件裸流) 与 /api/proxy
-                // 数据面 (反代透传体, 任意二进制, docs/API.MD 二十) 统一按空 body 计算摘要;
+                // 数据面 (反代透传体, 任意二进制, docs/API.MD 11.2) 统一按空 body 计算摘要;
                 // /api/proxy/config 管理端点无特例 (0.6.7 续批四: 按十二节 v2 规范签真实 body)
                 String bodyHash = "";
                 if (req.body() != null && !req.body().isEmpty() && !"/api/fileraw".equals(endpoint)
@@ -727,7 +735,7 @@ public class kisama {
         get("/api/baseinfo", (req, res) -> {
             res.type("application/json");
 
-            // 1. 三组快照分级复用 (docs/API.MD 十六): P 级进程内一次; local 30s; net 3600s;
+            // 1. 三组快照分级复用 (docs/API.MD 4.4): P 级进程内一次; local 30s; net 3600s;
             //    慢探测 (IP/GPU) 在各组的锁外构建, 锁内只做双检与原子替换
             Map<String, Object> pSnapshot = getBaseInfoPSnapshot();
             Map<String, Object> localSnapshot = getBaseInfoLocalSnapshot();
@@ -757,7 +765,7 @@ public class kisama {
             return this.gson.toJson(clientResponseMap);
         });
 
-        // 🔑 临时密钥对: GET /api/tempkey?ttl=<小时> (1~168, 默认24, 超范围422)
+        // 🔑 临时密钥对: GET /api/tempkey?ttl=<小时> (1~8760, 默认8760=365天, 超范围422)
         // - 有效期内重复请求返回同一密钥对 (幂等, 不重复生成)
         // - 过期后自动生成新的密钥对, 旧密钥立即作废
         // - 响应按验签来源加密: 静态密钥->控制端静态公钥, 临时密钥->当前临时 ECIES 公钥
@@ -1102,7 +1110,7 @@ public class kisama {
             String p = Objects.toString(body.getOrDefault("path", " "));
             Path full = Paths.get(this.FILE_ROOT).resolve(p).normalize();
             if (!isPathInsideFileRoot(full) || !Files.exists(full)) halt(404);
-            // 🔐 0.6.1 M10 修复 (docs/API.MD 下载加密契约): x-dl-enc:1 且 ≤ DOWNLOAD_ENCRYPT_MAX
+            // 🔐 0.6.1 M10 修复 (docs/API.MD 端点 9 下载加密契约): x-dl-enc:1 且 ≤ DOWNLOAD_ENCRYPT_MAX
             // → 响应走 AES-GCM(session_key) 容器并盖 X-Encrypted: true, 客户端按该响应头分支;
             // 加密失败 fail-closed halt 500, 绝不静默降级明文。其余情形返回原始 byte[] ——
             // res.body 保持 null, after 过滤器跳过加密, 由 Spark Body.serializeTo 裸流回写。
@@ -1205,14 +1213,14 @@ public class kisama {
         post("/api/file/new", (Route) fileNewHandler);
         post("/api/file/mkdir", (Route) fileNewHandler);
 
-        // 压缩 ZIP 文件 (0.5.4, docs/API.MD 12.2)
+        // 压缩 ZIP 文件 (0.5.4, docs/API.MD 端点 12.2)
         post("/api/file/zip", (Route) (req, res) -> {
             Map<String, Object> body = req.attribute("json_body");
             res.type("application/json");
             return this.fileZipImpl(body);
         });
 
-        // 解压 ZIP 文件 (0.5.4, docs/API.MD 12.1)
+        // 解压 ZIP 文件 (0.5.4, docs/API.MD 端点 12.1)
         post("/api/file/unzip", (Route) (req, res) -> {
             Map<String, Object> body = req.attribute("json_body");
             res.type("application/json");
@@ -1410,7 +1418,7 @@ public class kisama {
             boolean quic = Boolean.TRUE.equals(quicRaw)
                     || (quicRaw instanceof Number && ((Number) quicRaw).intValue() == 1)
                     || "true".equalsIgnoreCase(String.valueOf(quicRaw));
-            // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): shz=true 或 shz_name/shz_key 任一非空即创建后绑定
+            // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): shz=true 或 shz_name/shz_key 任一非空即创建后绑定
             Object shzRaw = body != null ? body.get("shz") : null;
             boolean shz = Boolean.TRUE.equals(shzRaw)
                     || (shzRaw instanceof Number && ((Number) shzRaw).intValue() == 1)
@@ -1462,7 +1470,7 @@ public class kisama {
             return "";
         });
 
-        // 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 七) — 上报名/管理密钥缺省派生
+        // 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 十) — 上报名/管理密钥缺省派生
         // (KNAME-端口 / 上报名+"123"), shz_name/shz_key 显式覆盖; KMODE 自建隧道不可绑定
         post("/api/argo/bind", (req, res) -> {
             res.type("application/json");
@@ -1507,7 +1515,7 @@ public class kisama {
             return "";
         });
 
-        // ==================== 🌐 kisama-hub 注册路由 (0.6.6 续批, docs/API.MD 19.9/19.10) ====================
+        // ==================== 🌐 kisama-hub 注册路由 (0.6.6 续批, docs/API.MD 12.9/19.10) ====================
         // KMODE=3 / 动态注册的 kisama-hub 隧道状态; 该端点走验签 (非白名单), 与 /api/argo 同区
         get("/api/hub", (req, res) -> {
             res.type("application/json");
@@ -1549,12 +1557,21 @@ public class kisama {
                         "status", "error", "persisted", false, "code", "invalid_hub",
                         "message", "hub 必须以 http:// 或 https:// 开头")));
             }
-            // 动态注册到 kisama-hub (docs/API.MD 19.10): 同步等待注册结果 (15s), 永久性错误
+            // group 节点分组 (0.6.10 起, 可选): 非法 422 invalid_group 不保留注册项 (校验契约同 12.4)
+            String regGroup = body != null && body.get("group") != null
+                    ? String.valueOf(body.get("group")).trim().toLowerCase(Locale.ROOT) : "";
+            String grpErr = hubGroupError(regGroup);
+            if (grpErr != null) {
+                halt(422, this.hubGson.toJson(Map.of(
+                        "status", "error", "persisted", false, "code", "invalid_group",
+                        "message", grpErr)));
+            }
+            // 动态注册到 kisama-hub (docs/API.MD 端点 12.10): 同步等待注册结果 (15s), 永久性错误
             // (invalid_name/name_taken/full) 不保留注册项, 网络类失败保留并继续退避 (500, 后查 GET)。
             // 注册成功立即落盘 kstore data.hubregs (KSTORE 启用时), 重启自动恢复; 未启用 persisted=false。
-            HubTunnelRegistrar.HubRegisterResult rr = this.hubRegistrar.register(hub, kname, ports, "dynamic", 15000);
+            HubTunnelRegistrar.HubRegisterResult rr = this.hubRegistrar.register(hub, kname, ports, "dynamic", 15000, regGroup);
             if (rr.code == null || "unreachable".equals(rr.code)) {
-                // 注册端口并入 HUB 组运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 19.9/20.8): 注册项
+                // 注册端口并入 HUB 组运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 12.9/11.2.8): 注册项
                 // 成立 (含退避中) 即生效, 永久拒绝 (invalid_name/name_taken/full) 不并入; DELETE
                 // /api/proxy/config?scope=hub 可整体收回, hubregs 恢复路径不重新并入 (与管理动作一致)
                 if (!ports.isEmpty()) {
@@ -1594,7 +1611,7 @@ public class kisama {
             return this.hubGson.toJson(Map.of("status", "ok", "persisted", persisted, "removed", snap));
         });
 
-        // 📡 反代白名单配置 (0.6.7 续批六分组口径, docs/API.MD 20.8): 验签管理端点 (before 过滤器
+        // 📡 反代白名单配置 (0.6.7 续批六分组口径, docs/API.MD 11.2.8): 验签管理端点 (before 过滤器
         // bypass 排除本路径); 注册在 /api/proxy/:port 之前 (Spark 按注册顺序匹配, 避免 "config"
         // 被当作端口段); GET 返回 HUB 组/本地组各自 env/运行时/聚合三视图; POST scope 选组
         // ("local"|"hub", 缺省 local) 整体覆盖; DELETE 无 scope 清两组回落各自 env, ?scope= 只清一组
@@ -1677,7 +1694,7 @@ public class kisama {
             return this.gson.toJson(out);
         });
 
-        // 📡 本地端口反代路由 (0.6.7, docs/API.MD 二十): 不注册 hub 时, 控制端经 agent 自身
+        // 📡 本地端口反代路由 (0.6.7, docs/API.MD 11.2): 不注册 hub 时, 控制端经 agent 自身
         // 路由访问本机端口 HTTP 服务。语义与 hub /{KNAME}/{PORT}/* 对齐: 本地组白名单
         // (缺省空=禁用, 拒绝不发起连接无扫描侧信道)、缓冲全量、KISAMA_HUB_MAX_BODY 双向限制;
         // 回环转发核心与 hub req 帧共用 loopbackRelay (一份实现两处消费)。
@@ -1699,13 +1716,13 @@ public class kisama {
         get("/", (req, res) -> "kisama-running");
 
         after((req, res) -> {
-            // 📡 /api/proxy/* 本地端口反代 (0.6.7, docs/API.MD 二十): 响应原样透传 ——
+            // 📡 /api/proxy/* 本地端口反代 (0.6.7, docs/API.MD 11.2): 响应原样透传 ——
             // 不加密、不盖模式头/X-Agent-Version, 上游字节与头保真 (请求侧验签照常)
             if (req.pathInfo() != null && req.pathInfo().startsWith("/api/proxy/")) {
                 return;
             }
             res.header("X-Agent-Version", AGENT_VERSION);
-            // 🌟 x-encrypted 模式位规范 (docs/API.MD 第十节)：DEBUG 模式一切响应恒为 false
+            // 🌟 x-encrypted 模式位规范 (docs/API.MD 2.3)：DEBUG 模式一切响应恒为 false
             if (this.DEBUG) {
                 res.header("X-Encrypted", "false");
                 return;
@@ -1722,7 +1739,7 @@ public class kisama {
                 if (isAuthenticated && res.raw().getHeader("X-Encrypted") == null) {
                     // 🔐 0.6.1 M10: 下载加密容器等 handler 已自行盖 X-Encrypted 的响应不再二次加密
                     try {
-                        // 🔐 0.5.6 响应加密分流 (docs/API.MD 十二): /api/baseinfo 恒走 ECIES
+                        // 🔐 0.5.6 响应加密分流 (docs/API.MD 2.4): /api/baseinfo 恒走 ECIES
                         // (密钥分发握手, 静态签名->静态公钥 / 临时签名->临时公钥); 其余认证端点
                         // 用 session_key 对原始响应字节做 AES-256-GCM 加密
                         String encrypted;
@@ -1757,12 +1774,12 @@ public class kisama {
 
         // KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报 (docs/API.MD 第九节)
         // KMODE=2 但 KNAME 缺失/非法时退化为普通启动 (等同 KMODE=0)
-        // KMODE=3: kisama-hub 公网中继 (docs/API.MD 十九, 0.6.6); KHUB/KNAME 缺失时退化普通启动
+        // KMODE=3: kisama-hub 公网中继 (docs/API.MD 十二, 0.6.6); KHUB/KNAME 缺失时退化普通启动
         if (this.KMODE == 1 || (this.KMODE == 2 && knameValid()) || this.KMODE == 3) {
             activateKMode();
         }
 
-        // 📡 argo shz.al 绑定恢复 (0.6.8, docs/API.MD 七/十三): kstore data.argobinds →
+        // 📡 argo shz.al 绑定恢复 (0.6.8, docs/API.MD 十/7.1): kstore data.argobinds →
         // 逐条新建隧道 (source="restore") 并按持久化名称绑定上报 — 上报地址分毫不差;
         // KMODE=1/2 自建隧道不进该体系 (语义冲突防护), 端口被占用/创建失败仅告警、kstore 条目保留
         for (Map<String, Object> bind : getArgobinds()) {
@@ -1811,7 +1828,7 @@ public class kisama {
         log("[TRACE-INIT] ✅ Kisama Agent 已安全关闭。");
     }
 
-    // ==================== 📡 本地端口反代路由 handler (0.6.7, docs/API.MD 二十) ====================
+    // ==================== 📡 本地端口反代路由 handler (0.6.7, docs/API.MD 11.2) ====================
     // /api/proxy/{port}/{rest} → http://127.0.0.1:{port}/{rest}。白名单唯一门禁 (匿名放行,
     // Owner 拍板 2026-11-18), 响应在 after 过滤器豁免加密; 流式回写 (Spark raw 写实证可行)。
     private Object handleProxyRelay(spark.Request req, spark.Response res) {
@@ -1901,7 +1918,7 @@ public class kisama {
     private static int parseKmode(String raw) {
         if ("1".equals(raw)) return 1;
         if ("2".equals(raw) || "2q".equalsIgnoreCase(raw) || "2quic".equalsIgnoreCase(raw)) return 2;
-        if ("3".equals(raw)) return 3;   // KMODE=3: kisama-hub 公网中继 (docs/API.MD 十九, 0.6.6)
+        if ("3".equals(raw)) return 3;   // KMODE=3: kisama-hub 公网中继 (docs/API.MD 十二, 0.6.6)
         return 0;
     }
 
@@ -1940,7 +1957,7 @@ public class kisama {
         return valid;
     }
 
-    // ==================== 0.6.8 argo 动态绑定 shz.al 上报 (docs/API.MD 七): 缺省派生与校验 ====================
+    // ==================== 0.6.8 argo 动态绑定 shz.al 上报 (docs/API.MD 十): 缺省派生与校验 ====================
     // - 缺省派生: 上报名 = 节点名 (KNAME) - 端口, 管理密钥 = 最终上报名 + "123" (字面后缀,
     //   保证最短合法名也满足 shz.al 平台密钥 >=8 字符约束); 接口可显式指定完整覆盖派生值
     // - 上报协议逐字复用 KMODE=2 (reportToShzal: c/n/s/e=7d, 409 -> PUT 覆盖)
@@ -2000,7 +2017,7 @@ public class kisama {
         return null;
     }
 
-    // ==================== 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 第十八节) ====================
+    // ==================== 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 3.5) ====================
     // 出站域名解析统一走 DNS-over-HTTPS JSON API, 防御本地 DNS 污染/劫持:
     // - 覆盖面: java.net.http.HttpClient 无解析钩子, 由 SecureHttp.sendToIp 改写连接
     //   (shz.al 上报 / baseinfo 外网 IP 探测 / argo 快速隧道注册); argo edge 经
@@ -2649,7 +2666,7 @@ public class kisama {
 
     // 上报隧道域名到 shz.al: POST 创建 (409 冲突则 PUT 覆盖), 全程静默 —
     // 不输出域名 / 上报结果 / 平台 URL, 失败返回 false, 不影响正常启动。
-    // 0.6.8: name/key 可选参数供 argo 动态绑定上报复用同一协议 (docs/API.MD 七/九);
+    // 0.6.8: name/key 可选参数供 argo 动态绑定上报复用同一协议 (docs/API.MD 十/3.3);
     // 未传 name = KMODE 路径 (跟踪 kmodeDomain; 动态绑定路径不跟踪, 防污染 KMODE=1 /domain)
     private boolean reportToShzal(String domain, String name, String key) {
         boolean kmodeCall = name == null;
@@ -2842,7 +2859,7 @@ public class kisama {
     public void activateKMode() {
         // 生效横幅走 consoleOut 自适配通道, 不走 LOG_LEVEL 阈值: 运维需要一眼确认烘焙值是否生效、被谁压住
         consoleOut("[KMODE] active mode=" + KMODE + " src=" + KMODE_SOURCE);
-        // KMODE=3: kisama-hub 出站隧道 (docs/API.MD 十九, 0.6.6 续批); KHUB/KNAME 缺失或非法时
+        // KMODE=3: kisama-hub 出站隧道 (docs/API.MD 十二, 0.6.6 续批); KHUB/KNAME 缺失或非法时
         // 告警并保持普通启动 (本地服务照常, 静态注册不建立)。
         // HubTunnelRegistrar 注册表 — KMODE=3 静态项 (source=startup) 与动态注册项
         // (source=dynamic, 持久化于 kstore data.hubregs) 共存, GET/POST/DELETE /api/hub 管理
@@ -2858,7 +2875,7 @@ public class kisama {
                     log("[KMODE3] 💡 KHUB_PORTS 未配置, 端口反代已禁用 (仅中继 /api 与终端)");
                 }
                 // 启动注册不等待连接 (wait 0 → 至多 1s 确认窗口), 失败项按退避自治重连
-                HubTunnelRegistrar.HubRegisterResult rr = this.hubRegistrar.register(KHUB, KNAME, hubPorts, "startup", 0);
+                HubTunnelRegistrar.HubRegisterResult rr = this.hubRegistrar.register(KHUB, KNAME, hubPorts, "startup", 0, KHUB_GROUP);
                 if (rr.code != null) {
                     logWarn("[KMODE3] ⚠️ 静态注册失败 (" + rr.code + ": " + rr.message + "), KMODE=3 未生效");
                 } else {
@@ -2882,7 +2899,8 @@ public class kisama {
                             }
                         }
                     }
-                    HubTunnelRegistrar.HubRegisterResult rrr = this.hubRegistrar.register(regHub, regKname, regPorts, "dynamic", 0);
+                    HubTunnelRegistrar.HubRegisterResult rrr = this.hubRegistrar.register(regHub, regKname, regPorts, "dynamic", 0,
+                            reg.get("group") == null ? "" : String.valueOf(reg.get("group")));
                     if (rrr.code != null) {
                         logWarn("[KMODE3] ⚠️ 恢复注册项 " + regKname + " 失败 (" + rrr.code + ": " + rrr.message + "), 该项不注册 (kstore 条目保留)");
                     } else {
@@ -2931,7 +2949,7 @@ public class kisama {
         stdinThread.start();
     }
 
-    // ==================== 🌐 KMODE=3 kisama-hub 出站隧道 (docs/API.MD 十九) ====================
+    // ==================== 🌐 KMODE=3 kisama-hub 出站隧道 (docs/API.MD 十二) ====================
     // agent 主动向 hub 建立出站 WebSocket 长连接 (ws/wss 由 KHUB scheme 推导), 首帧注册;
     // hub 把 /{KNAME}/api/* 与 /{KNAME}/{PORT}/* 的外部请求封装成 req 帧经隧道下发:
     // api 模式回环到 agent 自身服务 (验签/加密/白名单全链路不变, 中间件零改动),
@@ -3318,6 +3336,29 @@ public class kisama {
         return null;
     }
 
+    private static final java.util.regex.Pattern HUB_GROUP_RE =
+            java.util.regex.Pattern.compile("^[a-z0-9][a-z0-9-]{0,62}$");
+
+    /** 节点分组归一化 (0.6.10 起): trim+小写; 仅用于 Config 层入值清洗,
+     * 契约校验见 hubGroupError (与 hub 端 ValidateGroup 同源) */
+    private static String normalizeHubGroup(String group) {
+        return group == null ? "" : group.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /** 节点分组校验 (与 hub 端 ValidateGroup 同源契约, 0.6.10 起); 返回错误文本, 合法返回 null。
+     * 空值 = 根组 (合法缺省)。入值须先 trim+小写归一化; 仅订阅视图组织, 不是访问控制
+     * (docs/API.MD 12.2/12.4) */
+    private static String hubGroupError(String group) {
+        String normalized = normalizeHubGroup(group);
+        if (normalized.isEmpty()) {
+            return null;
+        }
+        if (!HUB_GROUP_RE.matcher(normalized).matches()) {
+            return "group '" + normalized + "' 非法: 限 1-63 字符小写字母/数字/连字符, 首位字母或数字";
+        }
+        return null;
+    }
+
     /** KHUB 基址 → 隧道 WS 地址 (https→wss, http→ws, 裸 host 按 ws) */
     private static String deriveHubWsUrl(String hubUrl) {
         String url = normalizeHubUrl(hubUrl);
@@ -3345,7 +3386,7 @@ public class kisama {
     }
 
     // ============================================================================
-    // 📡 本地端口反代路由 (0.6.7, docs/API.MD 二十): 回环转发核心 (一份实现两处消费,
+    // 📡 本地端口反代路由 (0.6.7, docs/API.MD 11.2): 回环转发核心 (一份实现两处消费,
     // 与 py/js 端同源契约)。hub req 帧路径 (HubTunnelManager.handleReq, whitelist=注册
     // ports=HUB 组聚合) 与本地路由路径 (/api/proxy/{port}/*, whitelist=本地组聚合,
     // forwardedFor=真实客户端 IP) 共用同一份实现。
@@ -3468,7 +3509,7 @@ public class kisama {
     }
 
     /**
-     * 回环缓冲转发 (hub req 帧路径用, docs/API.MD 十九/二十): 全量 read + 响应体超限检查,
+     * 回环缓冲转发 (hub req 帧路径用, docs/API.MD 十二/11.2): 全量 read + 响应体超限检查,
      * 与本地路由共用前置检查层 (loopbackRelayPrepare) — 白名单语义一份实现。
      * whitelist=null: api 模式 (回环 agent 自身端口, 不做白名单校验); 传集合则 port 必须在列,
      * 拒绝时不发起连接 (无端口扫描侧信道, 与 hub 同语义)。headers 接受 hub 帧 Map 或本地路由 Map。
@@ -3512,6 +3553,7 @@ public class kisama {
         final java.util.Set<Integer> ports;   // 注册 ports 快照 (注册帧上报/页面展示)
         final String source;                  // startup | dynamic
         final String publicUrl;               // KHUB_PUBLIC_URL 修正值 (null=未配置, 上报本轮真实 Hub 基址)
+        final String group;                   // 节点分组 (0.6.10 起, 空=根组; 仅订阅视图组织)
         volatile String resolvedHubUrl;       // 直连=hubUrl; 别名首次成功前 null, 之后保留最后成功值
         volatile String relayUrl;             // 上报基址 + /KNAME, 随本轮解析成功更新
         // 🛡️ 状态透明: 三态 + 失败原因, 供 GET /api/hub 暴露给 Panel
@@ -3542,7 +3584,7 @@ public class kisama {
         final ScheduledExecutorService pingExecutor;
         Thread thread = null;
 
-        HubTunnelManager(String hubUrl, String kname, int port, List<Integer> ports, String source) {
+        HubTunnelManager(String hubUrl, String kname, int port, List<Integer> ports, String source, String group) {
             this.hubUrl = normalizeHubUrl(hubUrl);
             this.kname = kname == null ? "" : kname.trim().toLowerCase(Locale.ROOT);
             this.port = port;
@@ -3563,6 +3605,15 @@ public class kisama {
                 this.publicUrl = null;
             } else {
                 this.publicUrl = configuredPublicUrl.isEmpty() ? null : configuredPublicUrl;
+            }
+            // KHUB_GROUP 节点分组 (可选, 0.6.10 起): 注册时上报 group 字段, hub /sub 按组过滤;
+            // 空缺省 = 根组; 非法值告警回退根组不阻断注册 (与 KHUB_PUBLIC_URL 非法回退同风格)
+            String grpErr = hubGroupError(group);
+            if (grpErr != null) {
+                logWarn("[KMODE3] ⚠️ " + grpErr + " (源值 '" + group + "'), 回退根组上报");
+                this.group = "";
+            } else {
+                this.group = group == null ? "" : group.trim().toLowerCase(Locale.ROOT);
             }
             // 中继地址: 上报基址 = 显式 publicUrl || 本轮解析基址 || 原 KHUB (与注册帧一致)
             this.resolvedHubUrl = isShzalHubAlias(this.hubUrl) ? null : this.hubUrl;
@@ -3603,6 +3654,7 @@ public class kisama {
             m.put("kname", kname);
             m.put("url", effectivePublicUrl + "/" + kname);
             m.put("public_url", effectivePublicUrl);   // 显式 publicUrl || 最后成功解析值 || 原 KHUB
+            m.put("group", group);                     // 节点分组 (空=根组, 0.6.10 起 additive)
             m.put("ports", new ArrayList<>(ports));
             m.put("consecutive_failures", consecutiveFailures);
             m.put("last_error", lastError);
@@ -3791,6 +3843,9 @@ public class kisama {
                 reg.put("version", AGENT_VERSION);
                 reg.put("ports", new ArrayList<>(this.ports));
                 reg.put("public_url", this.publicUrl != null ? this.publicUrl : effectiveHubUrl);
+                if (!this.group.isEmpty()) {
+                    reg.put("group", this.group);  // 节点分组 (0.6.10 起, 仅非空携带; 旧 hub 忽略未知字段)
+                }
                 sendHubFrame(reg);
                 if (!st.ackLatch.await(15, TimeUnit.SECONDS)) {
                     throw new IOException("hub 注册应答超时");
@@ -4165,7 +4220,7 @@ public class kisama {
         }
     }
 
-    /** HubTunnelRegistrar — hub 注册表 (0.6.6 续批, docs/API.MD 19.10)
+    /** HubTunnelRegistrar — hub 注册表 (0.6.6 续批, docs/API.MD 端点 12.10)
      * 管理多条 HubTunnelManager (kname 唯一键): KMODE=3 静态项 (source=startup) 与
      * POST /api/hub 动态项 (source=dynamic, 持久化到 kstore data.hubregs) 共存;
      * register 同步等待注册结果 (waitConnected), 永久性错误 (name_taken 等) 不保留
@@ -4187,6 +4242,11 @@ public class kisama {
         }
 
         HubRegisterResult register(String hubUrl, String kname, List<Integer> ports, String source, long waitTimeoutMs) {
+            return register(hubUrl, kname, ports, source, waitTimeoutMs, "");
+        }
+
+        /** group: 节点分组 (0.6.10 起, 可选; 非法值由 HubTunnelManager 告警回退根组) */
+        HubRegisterResult register(String hubUrl, String kname, List<Integer> ports, String source, long waitTimeoutMs, String group) {
             String nameErr = hubKnameError(kname);
             String normKname = kname == null ? "" : kname.trim().toLowerCase(Locale.ROOT);
             String normHub = normalizeHubUrl(hubUrl);
@@ -4209,7 +4269,7 @@ public class kisama {
                 snap.put("tunnel_status", "failed");
                 return new HubRegisterResult(snap, "name_taken", "KNAME 已在本 agent 注册表中 (kname 唯一)");
             }
-            HubTunnelManager manager = new HubTunnelManager(normHub, kname, PORT, ports, source);
+            HubTunnelManager manager = new HubTunnelManager(normHub, kname, PORT, ports, source, group);
             manager.start();
             Exception err = manager.waitConnected(waitTimeoutMs);
             if (err == null) {
@@ -4273,7 +4333,7 @@ public class kisama {
         }
     }
 
-    // ==================== 任务持久化存储实现 (0.5.7, docs/API.MD 十三) ====================
+    // ==================== 任务持久化存储实现 (0.5.7, docs/API.MD 7.1) ====================
 
     // 解析 KSTORE/KSTORE_KEY (真实 env > .env > 宿主烘焙 9 参 > 缺省); KSTORE_KEY 是唯一密钥来源 (不落盘), 未设置/非法则关闭 (fail-closed)
     private void initTaskStore() {
@@ -4398,7 +4458,7 @@ public class kisama {
                         crontasks.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
                     }
                 }
-                // hub 注册任务 (0.6.6): 结构化条目 {hub, kname, ports}, 非法条目静默过滤 (additive 键, 老版本回写会丢弃, 见 API.MD 十三)
+                // hub 注册任务 (0.6.6): 结构化条目 {hub, kname, ports}, 非法条目静默过滤 (additive 键, 老版本回写会丢弃, 见 API.MD 7.1)
                 List<Map<String, Object>> regs = new ArrayList<>();
                 if (data.get("hubregs") instanceof List) {
                     for (Object o : (List<?>) data.get("hubregs")) {
@@ -4423,11 +4483,13 @@ public class kisama {
                             }
                         }
                         reg.put("ports", regPorts);
+                        // 0.6.10 起条目含可选 group (节点分组; 老版本条目缺省空=根组)
+                        reg.put("group", item.get("group") == null ? "" : normalizeHubGroup(String.valueOf(item.get("group"))));
                         regs.add(reg);
                     }
                 }
                 this.taskStoreLastSavedAt = doc.get("saved_at") == null ? null : String.valueOf(doc.get("saved_at"));
-                // 反代运行时白名单 (0.6.7 续批六, docs/API.MD 20.8): 对象形状 {"hub":[..],"local":[..]},
+                // 反代运行时白名单 (0.6.7 续批六, docs/API.MD 11.2.8): 对象形状 {"hub":[..],"local":[..]},
                 // 各组整数端口列表, 非法条目静默过滤; 兼容旧平铺数组形状 (归入本地组)
                 List<Integer> pportsHub = new ArrayList<>();
                 List<Integer> pportsLocal = new ArrayList<>();
@@ -4465,7 +4527,7 @@ public class kisama {
                     this.proxyportsLocal.clear();
                     this.proxyportsLocal.addAll(pportsLocal);
                 }
-                // argo shz.al 绑定 (0.6.8, docs/API.MD 七/十三): 条目 {port, name, key?} — key 仅显式
+                // argo shz.al 绑定 (0.6.8, docs/API.MD 十/7.1): 条目 {port, name, key?} — key 仅显式
                 // 指定时持久化 (派生密钥 name+"123" 确定性可重算); 非法条目静默过滤
                 List<Map<String, Object>> binds = new ArrayList<>();
                 if (data.get("argobinds") instanceof List) {
@@ -4523,7 +4585,7 @@ public class kisama {
         logError("[TaskStore] ❌ " + reason);
     }
 
-    // ==================== 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 四) ====================
+    // ==================== 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 七) ====================
     // 任务身份 = 脚本首行保留注释 `kisama-task: id=<创建ms> updated=<修改ms>`
     // (Unix `#` / Windows `rem` 注释语法, 随脚本逐字往返; POST 设置时规范化盖章:
     //  同任务内容未变→幂等保留原 id/updated, 内容变化→保留 id 刷新 updated, 全新任务→赋 id=now)
@@ -4810,6 +4872,7 @@ public class kisama {
                     }
                 }
                 reg.put("ports", regPorts);
+                reg.put("group", i.get("group") == null ? "" : normalizeHubGroup(String.valueOf(i.get("group"))));
                 regs.add(reg);
             }
         }
@@ -4836,7 +4899,7 @@ public class kisama {
         }
     }
 
-    // 落盘 argo shz.al 绑定集合 (additive 键, 0.6.8 docs/API.MD 七/十三); 合并当前内存任务表
+    // 落盘 argo shz.al 绑定集合 (additive 键, 0.6.8 docs/API.MD 十/7.1); 合并当前内存任务表
     // 整体原子写, 返回是否成功。条目 {port, name, key?} — key 仅显式指定时持久化 (派生密钥
     // name+"123" 确定性可重算, 缺省场景 KSTORE 无密钥材料); 未启用/只读时直接返回 false 且不更新内存字段
     private boolean saveArgobinds(List<Map<String, Object>> items) {
@@ -4872,7 +4935,7 @@ public class kisama {
         return saveTaskStore();
     }
 
-    // ==================== 📡 反代运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 20.2/20.8) ====================
+    // ==================== 📡 反代运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 11.2.2/11.2.8) ====================
     // 两组独立管理: HUB 组 (env KHUB_PORTS ∪ hub 运行时) 只约束 hub 链路端口反代 (0.6.6);
     // 本地组 (env KPROXY_PORTS ∪ 本地运行时) 只约束本地路由 /api/proxy(/ws)。运行时列表经
     // POST /api/proxy/config (scope 区分组, 整体覆盖) 设置, KSTORE data.proxyports 持久化重启恢复。
@@ -4909,7 +4972,7 @@ public class kisama {
         }
     }
 
-    // 并入组运行时白名单 (POST /api/hub 注册端口并入 HUB 组, docs/API.MD 19.9/20.8);
+    // 并入组运行时白名单 (POST /api/hub 注册端口并入 HUB 组, docs/API.MD 12.9/11.2.8);
     // 同组只增不覆盖, 非法/越界条目静默过滤
     private void proxyMergeRuntimePorts(String group, List<Integer> ports) {
         if (ports == null || ports.isEmpty()) {
@@ -5388,7 +5451,7 @@ public class kisama {
         return result;
     }
 
-    // ========== File ZIP/Unzip (0.5.4, docs/API.MD 12.1/12.2) ==========
+    // ========== File ZIP/Unzip (0.5.4, docs/API.MD 端点 12.1/12.2) ==========
 
     // 限额: 条目数 / 解压总 uncompressed 字节; files 列表最多返回条数
     private static final int ZIP_MAX_ENTRIES = 20000;
@@ -6219,7 +6282,7 @@ public class kisama {
             return 0;
         }
     }
-    // ==================== baseinfo P/T 分级快照 + marks 探测 (docs/API.MD 十五/十六) ====================
+    // ==================== baseinfo P/T 分级快照 + marks 探测 (docs/API.MD 4.3/十六) ====================
     // 快照只含系统字段, 凭证在路由层按请求装配; P 级失败写兜底且进程内不重试,
     // T 组失败沿用上次成功值且 60s 内不重试 (无历史值按类型兜底)
     private long baseInfoNowMs() {
@@ -6396,7 +6459,7 @@ public class kisama {
         return net;
     }
 
-    // ---------------- 主机标记 marks 探测 (只读/无子进程/无网络, 见 API.MD 十五) ----------------
+    // ---------------- 主机标记 marks 探测 (只读/无子进程/无网络, 见 API.MD 4.3) ----------------
     private static final String MARKS_PROC_ROOT = "/proc";
     private static final String MARKS_DEV_ROOT = "/dev";
     private static final String MARKS_ETC_ROOT = "/etc";
@@ -6409,7 +6472,7 @@ public class kisama {
 
     private List<String> detectMarks() {
         List<String> marks = new ArrayList<>();
-        // 主机探测标记仅 Linux 语义; 配置类标记与平台无关 (docs/API.MD 15.1)
+        // 主机探测标记仅 Linux 语义; 配置类标记与平台无关 (docs/API.MD 4.3.1)
         if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux")) {
             Map<String, java.util.function.BooleanSupplier> probes = new LinkedHashMap<>();
             probes.put("root", this::markRoot);
@@ -6426,7 +6489,7 @@ public class kisama {
                 }
             }
         }
-        // 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 15.8-15.16): agent 自身配置事实,
+        // 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 4.3.8-4.3.16): agent 自身配置事实,
         // 非 Linux 同样输出; KMODE 已由 parseKmode 归一化 (2q/2quic → 2)
         Map<String, java.util.function.BooleanSupplier> configProbes = new LinkedHashMap<>();
         configProbes.put("kstore", this::markKstore);
@@ -6461,7 +6524,7 @@ public class kisama {
     }
 
     private boolean markKmode3() {
-        // KMODE 配置为 3 (kisama-hub 公网中继, docs/API.MD 十九/15.16; 按配置值判定, 不校验 KHUB/KNAME 生效条件)
+        // KMODE 配置为 3 (kisama-hub 公网中继, docs/API.MD 十二/4.3.16; 按配置值判定, 不校验 KHUB/KNAME 生效条件)
         return this.KMODE == 3;
     }
 
@@ -7368,7 +7431,7 @@ public class kisama {
         private String ecdsaPublicPem = "";
         private String eciesPrivateHex = "";
         private String eciesPublicHex = "";
-        // 下发字段 (format=short 短格式, 0.5.8 docs/API.MD 十四)
+        // 下发字段 (format=short 短格式, 0.5.8 docs/API.MD 9.1)
         private String ecdsaPrivateHex = "";
         private String ecdsaPublicB64 = "";
         private String eciesPublicB64 = "";
@@ -7474,7 +7537,7 @@ public class kisama {
             this.eciesPublicHex = toHex(pub65);
             this.eciesPub = pub65;
 
-            // 3. 短格式下发字段 (0.5.8, docs/API.MD 十四): ECDSA 私钥标量 hex(64) +
+            // 3. 短格式下发字段 (0.5.8, docs/API.MD 9.1): ECDSA 私钥标量 hex(64) +
             //    双曲线 33 字节压缩公钥 Base64 (BC getEncoded(true), 与五端 short 契约一致)
             java.security.interfaces.ECPrivateKey ecPriv = (java.security.interfaces.ECPrivateKey) pair.getPrivate();
             ECPoint ecdsaQ = p256.getG().multiply(ecPriv.getS()).normalize();
@@ -7636,7 +7699,7 @@ public class kisama {
         return new String(c.doFinal(ctWithTag), StandardCharsets.UTF_8);
     }
 
-    // 🔐 encryptAesPayload: decryptAesPayload 的对称操作 (0.5.6 响应加密用, docs/API.MD 十二)。
+    // 🔐 encryptAesPayload: decryptAesPayload 的对称操作 (0.5.6 响应加密用, docs/API.MD 2.4)。
     // 输出 Base64(JSON{nonce, tag, ciphertext}), nonce 每次随机 12 字节, 与控制端 aes_gcm_open 契约一致。
     private String encryptAesPayload(byte[] plaintext, byte[] key) throws Exception {
         byte[] nonce = new byte[12];
@@ -7751,7 +7814,7 @@ public class kisama {
         }
     }
 
-    // ==================== 📡 本地端口反代 WS 透传 (0.6.7, docs/API.MD 20.6) ====================
+    // ==================== 📡 本地端口反代 WS 透传 (0.6.7, docs/API.MD 11.2.6) ====================
     // 白名单唯一门禁 (匿名放行, Owner 拍板 2026-11-18) —— 回环拨 JDK WebSocket 双向泵
     // (text/binary 保真); 白名单拒绝不发起回环连接 (close 1008, 与 HTTP 端口反代 403 同语义);
     // CONNECTING 缓冲: 回环拨号完成前到达的客户端帧先入队, 拨号完成后按序发出 (0.6.6 教训)
@@ -12960,7 +13023,7 @@ public class kisama {
         }
 
         // 0.6.8: source 隧道来源 (kmode|api|restore); shz=true 或 shzName/shzKey 任一非空即创建后绑定
-        // shz.al 上报 (docs/API.MD 七); 校验失败 400 / 端口已有绑定 409 均在注册前拦截, 不产生孤儿隧道
+        // shz.al 上报 (docs/API.MD 十); 校验失败 400 / 端口已有绑定 409 均在注册前拦截, 不产生孤儿隧道
         TunnelEntry create(int port, boolean duplicate, boolean quic, String source,
                            boolean shz, String shzName, String shzKey) throws TunnelException {
             boolean wantBind = shz || shzName != null || shzKey != null;
@@ -13017,7 +13080,7 @@ public class kisama {
         }
 
         // ------------------------------------------------------------------
-        // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): 绑定 / 解绑 / 持久化
+        // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): 绑定 / 解绑 / 持久化
         // ------------------------------------------------------------------
         private void applyBind(TunnelEntry entry, String name, String key, boolean explicitKey) {
             // 写绑定字段 + 设置逐条目回调 (守护重建换域名时按绑定名重报, 409->PUT 覆盖);
@@ -13177,7 +13240,7 @@ public class kisama {
                     m.put("last_error_at", entry.lastErrorAt);
                     m.put("consecutive_failures", entry.consecutiveFailures);
                     m.put("last_registered_at", entry.lastRegisteredAt);
-                    // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): 未绑定 null, 绑定后恒可见; 管理密钥不下发
+                    // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): 未绑定 null, 绑定后恒可见; 管理密钥不下发
                     m.put("shz_name", entry.shzName);
                     m.put("shz_url", entry.shzName != null ? "https://shz.al/~" + entry.shzName : null);
                     out.add(m);
@@ -13494,7 +13557,7 @@ public class kisama {
             // 0.6.8 隧道来源: kmode=KMODE=1/2 启动自建 | api=/api/argo 动态创建 | restore=KSTORE 绑定恢复;
             // kmode 来源不进动态绑定体系 (不可 bind、不持久化, 防止两个位置管理同一隧道)
             volatile String source = "api";
-            // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): null=未绑定; 绑定后换域名自动重报 (409->PUT 覆盖)
+            // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): null=未绑定; 绑定后换域名自动重报 (409->PUT 覆盖)
             volatile String shzName = null;
             volatile String shzKey = null;
             volatile boolean shzKeyExplicit = false;

@@ -216,7 +216,7 @@ func (cm *CryptoManager) DecryptData(encryptedBase64 string, keyB64 string) (str
 }
 
 // DecryptAES256GCM decrypts AES-256-GCM encrypted data (包级函数, 与 EncryptAES256GCM 对称;
-// 0.5.7 任务持久化等无需 CryptoManager 实例的场景复用, docs/API.MD 十三)
+// 0.5.7 任务持久化等无需 CryptoManager 实例的场景复用, docs/API.MD 7.1)
 // Expected format: Base64(JSON.stringify({nonce, tag, ciphertext}))
 func DecryptAES256GCM(encryptedBase64 string, keyB64 string) (string, error) {
 	// Decode the raw key

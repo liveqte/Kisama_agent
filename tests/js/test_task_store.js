@@ -1,4 +1,4 @@
-// TaskStore 任务持久化单测 (0.5.7, 不启动 agent, docs/API.MD 十三)
+// TaskStore 任务持久化单测 (0.5.7, 不启动 agent, docs/API.MD 7.1)
 // 运行: node tests/js/test_task_store.js
 const { TaskStore, TaskManager, Config } = require('../../js/agent.js');
 const assert = require('assert');
@@ -116,8 +116,9 @@ async function testHubregsSubtype() {
   resetState();
   makeStore(dir);
   const restored = TaskStore.load();
+  // 0.6.9 节点分组起 hubregs 条目归一化恒含 group (缺省空串=根组)
   assert.deepStrictEqual(TaskStore.getHubregs(),
-    [{ hub: 'https://hub.example.com', kname: 'demo1', ports: [7788] }], 'load 应恢复 hubregs');
+    [{ hub: 'https://hub.example.com', kname: 'demo1', ports: [7788], group: '' }], 'load 应恢复 hubregs');
   assert.strictEqual(restored.onetasks.length, 0);
 
   // 既有任务 API 落盘不得丢 hubregs

@@ -1,4 +1,4 @@
-// host marks (baseinfo.marks) unit tests, docs/API.MD section 15.
+// host marks (baseinfo.marks) unit tests, docs/API.MD 4.3.
 //
 // Run: node tests/js/test_marks.js
 const fs = require('fs');
@@ -143,7 +143,7 @@ function testCapEff(fx) {
   assert.strictEqual(c._capEffBit(21), false);
 }
 
-// netadmin: CapEff bit12 (CAP_NET_ADMIN), docs/API.MD 15.17
+// netadmin: CapEff bit12 (CAP_NET_ADMIN), docs/API.MD 4.3.17
 function testNetadmin(fx) {
   const c = new SystemInfoCollector();
   const status = path.join(fx.roots.MARKS_PROC_ROOT, 'self', 'status');
@@ -202,8 +202,8 @@ function testConfigMarks() {
   assert.strictEqual(withConfigState({ storeEnabled: false }, () => c._markKstore()), false,
     'disabled store misses kstore');
   // kmode: 按归一化后的 Config.KMODE 配置值判定 (2q/2quic → '2' 发生在 Config 定义处);
-  // 不校验 KNAME 生效条件 (docs/API.MD 15.9/15.10)
-  // 0.6.6 新增 kmode3 (KMODE=3 kisama-hub 出站隧道, docs/API.MD 15.11)
+  // 不校验 KNAME 生效条件 (docs/API.MD 4.3.9/4.3.10)
+  // 0.6.6 新增 kmode3 (KMODE=3 kisama-hub 出站隧道, docs/API.MD 4.3.11)
   const cases = { '0': [false, false, false], '1': [true, false, false], '2': [false, true, false], '3': [false, false, true], 'abc': [false, false, false] };
   for (const [kmode, [kmode1, kmode2, kmode3]] of Object.entries(cases)) {
     assert.strictEqual(withConfigState({ kmode }, () => c._markKmode1()), kmode1, `KMODE=${kmode} kmode1`);
@@ -248,7 +248,7 @@ function testOrderAndNonLinux() {
   SystemInfoCollector.prototype._markKmode2 = () => true;
   try {
     Object.defineProperty(process, 'platform', { value: 'linux' });
-    // 配置类标记固定追加在主机探测标记末尾; netadmin 插在主机组末尾 (fuse 之后, docs/API.MD 15.1/15.17)
+    // 配置类标记固定追加在主机探测标记末尾; netadmin 插在主机组末尾 (fuse 之后, docs/API.MD 4.3.1/4.3.17)
     assert.deepStrictEqual(c.detectMarks(),
       ['root', 'pterodactyl', 'systemd', 'netadmin', 'kstore', 'kmode2']);
     SystemInfoCollector.prototype._markRoot = () => { throw new Error('boom'); };

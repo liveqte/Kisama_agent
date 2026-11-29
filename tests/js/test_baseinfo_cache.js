@@ -1,4 +1,4 @@
-// baseinfo P/local/net 分级缓存单元测试, docs/API.MD 16.3/16.4.
+// baseinfo P/local/net 分级缓存单元测试, docs/API.MD 4.4.2/4.4.3.
 //
 // Run: node tests/js/test_baseinfo_cache.js
 const path = require('path');

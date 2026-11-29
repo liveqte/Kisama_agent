@@ -1,6 +1,6 @@
 package handlers
 
-// 💾 任务持久化单测 (0.5.7, docs/API.MD 十三): 密钥解析 / 往返 / 损坏隔离 / 单次执行门控
+// 💾 任务持久化单测 (0.5.7, docs/API.MD 7.1): 密钥解析 / 往返 / 损坏隔离 / 单次执行门控
 // 运行: cd go && go test ./handlers/ -run TestTaskStore -v
 
 import (

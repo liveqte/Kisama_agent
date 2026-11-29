@@ -79,13 +79,13 @@ sh go/kisama_service.sh start --dir /opt/kisama --port 8000
 
 ### 超级终端（WebSocket）
 
-`/api/ws/*` 建立完整双向 PTY 终端：无 TLS 传输走 Noise XX 端到端加密握手；TLS（wss）传输下可携带 token 走明文降级认证，也可强制 Noise 叠加端到端加密。**代理端不感知自身对外 scheme**，传输与认证的绑定是控制端的责任（非 TLS 一律 Noise 且禁止携带 token），规范见 `docs/API.MD` 第 24 节。支持 welcome 元数据帧与 incognito 无痕会话（shell 历史不落盘）。
+`/api/ws/*` 建立完整双向 PTY 终端：无 TLS 传输走 Noise XX 端到端加密握手；TLS（wss）传输下可携带 token 走明文降级认证，也可强制 Noise 叠加端到端加密。**代理端不感知自身对外 scheme**，传输与认证的绑定是控制端的责任（非 TLS 一律 Noise 且禁止携带 token），规范见 `docs/API.MD` 八（端点 24）。支持 welcome 元数据帧与 incognito 无痕会话（shell 历史不落盘）。
 
 ### 临时密钥（第三方临时授权）
 
-`GET /api/tempkey?ttl=24[&format=short]` 签发一对临时 ECDSA（P-256）+ ECIES（secp256k1）密钥，供 AI Agent、协作者等第三方在有效期内连接本代理，而无需交出控制端静态密钥：
+`GET /api/tempkey?ttl=8760[&format=short]` 签发一对临时 ECDSA（P-256）+ ECIES（secp256k1）密钥，供 AI Agent、协作者等第三方在有效期内连接本代理，而无需交出控制端静态密钥：
 
-- ttl 1~168 小时；有效期内重复请求幂等返回同一对；请求不同 ttl 即轮换（旧密钥立即作废）；
+- ttl 1~8760 小时（0.6.9 起默认 8760 = 365 天）；有效期内重复请求幂等返回同一对；请求不同 ttl 即轮换（旧密钥立即作废）；
 - `format=short` 输出面向 AI 消费者的短格式（0.5.8 起六端统一）；
 - 第三方持临时私钥按与静态密钥完全一致的签名流程调用，agent 自动识别签名来源并按对应公钥加密响应。
 
@@ -167,7 +167,7 @@ KHUB_PUBLIC_URL=https://实际公网基址
 - 端口反代白名单由 `KHUB_PORTS`（env 下限）∪ 运行时列表聚合而成，缺省空 = hub 链路端口反代禁用；拒绝 403 且不发起连接。
 - 运行状态经 `GET /api/hub` 查询（隧道三态、注册表、中继计数、原 `hub` 与 `resolved_hub`）。
 - shz.al 别名解析使用严格 TLS、禁重定向、15s 总超时与 4096 字节响应上限；paste 内容决定出站 Hub 目的地（含 HTTP(S) 内网地址），属已登记的信任取舍。
-- 协议、envelope 与 hub 部署见 `docs/API.MD` 第十九节；hub 源码见 kisama-hub 仓库。
+- 协议、envelope 与 hub 部署见 `docs/API.MD` 十二；hub 源码见 kisama-hub 仓库。
 
 ### 模式速查与环境变量
 

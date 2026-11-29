@@ -57,7 +57,7 @@ type BaseInfoResponse struct {
 	SwapTotal      int64           `json:"swap_total"`
 	Version        string          `json:"version"`
 	Virtualization string          `json:"virtualization"`
-	Marks          []string        `json:"marks"` // 主机探测 + 配置类标记, 顺序固定 (docs/API.MD 十五)
+	Marks          []string        `json:"marks"` // 主机探测 + 配置类标记, 顺序固定 (docs/API.MD 4.3)
 	SessionKey     *string         `json:"session_key"`
 	NoiseKey       *NoiseKeyConfig `json:"noise_key"`
 }
@@ -284,7 +284,7 @@ type FileMkdirRequest struct {
 	Path string `json:"path"`
 }
 
-// ========== File ZIP/Unzip Models (0.5.4, docs/API.MD 12.1/12.2) ==========
+// ========== File ZIP/Unzip Models (0.5.4, docs/API.MD 端点 12.1/12.2) ==========
 
 // FileZipRequest represents a zip packing request
 type FileZipRequest struct {
@@ -347,7 +347,7 @@ type OneTimeTaskSetResponse struct {
 	Count     int            `json:"count"`
 	Tasks     []string       `json:"tasks"`
 	Executed  []ExecutedTask `json:"executed,omitempty"`
-	Persisted bool           `json:"persisted"` // 是否已持久化落盘 (0.5.7, docs/API.MD 十三)
+	Persisted bool           `json:"persisted"` // 是否已持久化落盘 (0.5.7, docs/API.MD 7.1)
 }
 
 // CronTaskRequest represents cron task request
@@ -358,7 +358,7 @@ type CronTaskResponse struct {
 	BaseResponse
 	Count     int               `json:"count"`
 	Tasks     map[string]string `json:"tasks"`
-	Persisted bool              `json:"persisted"` // 是否已持久化落盘 (0.5.7, docs/API.MD 十三)
+	Persisted bool              `json:"persisted"` // 是否已持久化落盘 (0.5.7, docs/API.MD 7.1)
 }
 
 // TaskStatusResponse represents task status response

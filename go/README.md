@@ -116,7 +116,7 @@ API端点的实现，分为多个文件按功能模块划分:
 - 上游 TLS：按**透明中转**定位默认**不校验**上游证书——自签、已过期、主机名不匹配的上游一律放行（与 kpng 的 `proxy_ssl_verify off` 一致）。中转只负责把请求原样送达，证书可信与否属调用方与目标之间的事务；需要"上游必须是受信CA签发且未过期"时显式设 `KISAMA_PROXY_TLS_VERIFY=true`
 
 #### tempkey.go
-- `GET /api/tempkey` - 下发临时密钥对（带TTL，供短期接入使用）
+- `GET /api/tempkey` - 下发临时密钥对（带TTL，供限期接入使用，0.6.9 起缺省 8760 小时 = 365 天）
 
 > shell.go / terminal.go / terminal_unix.go / terminal_windows.go 为内部实现：
 > shell.go 负责跨平台Shell构造（Unix用 `/bin/sh -c`，Windows用 `cmd.exe /C`）；
@@ -188,7 +188,7 @@ AGENT_VERSION=0.4.7-go  # 代理版本
 KISAMA_PROXY_TLS_VERIFY=true  # 严格校验上游TLS证书；缺省(不设)=透明中转不校验，自签/过期/域名不匹配一律放行
 KISAMA_PROXY_INSECURE=false   # 0.4.8 起的既有变量（反向语义），=false 等效于 KISAMA_PROXY_TLS_VERIFY=true，仅用于兼容旧部署
 
-# 内置加密 DNS（DoH，docs/API.MD 第十八节）
+# 内置加密 DNS（DoH，docs/API.MD 3.5）
 KISAMA_DNS=off          # off=系统解析(缺省,零行为变化)；on=全部出站域名解析走 DoH 防污染
 KISAMA_DOH_SERVERS=     # 逗号分隔 DoH JSON API 基地址链；空=缺省链(阿里223.5.5.5→Cloudflare1.1.1.1→Google8.8.8.8)
 

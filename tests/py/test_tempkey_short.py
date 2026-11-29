@@ -121,6 +121,16 @@ class TempKeyShortTest(unittest.TestCase):
         self.assertNotEqual(back["key_id"], changed["key_id"])
         self.assertEqual(back["ttl_seconds"], 24 * 3600)
 
+    # ---------- 0.6.9 默认期限 365 天 (docs/API.MD 端点 25: 默认 8760h, 上限同步放宽) ----------
+    def test_default_ttl_365_days(self):
+        self.assertEqual(agent.Config.TEMPKEY_DEFAULT_TTL_HOURS, 8760)
+        self.assertEqual(agent.Config.TEMPKEY_MAX_TTL_HOURS, 8760)
+        mgr = agent.TempKeyManager()
+        key = mgr.get_or_create(agent.Config.TEMPKEY_DEFAULT_TTL_HOURS)
+        self.assertEqual(key["ttl_seconds"], 8760 * 3600)
+        self.assertEqual(key["expires_at"] - key["created_at"], 8760 * 3600)
+        self.assertEqual(mgr.get_or_create(agent.Config.TEMPKEY_DEFAULT_TTL_HOURS)["key_id"], key["key_id"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

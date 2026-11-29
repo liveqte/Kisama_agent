@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Argo 动态绑定 shz.al 上报 (0.6.8, docs/API.MD 七) 离线单元测试。
+"""Argo 动态绑定 shz.al 上报 (0.6.8, docs/API.MD 十) 离线单元测试。
 
 覆盖:
 1. 缺省派生规则: 上报名 = KNAME-端口, 管理密钥 = 上报名 + "123" (字面后缀)

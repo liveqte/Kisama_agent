@@ -1,6 +1,6 @@
 package handlers
 
-// 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 四)
+// 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 七)
 // 任务身份 = 脚本首行保留注释 `kisama-task: id=<创建ms> updated=<修改ms>`
 // (Unix `#` / Windows `rem` 注释语法, 随脚本逐字往返; POST 设置时在此规范化盖章:
 //  同任务内容未变→幂等保留原 id/updated, 内容变化→保留 id 刷新 updated, 全新任务→赋 id=now)

@@ -64,7 +64,7 @@ func DownloadFile(c *gin.Context) {
 		}
 	}
 
-	// 🔐 0.6.1 M10 修复 (docs/API.MD 下载加密契约): x-dl-enc:1 且 ≤ DOWNLOAD_ENCRYPT_MAX 时,
+	// 🔐 0.6.1 M10 修复 (docs/API.MD 端点 9 下载加密契约): x-dl-enc:1 且 ≤ DOWNLOAD_ENCRYPT_MAX 时,
 	// 响应改走 0.5.6 AES-256-GCM(session_key) 容器并盖 x-encrypted: true; 其余 (无 opt-in 头/
 	// 超阈值) 保持原始字节流——旧客户端零适配。加密失败 fail-closed 500, 与 JSON 通道模式位
 	// 规范一致, 绝不静默降级明文。

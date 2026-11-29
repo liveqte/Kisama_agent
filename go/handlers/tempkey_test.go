@@ -185,6 +185,25 @@ func TestTempKeyTTLChangeRegenerates(t *testing.T) {
 	}
 }
 
+// 默认期限 365 天 (0.6.9): 无 ttl 参数 → ttl_seconds = 8760*3600 且幂等; 超上限 422
+func TestTempKeyDefaultTTL365Days(t *testing.T) {
+	r := setupTempKeyTest(t)
+	code, body := doTempKeyJSON(t, r, "/api/tempkey")
+	if code != 200 {
+		t.Fatalf("default status = %d, want 200", code)
+	}
+	if got, _ := body["ttl_seconds"].(float64); got != 8760*3600 {
+		t.Errorf("default ttl_seconds = %v, want %d", got, 8760*3600)
+	}
+	_, same := doTempKeyJSON(t, r, "/api/tempkey")
+	if same["key_id"] != body["key_id"] {
+		t.Fatalf("default ttl should be idempotent: %v vs %v", body["key_id"], same["key_id"])
+	}
+	if codeOver, _ := doTempKeyJSON(t, r, "/api/tempkey?ttl=8761"); codeOver != 422 {
+		t.Errorf("ttl beyond max should be 422, got %d", codeOver)
+	}
+}
+
 func isPEM(s string) bool {
 	block, _ := pem.Decode([]byte(s))
 	return block != nil

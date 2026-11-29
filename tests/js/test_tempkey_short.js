@@ -4,7 +4,7 @@
 const path = require('path');
 const assert = require('assert');
 
-const { TempKeyManager, loadCurves } = require(path.join(__dirname, '..', '..', 'js', 'agent.js'));
+const { Config, TempKeyManager, loadCurves } = require(path.join(__dirname, '..', '..', 'js', 'agent.js'));
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
@@ -69,6 +69,14 @@ async function main() {
   const back = mgr.getOrCreate(24);
   assert.notStrictEqual(back.key_id, changed.key_id, '再次变更应再次重建');
   assert.strictEqual(back.ttl_seconds, 24 * 3600);
+
+  // ---------- 0.6.9 默认期限 365 天 (docs/API.MD 端点 25: 默认 8760h, 上限同步放宽) ----------
+  assert.strictEqual(Config.TEMPKEY_DEFAULT_TTL_HOURS, 8760);
+  assert.strictEqual(Config.TEMPKEY_MAX_TTL_HOURS, 8760);
+  const year = mgr.getOrCreate(Config.TEMPKEY_DEFAULT_TTL_HOURS);
+  assert.strictEqual(year.ttl_seconds, 8760 * 3600);
+  assert.strictEqual(year.expires_at - year.created_at, 8760 * 3600);
+  assert.strictEqual(mgr.getOrCreate(Config.TEMPKEY_DEFAULT_TTL_HOURS).key_id, year.key_id, '365 天 ttl 下幂等');
 
   // ---------- 内存验签/加密字段不被短格式污染 ----------
   assert.ok(Buffer.isBuffer(key.ecies_pub) && key.ecies_pub.length === 65, '内部 ecies_pub 应保持 65 字节未压缩');

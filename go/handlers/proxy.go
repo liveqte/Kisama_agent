@@ -185,7 +185,7 @@ func proxyErrorHandler(rw http.ResponseWriter, req *http.Request, err error) {
 // 上游用自签证书、证书已过期、主机名对不上、甚至目标根本就是明文 http，都属调用方与目标
 // 之间的事务：中转层替调用方做信任裁决，既超出职责，也直接让"中转内网设备/自签上游"这类
 // 正常用法不可用（0.4.8 起的严格默认即为此类误伤）。这与参考实现 kpng 一致
-// （nginx `proxy_ssl_verify off` / worker 直连，见 docs/API.MD 第 26 节），因此**默认不校验**。
+// （nginx `proxy_ssl_verify off` / worker 直连，见 docs/API.MD 11.1），因此**默认不校验**。
 //
 // 需要恢复"上游必须是公网 CA 签发且未过期"的严格语义时（例如确要防链路中间人）：
 //

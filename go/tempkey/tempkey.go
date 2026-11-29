@@ -29,7 +29,7 @@ type Entry struct {
 	EciesPrivateHex string
 	EciesPublicHex  string
 
-	// 下发字段 (format=short 短格式, 0.5.8 docs/API.MD 十四):
+	// 下发字段 (format=short 短格式, 0.5.8 docs/API.MD 9.1):
 	// ECDSA 私钥标量 hex(64) + 双曲线 33 字节压缩公钥 Base64
 	EcdsaPrivateHex string
 	EcdsaPublicB64  string

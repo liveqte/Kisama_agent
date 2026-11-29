@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""本地端口反代路由 /api/proxy (0.6.7, docs/API.MD 二十) 离线单元测试。
+"""本地端口反代路由 /api/proxy (0.6.7, docs/API.MD 11.2) 离线单元测试。
 
 覆盖:
 1. 共享回环转发核心 loopback_relay_request (hub req 帧与本地路由共用一份实现):
@@ -461,8 +461,10 @@ class _FakeHubRegistrar:
 
     def __init__(self, code):
         self._code = code
+        self.last_group = None
 
-    def register(self, hub_url, kname, ports=None, source="dynamic", wait_timeout=15.0):
+    def register(self, hub_url, kname, ports=None, source="dynamic", wait_timeout=15.0, group=""):
+        self.last_group = group
         snap = {"kname": kname, "ports": sorted(ports or []), "source": source}
         return (snap, self._code, "" if self._code is None else "boom")
 
@@ -509,6 +511,37 @@ class HubRegisterPortMergeTests(unittest.TestCase):
         resp = self._register(_FakeHubRegistrar(None), None)
         self.assertEqual(resp["status"], "ok")
         self.assertEqual(agent.proxy_runtime_ports("hub"), [], "缺省 ports 不改白名单")
+
+
+class HubRegisterGroupTests(unittest.TestCase):
+    """POST /api/hub 节点分组 (0.6.10 起): 非法 group 422 invalid_group 不保留注册项;
+    合法 group 归一化透传 registrar (持久化/注册帧上报由 registrar 链路负责)"""
+
+    def _register(self, registrar, group):
+        state = SimpleNamespace(hub_registrar=registrar, task_manager=None)
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        payload = agent.HubRegisterRequest(hub="https://hub.test/", kname="k1", group=group)
+        return asyncio.run(agent.register_hub(request, payload))
+
+    def test_invalid_group_422(self):
+        registrar = _FakeHubRegistrar(None)
+        resp = self._register(registrar, "bad group!")
+        self.assertEqual(resp.status_code, 422)
+        body = _json_of(resp)
+        self.assertEqual(body["code"], "invalid_group")
+        self.assertIsNone(registrar.last_group, "422 校验应发生在 registrar 调用之前 (不保留注册项)")
+
+    def test_valid_group_normalized_passthrough(self):
+        registrar = _FakeHubRegistrar(None)
+        resp = self._register(registrar, "  Edge1 ")
+        self.assertEqual(resp["status"], "ok")
+        self.assertEqual(registrar.last_group, "edge1")
+
+    def test_default_group_empty_passthrough(self):
+        registrar = _FakeHubRegistrar(None)
+        resp = self._register(registrar, None)
+        self.assertEqual(resp["status"], "ok")
+        self.assertEqual(registrar.last_group, "", "缺省 group = 根组 (空串)")
 
 
 class ProxyConfigEndpointTests(unittest.TestCase):
@@ -682,7 +715,7 @@ def _start_ws_upstream():
 
 
 class ProxyWSRouteTests(unittest.TestCase):
-    """本地反代 WS 透传 (0.6.7, docs/API.MD 20.6): 白名单拒绝 close 1008 / 回环 text/binary 保真"""
+    """本地反代 WS 透传 (0.6.7, docs/API.MD 11.2.6): 白名单拒绝 close 1008 / 回环 text/binary 保真"""
 
     def test_ws_passthrough_text_binary_query(self):
         from starlette.testclient import TestClient

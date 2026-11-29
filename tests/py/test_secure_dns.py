@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""内置加密 DNS (DoH, docs/API.MD 第十八节) 离线单元测试。
+"""内置加密 DNS (DoH, docs/API.MD 3.5) 离线单元测试。
 
 覆盖 (全部 mock 网络层, 不依赖外网):
 1. SecureDns 核心语义: 解析成功/缓存 TTL 截断/负缓存/服务器故障退避与换台/全部失败回落

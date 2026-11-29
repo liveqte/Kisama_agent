@@ -1,4 +1,4 @@
-// 任务元数据行 (0.6.2, docs/API.MD 四) 单测: 解析/剥离/盖章 + 身份感知整表规范化
+// 任务元数据行 (0.6.2, docs/API.MD 七) 单测: 解析/剥离/盖章 + 身份感知整表规范化
 // 运行: node tests/js/test_task_meta.js
 const { TaskManager, Config } = require('../../js/agent.js');
 const assert = require('assert');

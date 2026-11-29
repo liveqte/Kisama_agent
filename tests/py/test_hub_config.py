@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KMODE=3 配置解析 (0.6.6, docs/API.MD 十九) 离线测试 — 子进程读 env 后断言 Config。
+"""KMODE=3 配置解析 (0.6.6, docs/API.MD 十二) 离线测试 — 子进程读 env 后断言 Config。
 
 覆盖:
 1. KMODE=3 合法 (解析点 py :936 对 "3" 原样保留, 归一化只处理 2q/2quic)
@@ -21,7 +21,7 @@ _PROBE_CODE = (
     "import sys; sys.path.insert(0, r'{py}'); import agent as a; "
     "print(repr((a.Config.KMODE, a.Config.KHUB, a.Config.KHUB_PORTS, "
     "a.Config.KPROXY_PORTS, "
-    "a.Config.KHUB_PUBLIC_URL, "
+    "a.Config.KHUB_PUBLIC_URL, a.Config.KHUB_GROUP, "
     "a.Config.KISAMA_HUB_RETRY_BASE_SECONDS, a.Config.KISAMA_HUB_RETRY_MAX_SECONDS, "
     "a.Config.KISAMA_HUB_PING_INTERVAL, a.Config.KISAMA_HUB_MAX_BODY)))"
 ).format(py=str(PY_DIR))
@@ -42,28 +42,31 @@ def probe_env(env_extra):
 class HubConfigEnvTest(unittest.TestCase):
 
     def test_kmode3_full_config(self):
-        kmode, khub, ports, kproxy_ports, pub, base, mx, ping, max_body = probe_env({
+        kmode, khub, ports, kproxy_ports, pub, group, base, mx, ping, max_body = probe_env({
             "KMODE": "3",
             "KHUB": "http://hub.example.com/",
             "KHUB_PORTS": "7788, 9090, abc, 0, 70000, 8080, 7788",
             "KPROXY_PORTS": "3000, 5173, x, 0, 99999, 3000",
             "KHUB_PUBLIC_URL": "https://pub.example.com/hub///",
+            "KHUB_GROUP": "  Edge1 ",
         })
         self.assertEqual(kmode, "3")
         self.assertEqual(khub, "http://hub.example.com")  # 尾斜杠剥除
         self.assertEqual(ports, (7788, 8080, 9090))       # 非法/越界忽略, 去重排序
         self.assertEqual(kproxy_ports, (3000, 5173))      # 本地组 env 下限, 同口径解析
         self.assertEqual(pub, "https://pub.example.com/hub")  # 公网基址修正值, 多重尾斜杠剥除
+        self.assertEqual(group, "edge1")                  # 节点分组, TrimSpace+小写归一化 (0.6.10 起)
         self.assertEqual((base, mx, ping), (2.0, 60.0, 20.0))
         self.assertEqual(max_body, 64 * 1024 * 1024)
 
     def test_kmode3_without_hub(self):
-        kmode, khub, ports, kproxy_ports, pub, *_ = probe_env({"KMODE": "3"})
+        kmode, khub, ports, kproxy_ports, pub, group, *_ = probe_env({"KMODE": "3"})
         self.assertEqual(kmode, "3")
         self.assertEqual(khub, "")
         self.assertEqual(ports, ())
         self.assertEqual(kproxy_ports, ())  # KPROXY_PORTS 缺省空 (本地反代禁用)
         self.assertEqual(pub, "")  # KHUB_PUBLIC_URL 缺省空 (未配置=不上报)
+        self.assertEqual(group, "")  # KHUB_GROUP 缺省空 (=根组)
 
     def test_retry_env_overrides(self):
         *_, base, mx, ping, max_body = probe_env({

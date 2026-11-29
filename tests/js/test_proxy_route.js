@@ -1,4 +1,4 @@
-// 本地端口反代路由 /api/proxy (0.6.7, docs/API.MD 二十) 离线单元测试。
+// 本地端口反代路由 /api/proxy (0.6.7, docs/API.MD 11.2) 离线单元测试。
 // 运行: node tests/js/test_proxy_route.js
 //
 // 覆盖:

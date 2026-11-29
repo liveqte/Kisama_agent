@@ -1,4 +1,4 @@
-"""host marks (baseinfo.marks) unit tests, docs/API.MD section 15.
+"""host marks (baseinfo.marks) unit tests, docs/API.MD 4.3.
 
 Run: python tests/py/test_marks.py
 No agent server is started; all roots are injected into temporary fixtures.
@@ -199,7 +199,7 @@ class MarksProbeTest(unittest.TestCase):
         (self.proc / "self" / "status").write_text("Name:\tagent\n", encoding="utf-8")
         self.assertFalse(agent._marks_cap_eff_bit(21))
 
-    # ---------- netadmin: CapEff bit12 (CAP_NET_ADMIN), docs/API.MD 15.17 ----------
+    # ---------- netadmin: CapEff bit12 (CAP_NET_ADMIN), docs/API.MD 4.3.17 ----------
     def test_netadmin_hit_when_cap_eff_bit12_set(self):
         (self.proc / "self" / "status").write_text(
             "Name:\tagent\nCapEff:\t0000000000001000\n", encoding="utf-8"
@@ -268,7 +268,7 @@ class MarksProbeTest(unittest.TestCase):
              mock.patch.object(self.collector, "_mark_kmode2", return_value=False):
             self.assertEqual(self.collector._detect_marks(), ["kvm"])
 
-    # ---------- config marks: kstore / kmode1 / kmode2 (docs/API.MD 15.8-15.10) ----------
+    # ---------- config marks: kstore / kmode1 / kmode2 (docs/API.MD 4.3.8-4.3.10) ----------
     KSTORE_KEY_HEX = "ab" * 32
 
     @staticmethod
@@ -315,7 +315,7 @@ class MarksProbeTest(unittest.TestCase):
 
     def test_kmode_marks_by_config_value(self):
         # 2q/2quic → "2" 的归一化发生在 Config 定义处 (py :936), marks 只消费归一化结果;
-        # 0.6.6 新增 kmode3 (KMODE=3 kisama-hub 出站隧道, docs/API.MD 15.11)
+        # 0.6.6 新增 kmode3 (KMODE=3 kisama-hub 出站隧道, docs/API.MD 4.3.11)
         cases = {
             "0": (False, False, False),
             "1": (True, False, False),
@@ -359,7 +359,7 @@ class MarksProbeTest(unittest.TestCase):
             self.assertEqual(self.collector._detect_marks(), ["kmode1"])
 
     def test_detect_marks_non_linux_outputs_only_config_marks(self):
-        # 配置类标记与平台无关: 非 Linux 跳过主机探测, 仍输出配置类标记 (docs/API.MD 15.1)
+        # 配置类标记与平台无关: 非 Linux 跳过主机探测, 仍输出配置类标记 (docs/API.MD 4.3.1)
         with mock.patch.object(agent.platform, "system", return_value="Windows"), \
              mock.patch.object(self.collector, "_mark_kstore", return_value=True), \
              mock.patch.object(agent.Config, "KMODE", "1"):

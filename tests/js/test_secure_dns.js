@@ -1,4 +1,4 @@
-// 内置加密 DNS (DoH, docs/API.MD 第十八节) 离线单元测试
+// 内置加密 DNS (DoH, docs/API.MD 3.5) 离线单元测试
 // 覆盖: resolve 解析/缓存 TTL 截断/负缓存/服务器故障退避与换台/全部失败回落、
 //       dns.lookup 包装语义 (IP 字面量直通、family 过滤、all 形态、ENOTFOUND)、
 //       installDnsHook (off 不安装 / on 安装且幂等 / KISAMA_DOH_SERVERS 解析)

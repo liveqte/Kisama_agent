@@ -1,4 +1,4 @@
-"""kisama-skill 生产明文认证模式 (x-encrypted: plain) 单测 (docs/API.MD 第十节)
+"""kisama-skill 生产明文认证模式 (x-encrypted: plain) 单测 (docs/API.MD 2.3)
 
 不启动 agent、不触网：桩掉底层 _http，但响应仍走真实的 _decode_response，
 以便断言"头部判定 → 请求体形态"这条可见链路。

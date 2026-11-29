@@ -524,7 +524,7 @@ class NoiseKeyGenerator {
   }
 }
 // ============================================================================
-// 🔌 KMODE=3 kisama-hub 中继 — 模块级工具 (docs/API.MD 十九, 0.6.6)
+// 🔌 KMODE=3 kisama-hub 中继 — 模块级工具 (docs/API.MD 十二, 0.6.6)
 // 与 py 端同源契约: 注册名校验 / ws 地址推导 / 回环头过滤 / 指数退避
 // ============================================================================
 const HUB_RESERVED_KNAMES = new Set(['api', 'agents', 'health', 'tunnel', 'static', 'sub', 'favicon.ico']);
@@ -570,6 +570,20 @@ function hubPublicUrlError(url) {
   return null;
 }
 
+const HUB_GROUP_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+function hubGroupError(group) {
+  // 节点分组校验 (与 hub 端 ValidateGroup 同源契约, 0.6.10 起); 返回错误文本, 合法返回 null
+  // 空值 = 根组 (合法缺省)。调用方先 trim+小写归一化; 非法值 agent 端告警回退根组不阻断注册
+  // (hub 端同规则硬拒绝作纵深)。仅订阅视图组织, 不是访问控制 (docs/API.MD 12.2/12.4)。
+  const normalized = (group || '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (!HUB_GROUP_RE.test(normalized)) {
+    return `group '${normalized}' 非法: 限 1-63 字符小写字母/数字/连字符, 首位字母或数字`;
+  }
+  return null;
+}
+
 function deriveHubWsUrl(hubUrl) {
   // KHUB 基址 → 隧道 WS 地址 (https→wss, http→ws, 裸 host 按 ws)
   const url = (hubUrl || '').trim().replace(/\/+$/, '');
@@ -590,7 +604,7 @@ function filterLoopbackHeaders(headers) {
 }
 
 // ============================================================================
-// 📡 本地端口反代路由 (0.6.7, docs/API.MD 二十): 回环转发核心 (一份实现两处消费,
+// 📡 本地端口反代路由 (0.6.7, docs/API.MD 11.2): 回环转发核心 (一份实现两处消费,
 // 与 py 端 loopback_relay_request 同源契约)。hub req 帧路径 (HubTunnelManager._handleReq,
 // whitelist=HUB 组聚合, requestFn=注入缝) 与本地路由路径 (/api/proxy/{port}/*,
 // whitelist=本地组聚合, forwardedFor=真实客户端 IP) 共用同一份实现。
@@ -598,7 +612,7 @@ function filterLoopbackHeaders(headers) {
 const PROXY_STRIPPED_AUTH_HEADERS = ['x-nonce', 'x-timestamp', 'x-auth-token', 'x-aes-encrypted',
   'x-encrypted', 'x-agent-version'];
 
-// 📡 运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 20.2/20.8): 两组独立管理 ——
+// 📡 运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 11.2.2/11.2.8): 两组独立管理 ——
 // HUB 组 (env KHUB_PORTS ∪ hub 运行时) 只约束 hub 链路端口反代 (/{KNAME}/{PORT}/*, 0.6.6);
 // 本地组 (env KPROXY_PORTS ∪ 本地运行时) 只约束本地路由 /api/proxy/{port} 与 /api/proxyws/{port}。
 // 运行时列表经 POST /api/proxy/config (scope 区分组, 整体覆盖) 设置, KSTORE data.proxyports
@@ -652,7 +666,7 @@ function proxySetRuntimePorts(group, ports) {
 }
 
 function proxyMergeRuntimePorts(group, ports) {
-  // 并入组运行时白名单 (POST /api/hub 注册端口并入 HUB 组, docs/API.MD 19.9/20.8):
+  // 并入组运行时白名单 (POST /api/hub 注册端口并入 HUB 组, docs/API.MD 12.9/11.2.8):
   // 同组只增不覆盖, 同规则静默过滤
   if (!PROXY_RUNTIME_PORTS[group]) PROXY_RUNTIME_PORTS[group] = new Set();
   const cleaned = cleanPortList(ports);
@@ -660,7 +674,7 @@ function proxyMergeRuntimePorts(group, ports) {
 }
 
 async function proxyWsRelayHandler(ws, req) {
-  // 📡 本地端口反代 WS 透传 (0.6.7, docs/API.MD 20.6): 白名单唯一门禁 (匿名放行, Owner 拍板
+  // 📡 本地端口反代 WS 透传 (0.6.7, docs/API.MD 11.2.6): 白名单唯一门禁 (匿名放行, Owner 拍板
   // 2026-11-18) —— 回环拨 ws://127.0.0.1:{port} 双向泵 (text/binary 保真); 白名单拒绝不发起
   // 回环连接 (close 1008, 与 HTTP 端口反代 403 同语义); CONNECTING 缓冲镜像 HubWSStream._pendingFromHub
   const port = parseInt(req.params.port, 10);
@@ -826,7 +840,7 @@ function httpRequestStream(method, url, headers, body, timeoutMs) {
 }
 
 async function relayLoopbackHttp(opts) {
-  // 缓冲版 (hub req 帧路径用, docs/API.MD 十九/二十): prepare 前置层 + httpRequestRaw 全量
+  // 缓冲版 (hub req 帧路径用, docs/API.MD 十二/11.2): prepare 前置层 + httpRequestRaw 全量
   // 收集 + 响应体超限检查 — 白名单语义一份实现。
   // opts: { port, whitelist, method, path, query, headers, body, maxBody, relayTimeout(ms),
   //         requestFn(注入缝), forwardedFor } → { status, headers, body }
@@ -1011,14 +1025,15 @@ class Config {
   
   static ECDSA_PUBLIC_KEY_PEM = Config._getConfigValue('ECDSA_PUBKEY', 'keys/agent_ecdsa_pub.pem') || 'ECDSA公钥内容';
   static ECIES_PUBLIC_KEY_PEM = Config._getConfigValue('ECIES_PUBKEY', 'keys/agent_ecies_pub.b64') || 'ECIES公钥内容';
-  static TEMPKEY_DEFAULT_TTL_HOURS = parseInt(process.env.TEMPKEY_TTL || '24', 10);
-  static TEMPKEY_MAX_TTL_HOURS = parseInt(process.env.TEMPKEY_MAX_TTL || '168', 10);
+  // 0.6.9: 默认/上限 24→8760 小时 (365 天, docs/API.MD 端点 25); 幂等/ttl 变更轮换语义不变
+  static TEMPKEY_DEFAULT_TTL_HOURS = parseInt(process.env.TEMPKEY_TTL || '8760', 10);
+  static TEMPKEY_MAX_TTL_HOURS = parseInt(process.env.TEMPKEY_MAX_TTL || '8760', 10);
 
   static FILE_ROOT = resolveSafeFileRoot();
   static MAX_UPLOAD_SIZE = parseInt(process.env.MAX_UPLOAD_SIZE || '104857600');
   static FOLLOW_SYMLINKS = (process.env.FOLLOW_SYMLINKS || 'false').toLowerCase() === 'true';
 
-  // 🔐 0.6.1 M10 下载加密契约 (docs/API.MD 下载加密小节): x-dl-enc:1 且文件 ≤ 此值(字节)时,
+  // 🔐 0.6.1 M10 下载加密契约 (docs/API.MD 端点 9 下载加密契约): x-dl-enc:1 且文件 ≤ 此值(字节)时,
   // /api/file/download 响应走 0.5.6 AES-256-GCM(session_key) 容器并盖 x-encrypted: true;
   // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与整读
   // 内存代价。0 = 关闭加密 (恒明文)。
@@ -1055,16 +1070,20 @@ class Config {
   static KNAME_KEY = (process.env.KNAME_KEY || '').trim();
   // 域名文件路径, 缺省 $HOME/domain.txt, 支持 $HOME / ~ 前缀
   static KPATH = process.env.KPATH || '';
-  // KMODE=3 kisama-hub 中继 (docs/API.MD 十九): KHUB=hub 基址 (ws/wss 由 scheme 推导),
+  // KMODE=3 kisama-hub 中继 (docs/API.MD 十二): KHUB=hub 基址 (ws/wss 由 scheme 推导),
   // KNAME 复用为 hub 注册名 (独立于 shz.al 的校验, hubKnameError 判定);
   // KHUB_PORTS=HUB 组反代白名单 env 下限 (逗号分隔, 缺省空=禁用; 非法条目忽略),
-  // KPROXY_PORTS=本地组反代白名单 env 下限 (0.6.7 续批六分组口径), 两组互不影响 (docs/API.MD 20.2);
+  // KPROXY_PORTS=本地组反代白名单 env 下限 (0.6.7 续批六分组口径), 两组互不影响 (docs/API.MD 11.2.2);
   // 重试/心跳/限额与 py 端同键名 env 可调
   static KHUB = normalizeHubUrl(process.env.KHUB || '');
   // KHUB_PUBLIC_URL=hub 对面板/客户端暴露的公网基址覆盖值 (可选, 0.6.6 续批二): 注册时经
   // public_url 字段上报, hub 拼订阅/页面/ack url 时优先用它; 未配置时缺省自动上报本轮实际 Hub
   // 基址, 本变量用于内网 KHUB 等派生值 ≠ 公网地址的部署; 非法值告警并回退本轮实际 Hub 基址 (hubPublicUrlError 判定)
   static KHUB_PUBLIC_URL = (process.env.KHUB_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  // KHUB_GROUP=节点分组 (可选, 0.6.10 起): 注册时经 group 字段上报, hub /sub 可按组过滤订阅
+  // (docs/API.MD 12.2/12.3); 空缺省=根组 (无组, 行为与不配置完全一致); 与 11.2.8 反代白名单
+  // 分组无关; 非法值在 HubTunnelManager 构造时告警回退根组, 不阻断注册 (hubGroupError 判定)
+  static KHUB_GROUP = (process.env.KHUB_GROUP || '').trim().toLowerCase();
   static KHUB_PORTS = parseHubPorts(process.env.KHUB_PORTS || '');
   static KPROXY_PORTS = parseHubPorts(process.env.KPROXY_PORTS || '');
   static KISAMA_HUB_RETRY_BASE_SECONDS = parseFloat(process.env.KISAMA_HUB_RETRY_BASE_SECONDS || '2') || 2;
@@ -1072,13 +1091,13 @@ class Config {
   static KISAMA_HUB_PING_INTERVAL = parseFloat(process.env.KISAMA_HUB_PING_INTERVAL || '20') || 20;
   static KISAMA_HUB_RELAY_TIMEOUT = parseFloat(process.env.KISAMA_HUB_RELAY_TIMEOUT || '60') || 60;
   static KISAMA_HUB_MAX_BODY = parseInt(process.env.KISAMA_HUB_MAX_BODY || String(64 * 1024 * 1024), 10) || 64 * 1024 * 1024;
-  // 内置加密 DNS (DoH, docs/API.MD 第十八节): 'off'=系统解析 (默认, 零行为变化);
+  // 内置加密 DNS (DoH, docs/API.MD 3.5): 'off'=系统解析 (默认, 零行为变化);
   // 'on'=全部出站域名解析走 DoH JSON API 防污染。KISAMA_DOH_SERVERS 逗号分隔自定义
   // DoH 服务器链, 缺省 阿里 223.5.5.5 → Cloudflare 1.1.1.1 → Google 8.8.8.8
   static DNS_MODE = (process.env.KISAMA_DNS || 'off').trim().toLowerCase();
   static DOH_SERVERS = (process.env.KISAMA_DOH_SERVERS || '').trim();
   static DOH_SERVERS_DEFAULT = ['https://223.5.5.5/resolve', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/resolve'];
-  static AGENT_VERSION = process.env.AGENT_VERSION || '0.6.9-js';
+  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.0-js';
   static SESSION_KEY = crypto.randomBytes(32).toString('base64');
   // static SESSION_KEY =""
   static NOISE_KEYS_INTERNAL = NoiseKeyGenerator.generatePair();
@@ -1100,7 +1119,7 @@ class Config {
     this.NOISE_KEY.controller.private = fresh.control.private_b64;
     this.SESSION_KEY = crypto.randomBytes(32).toString('base64');
     // status 有缓存且含动态数据, 必须同步失效; baseinfo 的 P/T 系统快照不含凭证,
-    // 轮换只换响应阶段装配的凭证, 不再清空 (docs/API.MD 16.4 第 4 条)
+    // 轮换只换响应阶段装配的凭证, 不再清空 (docs/API.MD 4.4.3 第 4 条)
     this._status_cache = null;
     this._status_cache_time = 0;
     Logger.warn('🔄 [SECURITY] 临时密钥过期, 已轮换 SESSION_KEY 与控制端 Noise 密钥对 (合法控制端需重新认证获取 baseinfo 新密钥)');
@@ -1326,7 +1345,7 @@ class Config {
 }
 
 // ============================================================================
-// 🌐 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 第十八节)
+// 🌐 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 3.5)
 // ============================================================================
 // 出站域名解析统一走 DNS-over-HTTPS JSON API, 防御本地 DNS 污染/劫持:
 // - 覆盖面: 包装 dns.lookup 即覆盖 http/https/tls/net 全部进程内出站解析 (含 argo
@@ -1653,7 +1672,7 @@ class TempKeyManager {
     const eciesPriv = crypto.randomBytes(32);
     const eciesPub = Buffer.from(secp256k1.getPublicKey(eciesPriv, false));
 
-    // 3. 短格式下发字段 (0.5.8, docs/API.MD 十四): ECDSA 私钥标量 hex + 双曲线压缩公钥 Base64
+    // 3. 短格式下发字段 (0.5.8, docs/API.MD 9.1): ECDSA 私钥标量 hex + 双曲线压缩公钥 Base64
     const ecdsaJwk = privateKey.export({ format: 'jwk' });
     const ecdsaSpkiDer = publicKey.export({ type: 'spki', format: 'der' });
     const ecdsaPub65 = ecdsaSpkiDer.subarray(ecdsaSpkiDer.length - 65);
@@ -1797,7 +1816,7 @@ class CryptoManager {
       return JSON.stringify(data);
     }
     if (!this.eciesPubkey) {
-      // 🌟 x-encrypted 模式位规范 (docs/API.MD 第十节)：生产模式禁止明文回退，抛错转 500
+      // 🌟 x-encrypted 模式位规范 (docs/API.MD 2.3)：生产模式禁止明文回退，抛错转 500
       throw new Error('ECIES public key not initialized, cannot encrypt response');
     }
 
@@ -1849,7 +1868,7 @@ class CryptoManager {
     }
   }
 
-  // 🔐 encryptData: decryptData 的对称操作 (0.5.6 响应加密用, docs/API.MD 十二)。
+  // 🔐 encryptData: decryptData 的对称操作 (0.5.6 响应加密用, docs/API.MD 2.4)。
   // 输出 Base64(JSON{nonce, tag, ciphertext}), nonce 每次随机 12 字节, 与客户端 aes_gcm_open 契约一致。
   encryptData(plaintextBuffer, rawKeyBuffer) {
     if (!rawKeyBuffer || rawKeyBuffer.length !== 32) {
@@ -1902,11 +1921,11 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
       return next();
     }
 
-    // === 阶段 0.5: 安装 x-encrypted 模式位出口拦截器（docs/API.MD 第十节）===
+    // === 阶段 0.5: 安装 x-encrypted 模式位出口拦截器（docs/API.MD 2.3）===
     // 必须先于 OPTIONS/HEAD 与 DEBUG 早退安装，确保 debug 一切响应恒 false、生产匿名响应不设头
     const originalSend = res.send;
     res.send = function(data) {
-      // 📡 /api/proxy/* 本地端口反代 (0.6.7, docs/API.MD 二十): 响应原样透传 ——
+      // 📡 /api/proxy/* 本地端口反代 (0.6.7, docs/API.MD 11.2): 响应原样透传 ——
       // 不缓冲、不加密、不改写头, 上游 content-type 与字节保真 (请求侧验签照常)
       if (req.path.startsWith('/api/proxy/')) {
         return originalSend.call(this, data);
@@ -1925,7 +1944,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
           if (req.is_authenticated) {
             let encoded;
             if (req.path === '/api/baseinfo') {
-              // 🔐 0.5.6 (docs/API.MD 十二): baseinfo 恒走 ECIES —— 密钥分发握手。
+              // 🔐 0.5.6 (docs/API.MD 2.4): baseinfo 恒走 ECIES —— 密钥分发握手。
               // 按验签来源选择对应 ECIES 公钥: 静态密钥->静态公钥, 临时密钥->临时公钥
               const jsonData = typeof data === 'string' ? JSON.parse(data) : data;
               let targetPub = null;
@@ -1971,7 +1990,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
     // express 默认 404 等经 res.end 直出的场景）也必须携带 false
     const originalEnd = res.end;
     res.end = function(...endArgs) {
-      // /api/proxy/* 反代响应不盖章 (字节保真, 0.6.7 docs/API.MD 二十)
+      // /api/proxy/* 反代响应不盖章 (字节保真, 0.6.7 docs/API.MD 11.2)
       if (Config.DEBUG && !req.path.startsWith('/api/proxy/') && !res.get('x-encrypted')) {
         res.set('x-encrypted', 'false');
       }
@@ -2013,7 +2032,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
     // 🌟 3. 核心修复：直接执行真验签 (静态 + 有效期内临时密钥), 不再套用 if(req.is_authenticated) 的死锁外壳
     try {
       // 🔐 签名绑定 method/path/body 摘要：req.body 已由前置 express.text/urlencoded 解析
-      // (fileraw 与 /api/proxy 数据面除外——大文件裸流与反代透传体 (任意二进制, docs/API.MD 二十)
+      // (fileraw 与 /api/proxy 数据面除外——大文件裸流与反代透传体 (任意二进制, docs/API.MD 11.2)
       // 统一按空 body 计算摘要; /api/proxy/config 管理端点无特例, 0.6.7 续批四起按十二节
       // v2 规范签真实 body —— 空体特例曾使按规范签名的面板 401)
       let bodyBuf = Buffer.alloc(0);
@@ -2216,7 +2235,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
     };
   }
 
-  // ---------------- 主机标记 marks 探测 (只读/无子进程/无网络, 见 API.MD 十五) ----------------
+  // ---------------- 主机标记 marks 探测 (只读/无子进程/无网络, 见 API.MD 4.3) ----------------
   static MARKS_PROC_ROOT = '/proc';
   static MARKS_DEV_ROOT = '/dev';
   static MARKS_ETC_ROOT = '/etc';
@@ -2225,7 +2244,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
 
   detectMarks() {
     const marks = [];
-    // 主机探测标记仅 Linux 语义; 配置类标记与平台无关 (docs/API.MD 15.1)
+    // 主机探测标记仅 Linux 语义; 配置类标记与平台无关 (docs/API.MD 4.3.1)
     if (process.platform === 'linux') {
       const probes = [
         ['root', () => this._markRoot()],
@@ -2243,7 +2262,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
         }
       }
     }
-    // 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 15.8-15.16): agent 自身配置事实,
+    // 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 4.3.8-4.3.16): agent 自身配置事实,
     // 非 Linux 同样输出; KMODE 已在 Config 归一化 (2q/2quic → '2')
     const configProbes = [
       ['kstore', () => this._markKstore()],
@@ -2279,7 +2298,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
   }
 
   _markKmode3() {
-    // KMODE 配置为 3 (kisama-hub 出站隧道中继, docs/API.MD 十九)
+    // KMODE 配置为 3 (kisama-hub 出站隧道中继, docs/API.MD 十二)
     return Config.KMODE === '3';
   }
 
@@ -2824,7 +2843,7 @@ function isPathInsideFileRoot(p) {
 }
 
 // ============================================================================
-// 🗜️ ZIP 归档器 (0.5.4, docs/API.MD 12.1/12.2): Node 标准库无 zip 归档支持,
+// 🗜️ ZIP 归档器 (0.5.4, docs/API.MD 端点 12.1/12.2): Node 标准库无 zip 归档支持,
 //    基于 zlib 手写精简 ZIP 读写 (不引入新依赖)。仅支持 store(0)/deflate(8),
 //    加密条目与 zip64 条目在解压时跳过并计入 skipped。
 // ============================================================================
@@ -3634,7 +3653,7 @@ class FileManager {
     };
   }
 
-  // ================= ZIP 压缩/解压 (0.5.4, docs/API.MD 12.1/12.2) =================
+  // ================= ZIP 压缩/解压 (0.5.4, docs/API.MD 端点 12.1/12.2) =================
 
   static _displayPath(fullPath) {
     return path.relative(Config.FILE_ROOT, fullPath) || '.';
@@ -3941,7 +3960,7 @@ class FileManager {
 }
 
 // ============================================================================
-// 💾 任务持久化 (0.5.7, docs/API.MD 十三)
+// 💾 任务持久化 (0.5.7, docs/API.MD 7.1)
 // - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
 //   持久化关闭 (fail-closed, 绝不明文落盘)
 // - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc
@@ -4069,14 +4088,16 @@ class TaskStore {
       const crontasks = {};
       for (const [k, v] of Object.entries(data.crontasks || {})) crontasks[String(k)] = String(v);
       // hub 注册任务子类型 (data.hubregs, 0.6.6 续批): 结构化条目 {hub, kname, ports}, 非法条目静默过滤
+      // 0.6.10 起条目含可选 group (节点分组; 老版本条目缺省空=根组)
       state.hubregs = (Array.isArray(data.hubregs) ? data.hubregs : [])
         .filter((r) => r && typeof r.hub === 'string' && typeof r.kname === 'string')
         .map((r) => ({
           hub: r.hub,
           kname: r.kname,
-          ports: Array.isArray(r.ports) ? r.ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535) : []
+          ports: Array.isArray(r.ports) ? r.ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535) : [],
+          group: String(r.group || '').trim().toLowerCase()
         }));
-      // 反代运行时白名单 (0.6.7 续批六, docs/API.MD 20.8): 对象形状 {"hub":[..],"local":[..]},
+      // 反代运行时白名单 (0.6.7 续批六, docs/API.MD 11.2.8): 对象形状 {"hub":[..],"local":[..]},
       // 各组整数端口列表, 非法条目静默过滤; 兼容旧平铺数组形状 (归入本地组)
       const _cleanPP = (arr) => (Array.isArray(arr) ? arr : []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
       if (data.proxyports && !Array.isArray(data.proxyports)) {
@@ -4084,7 +4105,7 @@ class TaskStore {
       } else {
         state.proxyports = { hub: [], local: _cleanPP(data.proxyports) };
       }
-      // argo shz.al 绑定 (0.6.8, docs/API.MD 七/十三): 条目 {port, name, key?} — key 仅显式
+      // argo shz.al 绑定 (0.6.8, docs/API.MD 十/7.1): 条目 {port, name, key?} — key 仅显式
       // 指定时持久化 (派生密钥 name+"123" 确定性可重算); 非法条目静默过滤
       state.argobinds = (Array.isArray(data.argobinds) ? data.argobinds : [])
         .filter((b) => b && typeof b.name === 'string' && b.name
@@ -4116,7 +4137,8 @@ class TaskStore {
       .map((r) => ({
         hub: String(r.hub),
         kname: String(r.kname),
-        ports: (r.ports || []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+        ports: (r.ports || []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535),
+        group: String(r.group || '').trim().toLowerCase()
       }));
     return TaskStore.save(Config.onetasks, Config.crontasks);
   }
@@ -4129,7 +4151,7 @@ class TaskStore {
   }
 
   static saveProxyports(ports) {
-    // 落盘反代运行时白名单 (additive 键, 0.6.7 续批六 docs/API.MD 20.8): 接受对象形状
+    // 落盘反代运行时白名单 (additive 键, 0.6.7 续批六 docs/API.MD 11.2.8): 接受对象形状
     // {"hub":[..],"local":[..]} (兼容平铺数组 → 归入本地组); 未启用/只读时返回 false 且不更新内存字段
     const state = TaskStore.state;
     if (!state.enabled || state.locked) return false;
@@ -4156,7 +4178,7 @@ class TaskStore {
   }
 
   static saveArgobinds(items) {
-    // 落盘 argo shz.al 绑定集合 (additive 键, 0.6.8 docs/API.MD 七/十三); 未启用/只读时返回
+    // 落盘 argo shz.al 绑定集合 (additive 键, 0.6.8 docs/API.MD 十/7.1); 未启用/只读时返回
     // false 且不更新内存字段。条目 {port, name, key?} — key 仅显式指定时持久化 (派生密钥
     // name+"123" 确定性可重算, 缺省场景 KSTORE 无密钥材料)
     const state = TaskStore.state;
@@ -4246,7 +4268,7 @@ class TaskManager {
     };
   }
 
-  // ==================== 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 四) ====================
+  // ==================== 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 七) ====================
   // 任务身份 = 脚本首行保留注释 `kisama-task: id=<创建ms> updated=<修改ms>`
   // (Unix `#` / Windows `rem` 注释语法, 随脚本逐字往返; POST 设置时在此规范化盖章:
   //  同任务内容未变→幂等保留原 id/updated, 内容变化→保留 id 刷新 updated, 全新任务→赋 id=now)
@@ -4376,7 +4398,7 @@ class TaskManager {
     Config.onetasks = tasks && tasks.length > 0 ? TaskManager.normalizeOnetimeTasks(tasks, Config.onetasks) : [];
 
     const executed = [];
-    // 💾 单次执行语义 (0.5.7, docs/API.MD 十三): InitTask 已消费 (boot 恢复执行过
+    // 💾 单次执行语义 (0.5.7, docs/API.MD 7.1): InitTask 已消费 (boot 恢复执行过
     // 或本生命周期已执行过) 则只更新列表+落盘, 不再自动触发; 空列表不消费标记
     if (Config.InitTask && Config.onetasks.length > 0) {
       for (let i = 0; i < Config.onetasks.length; i++) {
@@ -4557,7 +4579,7 @@ class TaskManager {
     };
   }
 
-  // 💾 持久化恢复 (0.5.7, docs/API.MD 十三): main 中 listen 之前调用, 离线自治。
+  // 💾 持久化恢复 (0.5.7, docs/API.MD 7.1): main 中 listen 之前调用, 离线自治。
   // - 恢复定时任务: 复用 setCronTasks 重建 node-cron 调度 (内容原样回写存储, 无副作用)
   // - 恢复启动任务: 后台执行一次 (不阻塞 HTTP 就绪), 完成后置 InitTask=false,
   //   远端再 POST /api/task/onetime 不会二次触发 (单次执行语义)
@@ -8974,7 +8996,7 @@ class ArgoTunnelManager {
 
   async create(port, duplicate, quic = false, opts = null) {
     // 0.6.8: opts = {source: 'api'|'kmode'|'restore', shz: bool, shzName, shzKey} —
-    // shz=true 或 shzName/shzKey 任一非空即创建后绑定 shz.al 上报 (docs/API.MD 七);
+    // shz=true 或 shzName/shzKey 任一非空即创建后绑定 shz.al 上报 (docs/API.MD 十);
     // 校验失败 400 / 端口已有绑定 409 均在注册前拦截, 不产生孤儿隧道
     const source = (opts && opts.source) || 'api';
     const shz = !!(opts && opts.shz);
@@ -9037,7 +9059,7 @@ class ArgoTunnelManager {
       // 0.6.8 隧道来源: kmode=KMODE=1/2 启动自建 | api=/api/argo 动态创建 | restore=KSTORE 绑定恢复;
       // kmode 来源不进动态绑定体系 (不可 bind、不持久化, 防止两个位置管理同一隧道)
       source: source,
-      // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): null=未绑定; 绑定后换域名自动重报 (409->PUT 覆盖)
+      // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): null=未绑定; 绑定后换域名自动重报 (409->PUT 覆盖)
       shzName: null,
       shzKey: null,
       shzKeyExplicit: false,
@@ -9071,7 +9093,7 @@ class ArgoTunnelManager {
   }
 
   // ------------------------------------------------------------------
-  // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): 绑定 / 解绑 / 持久化
+  // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): 绑定 / 解绑 / 持久化
   // ------------------------------------------------------------------
   _applyBind(entry, name, key, explicitKey = false) {
     // 写绑定字段 + 设置逐条目回调 (守护重建换域名时按绑定名重报, 409->PUT 覆盖);
@@ -9127,7 +9149,7 @@ class ArgoTunnelManager {
   }
 
   async bind(port, tunnelDomain, shzName = null, shzKey = null) {
-    // 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 七)
+    // 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 十)
     // - 参数校验 400 (KNAME 派生失败 / 显式名非法 / 显式密钥 <8 字符)
     // - KMODE=1/2 自建隧道不可绑定 409 (语义冲突防护, 防止两个位置管理同一隧道)
     // - 端口已被其他隧道绑定 409; 重复绑定同一隧道 = 幂等重报
@@ -9429,7 +9451,7 @@ class ArgoTunnelManager {
 }
 
 // ============================================================================
-// 🔌 KMODE=3 kisama-hub 出站隧道 (docs/API.MD 十九, 0.6.6)
+// 🔌 KMODE=3 kisama-hub 出站隧道 (docs/API.MD 十二, 0.6.6)
 // - agent 主动向 hub 建立出站 WebSocket 长连接 (ws/wss 由 KHUB scheme 推导), 首帧注册;
 // - hub 把 /{KNAME}/api/* 与 /{KNAME}/{PORT}/* 的外部请求封装成 req 帧经隧道下发:
 //   api 模式回环到 agent 自身服务 (验签/加密/白名单全链路不变, 中间件零改动),
@@ -9445,7 +9467,7 @@ class HubTunnelManager {
   // 测试注入缝 (生产恒为 null, 参照 ArgoTunnelManager._requester 模式):
   // - _wsFactory(url) → WebSocket 实例 (生产 → new WebSocket(url))
   // - _request(method, url, headers, body) → Promise<{status, headers, body}>
-  constructor(hubUrl, kname, port, ports, logger, source = 'startup') {
+  constructor(hubUrl, kname, port, ports, logger, source = 'startup', group = '') {
     this.hubUrl = normalizeHubUrl(hubUrl);
     this.kname = (kname || '').trim().toLowerCase();
     this.port = parseInt(port, 10);
@@ -9460,6 +9482,15 @@ class HubTunnelManager {
       this.publicUrl = null;
     } else {
       this.publicUrl = (Config.KHUB_PUBLIC_URL || '').trim().replace(/\/+$/, '') || null;
+    }
+    // KHUB_GROUP 节点分组 (可选, 0.6.10 起): 注册时上报 group 字段, hub /sub 按组过滤;
+    // 空缺省 = 根组; 非法值告警回退根组不阻断注册 (与 KHUB_PUBLIC_URL 非法回退同风格)
+    const grpErr = hubGroupError(group);
+    if (grpErr) {
+      this.log.warn(`[KMODE3] ⚠️ ${grpErr} (源值 ${JSON.stringify(group)}), 回退根组上报`);
+      this.group = '';
+    } else {
+      this.group = (group || '').trim().toLowerCase();
     }
     // 中继地址: 上报基址 = 覆盖值 || 本轮解析基址 (与注册帧 public_url 字段一致)
     this.resolvedHubUrl = isShzalHubAlias(this.hubUrl) ? null : this.hubUrl;
@@ -9496,6 +9527,7 @@ class HubTunnelManager {
       kname: this.kname,
       url: this.relayUrl,
       public_url: this.publicUrl || this.resolvedHubUrl || this.hubUrl,
+      group: this.group,            // 节点分组 (空=根组, 0.6.10 起 additive)
       ports: [...this.ports].sort((a, b) => a - b),
       consecutive_failures: this.consecutiveFailures,
       last_error: this.lastError,
@@ -9636,6 +9668,9 @@ class HubTunnelManager {
           version: Config.AGENT_VERSION, ports: [...this.ports].sort((a, b) => a - b)
         };
         reg.public_url = this.publicUrl || effectiveHubUrl;
+        if (this.group) {
+          reg.group = this.group; // 节点分组 (0.6.10 起, 仅非空携带; 旧 hub 忽略未知字段)
+        }
         this._send(reg);
       });
 
@@ -9877,7 +9912,7 @@ class HubWSStream {
 // KMODE=1 自动重写域名文件, KMODE=2 自动重新上报 shz.al (409 冲突走 PUT 覆盖)。
 // ============================================================================
 // ----------------------------------------------------------------------------
-// HubTunnelRegistrar — hub 注册表 (0.6.6 续批, docs/API.MD 19.10)
+// HubTunnelRegistrar — hub 注册表 (0.6.6 续批, docs/API.MD 端点 12.10)
 // 管理多条 HubTunnelManager (kname 唯一键): KMODE=3 静态项 (source=startup) 与
 // POST /api/hub 动态项 (source=dynamic, 持久化到 kstore data.hubregs) 共存;
 // register 同步等待注册结果 (waitConnected), 永久性错误 (name_taken 等) 不保留
@@ -9891,9 +9926,10 @@ class HubTunnelRegistrar {
     this._managerFactory = null;
   }
 
-  async register(hubUrl, kname, ports, source = 'dynamic', waitTimeout = 15000) {
+  async register(hubUrl, kname, ports, source = 'dynamic', waitTimeout = 15000, group = '') {
     // 返回 {snapshot, code, message}: code=null 成功; 'unreachable'=网络类 (保留);
     // 其余为 HubRegisterError.code / name_taken (不保留)
+    // group: 节点分组 (0.6.10 起, 可选; 非法值由 HubTunnelManager 告警回退根组)
     const nameErr = hubKnameError(kname);
     const normHubUrl = normalizeHubUrl(hubUrl);
     if (nameErr) {
@@ -9906,8 +9942,8 @@ class HubTunnelRegistrar {
       return { snapshot: this.items.get(normKname).snapshot(), code: 'name_taken', message: 'KNAME 已在本 agent 注册表中 (kname 唯一)' };
     }
     const manager = this._managerFactory
-      ? this._managerFactory(normHubUrl, kname, Config.PORT, ports, this.log, source)
-      : new HubTunnelManager(normHubUrl, kname, Config.PORT, ports, this.log, source);
+      ? this._managerFactory(normHubUrl, kname, Config.PORT, ports, this.log, source, (group || '').trim().toLowerCase())
+      : new HubTunnelManager(normHubUrl, kname, Config.PORT, ports, this.log, source, (group || '').trim().toLowerCase());
     manager.start();
     const { ok, err } = await manager.waitConnected(waitTimeout);
     if (ok) {
@@ -9993,7 +10029,7 @@ class KModeController {
   static reportShzal(domain, name = null, key = null) {
     const verbose = this.reportShzalDebug();
     const dbg = (msg) => { if (verbose) Logger.debug('[KMODE:shz.al] ' + msg); };
-    // 0.6.8: name/key 可选参数供 argo 动态绑定上报复用同一协议 (docs/API.MD 七/九);
+    // 0.6.8: name/key 可选参数供 argo 动态绑定上报复用同一协议 (docs/API.MD 十/3.3);
     // 未传 name = KMODE 路径 (跟踪内存域名; 动态绑定路径不跟踪)
     const kmodeCall = name === null;
     return new Promise((resolve) => {
@@ -10171,7 +10207,7 @@ class KModeController {
 }
 
 // ----------------------------------------------------------------------------
-// 0.6.8 argo 动态绑定 shz.al 上报 (docs/API.MD 七): 缺省派生与校验
+// 0.6.8 argo 动态绑定 shz.al 上报 (docs/API.MD 十): 缺省派生与校验
 // - 缺省派生: 上报名 = 节点名 (KNAME) - 端口, 管理密钥 = 最终上报名 + "123" (字面后缀,
 //   保证最短合法名也满足 shz.al 平台密钥 >=8 字符约束); 接口可显式指定完整覆盖派生值
 // - 上报协议逐字复用 KMODE=2 (reportShzal: c/n/s/e=7d, 409 -> PUT 覆盖)
@@ -10851,7 +10887,7 @@ async function main(options = {}) {
         if (req.path.startsWith('/api/proxy/') && !req.headers['origin']) {
           return next();
         }
-        // 🌟 x-encrypted 模式位规范 (docs/API.MD 第十节)：DEBUG 模式预检响应也恒 false（生产不发送该头）
+        // 🌟 x-encrypted 模式位规范 (docs/API.MD 2.3)：DEBUG 模式预检响应也恒 false（生产不发送该头）
         if (Config.DEBUG) {
           res.set('x-encrypted', 'false');
         }
@@ -10860,7 +10896,7 @@ async function main(options = {}) {
 
       next();
     });
-  // 📡 本地端口反代路由 (0.6.7, docs/API.MD 二十): /api/proxy 数据面请求体按原始字节
+  // 📡 本地端口反代路由 (0.6.7, docs/API.MD 11.2): /api/proxy 数据面请求体按原始字节
   // 读取 (Buffer 保真转发, 注册在 express.text 之前拦截), 超限 413 JSON 化。
   // /api/proxy/config 管理端点排除在外 (0.6.7 续批四): 走常规 express.text 管线 ——
   // raw 的 Buffer 会击穿阶段 1.5 的 string 门 (AES 密文体不解密 → 422), 且 config 与
@@ -10922,7 +10958,7 @@ async function main(options = {}) {
     }
   });
 
-  // 🔑 临时密钥对: GET /api/tempkey?ttl=<小时>&format=<full|short> (1~168, 默认24, 超范围422)
+  // 🔑 临时密钥对: GET /api/tempkey?ttl=<小时>&format=<full|short> (1~8760, 默认8760=365天, 超范围422)
   // - 有效期内重复请求返回同一密钥对 (幂等, 不重复生成)
   // - 过期后自动生成新的密钥对, 旧密钥立即作废
   // - 响应按验签来源加密: 静态密钥->控制端静态公钥, 临时密钥->当前临时 ECIES 公钥
@@ -11152,7 +11188,7 @@ async function main(options = {}) {
       res.set('x-original-path', result.path);
       res.set('content-type', 'application/octet-stream');
       // 🔐 0.6.1 M10 修复: x-dl-enc:1 且 ≤ DOWNLOAD_ENCRYPT_MAX → AES-GCM(session_key) 容器;
-      // 客户端一律按 x-encrypted 响应头分支 (docs/API.MD 下载加密契约)。加密失败 fail-closed,
+      // 客户端一律按 x-encrypted 响应头分支 (docs/API.MD 端点 9 下载加密契约)。加密失败 fail-closed,
       // 与 JSON 通道模式位规范一致, 绝不静默降级明文。
       if (!Config.DEBUG && req.header('x-dl-enc') === '1' && Config.DOWNLOAD_ENCRYPT_MAX > 0 && result.size <= Config.DOWNLOAD_ENCRYPT_MAX) {
         try {
@@ -11216,7 +11252,7 @@ async function main(options = {}) {
     }
   });
 
-  // 压缩 ZIP 文件 (0.5.4, docs/API.MD 12.2)
+  // 压缩 ZIP 文件 (0.5.4, docs/API.MD 端点 12.2)
   app.post('/api/file/zip', async (req, res) => {
     try {
       const body = req.body || {};
@@ -11234,7 +11270,7 @@ async function main(options = {}) {
     }
   });
 
-  // 解压 ZIP 文件 (0.5.4, docs/API.MD 12.1)
+  // 解压 ZIP 文件 (0.5.4, docs/API.MD 端点 12.1)
   app.post('/api/file/unzip', async (req, res) => {
     try {
       const body = req.body || {};
@@ -11335,7 +11371,7 @@ async function main(options = {}) {
   };
   const argoTunnelManager = new ArgoTunnelManager(argoTunnelLogger);
 
-  // KMODE=3: kisama-hub 出站隧道 (docs/API.MD 十九); KHUB/KNAME 缺失或非法时告警并保持普通启动。
+  // KMODE=3: kisama-hub 出站隧道 (docs/API.MD 十二); KHUB/KNAME 缺失或非法时告警并保持普通启动。
   // 0.6.6 续批: 引入 HubTunnelRegistrar 注册表 — KMODE=3 静态项 (source=startup) 与动态注册项
   // (source=dynamic, 持久化于 kstore data.hubregs) 共存, GET/POST/DELETE /api/hub 管理。
   // start 统一延迟到 listen 回调 (回环目标就绪后), 恢复的动态注册项也在此点启动。
@@ -11352,7 +11388,7 @@ async function main(options = {}) {
       if (!Config.KHUB_PORTS.length) {
         Logger.info('[KMODE3] 💡 KHUB_PORTS 未配置, 端口反代已禁用 (仅中继 /api 与终端)');
       }
-      const manager = new HubTunnelManager(Config.KHUB, Config.KNAME, Config.PORT, Config.KHUB_PORTS, argoTunnelLogger, 'startup');
+      const manager = new HubTunnelManager(Config.KHUB, Config.KNAME, Config.PORT, Config.KHUB_PORTS, argoTunnelLogger, 'startup', Config.KHUB_GROUP);
       hubRegistrar.items.set(Config.KNAME.trim().toLowerCase(), manager); // 启动项不等待连接, 直接入表
       hubTunnelManager = manager;  // 兼容字段: GET /api/hub 的 tunnel 指向静态实例
     }
@@ -11360,7 +11396,7 @@ async function main(options = {}) {
 
   const persistHubregs = () => {
     // 注册表状态落盘到 kstore data.hubregs (KSTORE 未启用时 false, 注册仅内存)
-    return TaskStore.saveHubregs(hubRegistrar.list().map((r) => ({ hub: r.hub, kname: r.kname, ports: r.ports })));
+    return TaskStore.saveHubregs(hubRegistrar.list().map((r) => ({ hub: r.hub, kname: r.kname, ports: r.ports, group: r.group })));
   };
 
   // 查询临时隧道列表
@@ -11369,7 +11405,7 @@ async function main(options = {}) {
     res.json({ status: 'ok', count: tunnels.length, tunnels });
   });
 
-  // KMODE=3 / 动态注册的 kisama-hub 隧道状态 (docs/API.MD 十九 19.8/19.10)。
+  // KMODE=3 / 动态注册的 kisama-hub 隧道状态 (docs/API.MD 十二 12.8/12.10)。
   // additive 兼容: tunnel = KMODE=3 静态实例快照 (无则 null); registrations = 注册表全量列表。
   // 该端点走验签 (非白名单)
   app.get('/api/hub', (req, res) => {
@@ -11385,7 +11421,7 @@ async function main(options = {}) {
     });
   });
 
-  // 动态注册到 kisama-hub (docs/API.MD 19.10): 同步等待注册结果 (15s), 永久性错误
+  // 动态注册到 kisama-hub (docs/API.MD 端点 12.10): 同步等待注册结果 (15s), 永久性错误
   // (invalid_name/name_taken/full) 不保留注册项, 网络类失败保留并继续退避 (500, 后查 GET)。
   // 注册成功立即落盘 kstore data.hubregs (KSTORE 启用时), 重启自动恢复; 未启用 persisted=false。
   app.post('/api/hub', async (req, res) => {
@@ -11395,9 +11431,14 @@ async function main(options = {}) {
       return res.status(422).json({ status: 'error', code: 'invalid_hub', message: 'hub 必须以 http:// 或 https:// 开头' });
     }
     const ports = Array.isArray(body.ports) ? body.ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535) : [];
-    const { snapshot, code, message } = await hubRegistrar.register(hubUrl, String(body.kname || ''), ports, 'dynamic', 15000);
+    // group 节点分组 (0.6.10 起, 可选): 非法 422 invalid_group 不保留注册项 (校验契约同 12.4)
+    const grpErr = hubGroupError(body.group);
+    if (grpErr) {
+      return res.status(422).json({ status: 'error', code: 'invalid_group', message: grpErr });
+    }
+    const { snapshot, code, message } = await hubRegistrar.register(hubUrl, String(body.kname || ''), ports, 'dynamic', 15000, String(body.group || '').trim().toLowerCase());
     if (code === null || code === 'unreachable') {
-      // 注册端口并入 HUB 组运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 19.9/20.8): 注册项
+      // 注册端口并入 HUB 组运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 12.9/11.2.8): 注册项
       // 成立 (含退避中) 即生效, 永久拒绝 (invalid_name/name_taken/full) 不并入; DELETE
       // /api/proxy/config?scope=hub 可整体收回, hubregs 恢复路径不重新并入 (与管理动作一致)
       if (ports.length) {
@@ -11430,7 +11471,7 @@ async function main(options = {}) {
     res.json({ status: 'ok', persisted, removed });
   });
 
-  // 📡 反代白名单配置 (0.6.7 续批六分组口径, docs/API.MD 20.8): 验签管理端点 (中间件 bypass
+  // 📡 反代白名单配置 (0.6.7 续批六分组口径, docs/API.MD 11.2.8): 验签管理端点 (中间件 bypass
   // 排除本路径); 注册在 /api/proxy/:port 之前 (express 顺序匹配, 避免 "config" 被当作端口段);
   // GET 返回 HUB 组/本地组各自 env/运行时/聚合三视图; POST scope 选组 ("local"|"hub", 缺省 local)
   // 整体覆盖; DELETE 无 scope 清两组回落各自 env, ?scope= 只清一组 (KSTORE data.proxyports 持久化)
@@ -11480,7 +11521,7 @@ async function main(options = {}) {
                         effective_ports: proxyEffectivePorts(PROXY_GROUP_LOCAL) } });
   });
 
-  // 📡 本地端口反代路由 (0.6.7, docs/API.MD 二十): 不注册 hub 时, 控制端经 agent 自身
+  // 📡 本地端口反代路由 (0.6.7, docs/API.MD 11.2): 不注册 hub 时, 控制端经 agent 自身
   // 路由访问本机端口 HTTP 服务。语义与 hub /{KNAME}/{PORT}/* 对齐: 本地组白名单
   // (env KPROXY_PORTS ∪ 本地运行时, 缺省空=禁用, 拒绝不发起连接无扫描侧信道)、缓冲全量、
   // KISAMA_HUB_MAX_BODY 双向限制; 回环转发核心与 hub req 帧共用 relayLoopbackHttp (一份实现两处消费)。
@@ -11520,7 +11561,7 @@ async function main(options = {}) {
     upstream.on('error', () => { if (!res.writableEnded) res.destroy(); });
     upstream.pipe(res);
   };
-  // 📡 同路径 upgrade 嗅探 (0.6.7 续批三, Owner 拍板仅 py/js, docs/API.MD 20.6): 浏览器应用
+  // 📡 同路径 upgrade 嗅探 (0.6.7 续批三, Owner 拍板仅 py/js, docs/API.MD 11.2.6): 浏览器应用
   // 从页面 URL 派生 WS 地址, upgrade 与 HTTP 反代同路径直达 —— 同一 proxyWsRelayHandler 泵。
   // express-ws 机制 (实锤): upgrade 请求由 ws 包拦截后改写 url 加 /.websocket 后缀注入同一
   // 条 express 层栈, ws 路由实为 <route>/.websocket 的 GET 层 —— 必须注册在 app.all 之前,
@@ -11565,7 +11606,7 @@ async function main(options = {}) {
         body.duplicate === true,
         // 🚦 quic 字段按隧道选择边缘传输 (缺省 h2): 接受 true/1/'true', 其余按 h2
         body.quic === true || body.quic === 1 || String(body.quic).toLowerCase() === 'true',
-        // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): shz=true 或 shz_name/shz_key 任一非空即创建后绑定
+        // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): shz=true 或 shz_name/shz_key 任一非空即创建后绑定
         {
           source: 'api',
           shz: body.shz === true || body.shz === 1 || String(body.shz).toLowerCase() === 'true',
@@ -11626,7 +11667,7 @@ async function main(options = {}) {
     }
   });
 
-  // 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 七) — 上报名/管理密钥缺省派生
+  // 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 十) — 上报名/管理密钥缺省派生
   // (KNAME-端口 / 上报名+"123"), shz_name/shz_key 显式覆盖; KMODE 自建隧道不可绑定
   app.post('/api/argo/bind', async (req, res) => {
     try {
@@ -11736,10 +11777,10 @@ async function main(options = {}) {
   });
   Logger.debug('WebSocket route configured');
 
-  // 💾 任务持久化恢复 (0.5.7, docs/API.MD 十三): listen 之前恢复, 离线自治
+  // 💾 任务持久化恢复 (0.5.7, docs/API.MD 7.1): listen 之前恢复, 离线自治
   TaskManager.restoreFromStore();
 
-  // 📡 反代运行时白名单恢复 (0.6.7 续批六分组口径, docs/API.MD 20.8): kstore data.proxyports
+  // 📡 反代运行时白名单恢复 (0.6.7 续批六分组口径, docs/API.MD 11.2.8): kstore data.proxyports
   // → 两组运行时列表 (getProxyports 恒返回对象形状, 旧平铺形状已在 load 兼容归入本地组)
   const restoredProxyports = TaskStore.getProxyports();
   if (restoredProxyports.hub.length || restoredProxyports.local.length) {
@@ -11764,7 +11805,7 @@ async function main(options = {}) {
     if (Config.KMODE === '1' || (Config.KMODE === '2' && KModeController.knameValid())) {
       KModeController.activate(argoTunnelManager);
     }
-    // 📡 argo shz.al 绑定恢复 (0.6.8, docs/API.MD 七/十三): kstore data.argobinds →
+    // 📡 argo shz.al 绑定恢复 (0.6.8, docs/API.MD 十/7.1): kstore data.argobinds →
     // 逐条新建隧道 (source='restore') 并按持久化名称绑定上报 — 上报地址分毫不差;
     // KMODE=1/2 自建隧道不进该体系 (语义冲突防护), 端口被占用/创建失败仅告警、kstore 条目保留
     for (const bind of TaskStore.getArgobinds()) {
@@ -11790,7 +11831,7 @@ async function main(options = {}) {
         Logger.warn(`[KMODE3] ⚠️ 恢复注册项 ${normKname} 与静态项 KNAME 冲突, 跳过 (kstore 条目保留)`);
         continue;
       }
-      const manager = new HubTunnelManager(reg.hub, reg.kname, Config.PORT, reg.ports, argoTunnelLogger, 'dynamic');
+      const manager = new HubTunnelManager(reg.hub, reg.kname, Config.PORT, reg.ports, argoTunnelLogger, 'dynamic', reg.group);
       hubRegistrar.items.set(normKname, manager);
       manager.start();
       Logger.info(`[KMODE3] ✅ 已恢复动态注册项: ${normKname} → ${reg.hub}`);
@@ -11821,4 +11862,4 @@ if (require.main === module||require.main?.filename?.includes('ts-node')) {
   main().catch(Logger.error);
 }
 
-module.exports = { main, loadCurves, Config, CryptoManager, SystemInfoCollector, CommandExecutor, FileManager, fileErrorReason, TaskManager, TaskStore, ArgoTunnelManager, argoBackoffSeconds, argoTruncateError, argoRetryBaseSeconds, argoRetryMaxSeconds, argoReregisterAfter, argoBindName, argoBindKey, argoBindError, KModeController, HubTunnelManager, HubWSStream, HubRegisterError, HubTunnelRegistrar, hubKnameError, hubPublicUrlError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, PROXY_STRIPPED_AUTH_HEADERS, makeRelayError, httpRequestRaw, httpRequestStream, relayLoopbackPrepare, filterProxyResponseHeaders, relayLoopbackHttp, proxyRuntimePorts, proxyEffectivePorts, proxySetRuntimePorts, proxyMergeRuntimePorts, proxyGroupsSnapshot, cleanPortList, PROXY_GROUP_HUB, PROXY_GROUP_LOCAL, PROXY_RUNTIME_PORTS, proxyWsRelayHandler, ZipArchiver, TempKeyManager, SecureDns, installDnsHook, patchDnsLookup, QuicConnection, QuicSession, QuicTlsClient, QuicKeys, QuicReader, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint, quicDecodePacketNumber, quicApplyProtection, quicRemoveProtection, quicEncodeTransportParameters, quicDecodeTransportParameters, quicEncodeAck, quicRangesFromAck, hkdfExpandLabel, CapnpBuilder, capnpMessages, capnpWords, capnpStruct, capnpText, capnpStructList, capnpReturnResult, capnpConnectRequest, capnpConnectResponse, connectEdgeQuic, buildQuicRequest, verifyEdgeQuicCertificate, QUIC_DATA_STREAM_PREAMBLE, QUIC_SERVER_NAME, QUIC_ALPN, __ptySelector: { detectLinuxLibc, ptyCandidateOrder, probePtyModule, ensurePty, PTY_QWQO_VERSION, PTY_CLOSE_REASON, qwqoPlatformBinaryPath, selectPtyImplementation, getState: () => ({ ready: !!pty, reason: ptyUnavailableReason }) } };
+module.exports = { main, loadCurves, Config, CryptoManager, SystemInfoCollector, CommandExecutor, FileManager, fileErrorReason, TaskManager, TaskStore, ArgoTunnelManager, argoBackoffSeconds, argoTruncateError, argoRetryBaseSeconds, argoRetryMaxSeconds, argoReregisterAfter, argoBindName, argoBindKey, argoBindError, KModeController, HubTunnelManager, HubWSStream, HubRegisterError, HubTunnelRegistrar, hubKnameError, hubPublicUrlError, hubGroupError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, PROXY_STRIPPED_AUTH_HEADERS, makeRelayError, httpRequestRaw, httpRequestStream, relayLoopbackPrepare, filterProxyResponseHeaders, relayLoopbackHttp, proxyRuntimePorts, proxyEffectivePorts, proxySetRuntimePorts, proxyMergeRuntimePorts, proxyGroupsSnapshot, cleanPortList, PROXY_GROUP_HUB, PROXY_GROUP_LOCAL, PROXY_RUNTIME_PORTS, proxyWsRelayHandler, ZipArchiver, TempKeyManager, SecureDns, installDnsHook, patchDnsLookup, QuicConnection, QuicSession, QuicTlsClient, QuicKeys, QuicReader, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint, quicDecodePacketNumber, quicApplyProtection, quicRemoveProtection, quicEncodeTransportParameters, quicDecodeTransportParameters, quicEncodeAck, quicRangesFromAck, hkdfExpandLabel, CapnpBuilder, capnpMessages, capnpWords, capnpStruct, capnpText, capnpStructList, capnpReturnResult, capnpConnectRequest, capnpConnectResponse, connectEdgeQuic, buildQuicRequest, verifyEdgeQuicCertificate, QUIC_DATA_STREAM_PREAMBLE, QUIC_SERVER_NAME, QUIC_ALPN, __ptySelector: { detectLinuxLibc, ptyCandidateOrder, probePtyModule, ensurePty, PTY_QWQO_VERSION, PTY_CLOSE_REASON, qwqoPlatformBinaryPath, selectPtyImplementation, getState: () => ({ ready: !!pty, reason: ptyUnavailableReason }) } };

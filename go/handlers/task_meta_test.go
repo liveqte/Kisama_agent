@@ -1,6 +1,6 @@
 package handlers
 
-// 🪪 任务元数据行规范化单测 (0.6.2 契约, docs/API.MD 四)
+// 🪪 任务元数据行规范化单测 (0.6.2 契约, docs/API.MD 七)
 // 运行: cd go && go test ./handlers/ -run TaskMeta -v
 
 import (

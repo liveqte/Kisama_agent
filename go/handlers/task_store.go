@@ -1,6 +1,6 @@
 package handlers
 
-// 💾 任务持久化 (0.5.7, docs/API.MD 十三)
+// 💾 任务持久化 (0.5.7, docs/API.MD 7.1)
 // - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
 //   持久化关闭 (fail-closed, 绝不明文落盘)
 // - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc

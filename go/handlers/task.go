@@ -45,7 +45,7 @@ func InitTaskManager(maxLogSize int) {
 		cronActive:      false,
 	}
 
-	// 💾 持久化恢复 (0.5.7, docs/API.MD 十三): 文件缺失/损坏一律安全降级为空表, 绝不影响启动
+	// 💾 持久化恢复 (0.5.7, docs/API.MD 7.1): 文件缺失/损坏一律安全降级为空表, 绝不影响启动
 	taskManager.store = initTaskStore()
 	restoredOnetime, restoredCron := taskManager.store.load()
 	if len(restoredOnetime) > 0 {
@@ -95,7 +95,7 @@ func SetOneTimeTasks(c *gin.Context) {
 	req = models.OneTimeTaskSetRequest(normalizedOne)
 	taskManager.mu.Unlock()
 
-	// 💾 单次执行语义 (0.5.7, docs/API.MD 十三): InitTask 已消费 (boot 恢复执行过
+	// 💾 单次执行语义 (0.5.7, docs/API.MD 7.1): InitTask 已消费 (boot 恢复执行过
 	// 或本生命周期已执行过) 则只更新列表+落盘, 不再自动触发; 空列表不消费标记
 	var executed []models.ExecutedTask
 	cfg := config.Get()

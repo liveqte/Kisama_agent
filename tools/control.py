@@ -49,11 +49,11 @@ TEST_REPORT = {"passed": 0, "failed": 0, "skipped": 0, "details": []}
 IS_PHP_SERVER = False  # 由 baseinfo 探测：version 含 "php" 时跳过任务相关测试
 
 SESSION_KEY = None
-AGENT_VERSION = None  # 由 baseinfo 响应捕获 (docs/API.MD 十二): 用于判定响应解密算法
+AGENT_VERSION = None  # 由 baseinfo 响应捕获 (docs/API.MD 2.4): 用于判定响应解密算法
 
 
 def _agent_supports_aes_response() -> bool:
-    """🔐 0.5.6 协议 (docs/API.MD 十二): 代理版本号数字前缀 >= 0.5.6 时,
+    """🔐 0.5.6 协议 (docs/API.MD 2.4): 代理版本号数字前缀 >= 0.5.6 时,
     非 /api/baseinfo 端点的加密响应改用 session_key AES-256-GCM; 旧版 (< 0.5.6) 仍为全 ECIES。
     版本号形如 "0.5.6-python"/"0.5.6-go", 语言后缀不影响比较。"""
     if not AGENT_VERSION:
@@ -198,7 +198,7 @@ def build_signature_message(method: str, path: str, body: bytes, nonce: str, tim
 
     🔐 签名绑定 method/path/body 摘要，防止捕获的签名头被改换请求体后重放。
     空请求体使用 sha256("")；/api/fileraw (大文件裸流) 与 /api/proxy 数据面 (反代透传体,
-    任意二进制, docs/API.MD 二十) 客户端与服务端统一按空 body 计算; /api/proxy/config
+    任意二进制, docs/API.MD 11.2) 客户端与服务端统一按空 body 计算; /api/proxy/config
     管理端点无特例 (0.6.7 续批四: 与十二节 v2 规范一致签真实 body, AES 体签密文)。
     """
     if not body:
@@ -254,7 +254,7 @@ def process_response(body_bytes: bytes, resp_headers, ecies_sk, label: str = "�
     is_baseinfo = path.split("?", 1)[0].rstrip("/") == "/api/baseinfo"
     
     if is_encrypted:
-        # 🔐 0.5.6 协议 (docs/API.MD 十二): baseinfo 恒为 ECIES (密钥分发握手);
+        # 🔐 0.5.6 协议 (docs/API.MD 2.4): baseinfo 恒为 ECIES (密钥分发握手);
         # 其余端点版本 >= 0.5.6 起改用 session_key AES-256-GCM, 旧版仍为 ECIES
         use_aes = _agent_supports_aes_response() and not is_baseinfo
         if not skip_print:
@@ -344,7 +344,7 @@ def _make_request(method: str, endpoint: str, params: dict = None,
     """通用请求辅助函数 - 极简加密集成版"""
     global SESSION_KEY, AGENT_VERSION
     
-    # 🔐 0.5.6 协议 (docs/API.MD 十二): 非 baseinfo 请求在未取得代理版本前先完成一次
+    # 🔐 0.5.6 协议 (docs/API.MD 2.4): 非 baseinfo 请求在未取得代理版本前先完成一次
     # baseinfo 握手 (拿到版本号判定响应解密算法, 顺带取得 session_key 供请求体加密)。
     # 无密钥 (DEBUG 探测场景) 或网络异常时静默跳过, 保持旧的明文请求行为。
     if endpoint.split("?", 1)[0].rstrip("/") != "/api/baseinfo" and AGENT_VERSION is None:
@@ -517,7 +517,7 @@ def file_upload(local_file: str, remote_path: str, remote_filename: str = None, 
 def file_download(remote_path: str, local_file: str = None, skip_print: bool = False,
                    dl_enc: bool = True):
     """POST /api/file/download - 下载文件
-    dl_enc=True 时带 x-dl-enc:1 opt-in 头 (0.6.1 下载加密契约, docs/API.MD 下载加密小节):
+    dl_enc=True 时带 x-dl-enc:1 opt-in 头 (0.6.1 下载加密契约, docs/API.MD 端点 9 下载加密契约):
     文件 ≤ DOWNLOAD_ENCRYPT_MAX(缺省 4MiB) 的响应为 AES-GCM(session_key) 容器 (X-Encrypted: true,
     _make_request 的 return_raw 分支会自动解密后落盘); 超阈值或旧代理则回原始字节, 同样直接落盘。
     两种形态均按 X-Encrypted 响应头自动分支, 旧代理零适配。"""
@@ -645,7 +645,7 @@ def test_baseinfo():
         IS_PHP_SERVER = "php" in version.lower()
         IS_WINDOWS_AGENT = "windows" in str(result.get("os", "")).lower()
 
-        # additive 字段 marks (docs/API.MD 十五): 存在时校验"数组 / 无重复 / 已知取值顺序固定",
+        # additive 字段 marks (docs/API.MD 4.3): 存在时校验"数组 / 无重复 / 已知取值顺序固定",
         # 字段缺失 (旧版 / PHP emulator 副本) 跳过不阻断; 未知取值按前向兼容忽略
         marks_state = "marks: 缺省(跳过)"
         if "marks" in result:
@@ -736,7 +736,7 @@ def _raw_request(method: str, endpoint: str, params: dict = None):
 
 
 def test_protocol_aes():
-    """0.5.6 响应加密协议断言 (docs/API.MD 十二): /api/baseinfo 恒为 ECIES, 其余认证
+    """0.5.6 响应加密协议断言 (docs/API.MD 2.4): /api/baseinfo 恒为 ECIES, 其余认证
     端点版本 >= 0.5.6 起为 session_key AES-256-GCM。用密文首字节判别线上格式:
     AES 容器 Base64 解码后为 '{' (0x7b); ECIES 密文解码后为 65 字节非压缩公钥 (0x04)。"""
     print("\n🔹 测试: 0.5.6 响应加密协议")
@@ -1124,7 +1124,7 @@ def test_file_archive():
             tests_passed = False
 
         # ========== 3. unzip 解压到指定目录 ==========
-        # 注: zip 打包目录时条目名带顶层目录名前缀 (docs/API.MD 12.2), 解压后为 dest/<src目录名>/a.txt
+        # 注: zip 打包目录时条目名带顶层目录名前缀 (docs/API.MD 端点 12.2), 解压后为 dest/<src目录名>/a.txt
         print("  ├─ 3/6 unzip...")
         try:
             r = file_unzip(zip_path, dest_path=dest_dir, skip_print=True)
@@ -1223,7 +1223,7 @@ def run_all_tests():
     # 🔹 基础信息接口
     test_baseinfo()
     
-    # 🔹 0.5.6 响应加密协议断言 (baseinfo=ECIES / 其余端点=session_key AES, docs/API.MD 十二)
+    # 🔹 0.5.6 响应加密协议断言 (baseinfo=ECIES / 其余端点=session_key AES, docs/API.MD 2.4)
     test_protocol_aes()
     
     # 🔹 状态接口
@@ -1343,7 +1343,7 @@ def task_clear_onetime_log(skip_print: bool = False):
 
 
 # ============================================================================
-# 💾 任务持久化验收子命令 (0.5.7, docs/API.MD 十三; 由 verify_all.py 场景 7 调用)
+# 💾 任务持久化验收子命令 (0.5.7, docs/API.MD 7.1; 由 verify_all.py 场景 7 调用)
 # 固定标记命令: 工作目录每次运行隔离, 无跨运行污染
 # ============================================================================
 TASK_PERSIST_ONETIME_MARKER = "echo kisama_persist_marker"
@@ -1434,7 +1434,7 @@ def _download_probe(remote_path: str, dl_enc: bool):
 
 
 def download_enc_check() -> bool:
-    """🔐 场景 10 (0.6.1, docs/API.MD 下载加密小节): 下载加密契约三断言 (verify_all.py 调用)
+    """🔐 场景 10 (0.6.1, docs/API.MD 端点 9 下载加密契约): 下载加密契约三断言 (verify_all.py 调用)
     10a 小文件(1KiB 全字节值二进制) + x-dl-enc:1 → X-Encrypted: true 且解密后逐字节一致
     10b 5MiB 随机二进制 + x-dl-enc:1 → 无 X-Encrypted (超 4MiB 阈值明文) 且逐字节一致
     10c 小文件不带 opt-in 头 (旧客户端形态) → 无 X-Encrypted 且逐字节一致"""
@@ -1481,7 +1481,7 @@ def download_enc_check() -> bool:
 
 
 # ============================================================================
-# 📡 本地端口反代路由验收 (0.6.7, docs/API.MD 二十; verify_all.py 场景 11 调用)
+# 📡 本地端口反代路由验收 (0.6.7, docs/API.MD 11.2; verify_all.py 场景 11 调用)
 # verify_all 同机部署: echo 上游起在 control 侧 (aiohttp, 独立线程事件循环), agent
 # 回环 127.0.0.1 可达; agent 启动 env 需带 KHUB_PORTS=58088,58089 (缺省空白名单时失败)。
 # 白名单唯一门禁 (Owner 拍板 2026-11-18): 11g 匿名断言 + 11h 运行时白名单 API 动态生效。
@@ -1746,13 +1746,13 @@ async def _proxy_route_checks() -> bool:
 
 
 def proxy_route_check() -> bool:
-    """📡 场景 11 (0.6.7, docs/API.MD 二十): 本地端口反代路由验收 (verify_all.py 调用)
+    """📡 场景 11 (0.6.7, docs/API.MD 11.2): 本地端口反代路由验收 (verify_all.py 调用)
     11a 放行转发 GET (签名头形态) / 11g 匿名放行 (白名单唯一门禁) / query 保真 /
     11b POST 二进制保真 / 11c 未放行 403 / 11d 非法端口 404 / 11e 上游不可达 502 /
     11f 认证头剥离 + xff / 11i 流式 3MB / 11j SSE chunk 间隔 /
     11h 白名单 API 分组口径 (scope 缺省 local / scope=hub 两组隔离 / DELETE 单组与清两组 / invalid_scope) /
     11k WS 透传保真 + 拒绝 close 1008"""
-    print("\n🔹 [proxy-route] 本地端口反代路由验收 (docs/API.MD 二十)")
+    print("\n🔹 [proxy-route] 本地端口反代路由验收 (docs/API.MD 11.2)")
     if not _ensure_session_key():
         print("❌ FAIL baseinfo 握手未取得 session_key")
         return False
@@ -1767,7 +1767,7 @@ def proxy_route_check() -> bool:
 
 
 def argo_bind(port: int, tunnel_domain: str = None, shz_name: str = None, shz_key: str = None):
-    """🔗 0.6.8 (docs/API.MD 七 §30): 给已启动隧道绑定 shz.al 上报。
+    """🔗 0.6.8 (docs/API.MD 十 §30): 给已启动隧道绑定 shz.al 上报。
     上报名/管理密钥缺省派生 (KNAME-端口 / 上报名+"123"), shz_name/shz_key 显式覆盖。"""
     payload = {"port": int(port)}
     if tunnel_domain:
@@ -1782,7 +1782,7 @@ def argo_bind(port: int, tunnel_domain: str = None, shz_name: str = None, shz_ke
 
 
 def argo_unbind(port: int, tunnel_domain: str = None):
-    """🔓 0.6.8 (docs/API.MD 七 §31): 解绑隧道的 shz.al 上报 (保留隧道, 清持久化, 远端记录后台删除)。"""
+    """🔓 0.6.8 (docs/API.MD 十 §31): 解绑隧道的 shz.al 上报 (保留隧道, 清持久化, 远端记录后台删除)。"""
     payload = {"port": int(port)}
     if tunnel_domain:
         payload["tunnel_domain"] = tunnel_domain
@@ -1792,7 +1792,7 @@ def argo_unbind(port: int, tunnel_domain: str = None):
 
 
 def argo_list():
-    """🔎 0.6.8 (docs/API.MD 七 §27): 查询临时隧道列表 (条目含 shz_name/shz_url 绑定信息)。"""
+    """🔎 0.6.8 (docs/API.MD 十 §27): 查询临时隧道列表 (条目含 shz_name/shz_url 绑定信息)。"""
     result = _make_request("GET", "/api/argo", label="argo-list", skip_print=True)
     print(json.dumps(result, ensure_ascii=False, indent=2) if isinstance(result, dict) else result)
     return isinstance(result, dict) and result.get("status") == "ok"
@@ -1813,7 +1813,7 @@ def _parse_kv_args(argv, known_flags):
 
 
 def tempkey_short_check() -> bool:
-    """🔑 场景 8 (0.5.8, docs/API.MD 十四): tempkey format=short 短格式下发 + 短私钥端到端验收
+    """🔑 场景 8 (0.5.8, docs/API.MD 9.1): tempkey format=short 短格式下发 + 短私钥端到端验收
 
     流程: 静态密钥签名调 GET /api/tempkey?format=short → 断言短格式字段规格与同源幂等 →
     用下发的短格式私钥 (64 位 hex ECDSA 标量 + ecies hex) 以"临时持有者"身份再握手 baseinfo
@@ -2005,7 +2005,7 @@ def test_task_onetime():
         _test_result("task: onetime POST 设置任务", False, f"result={result}")
         tests_passed = False
 
-    # 2.5. 持久化字段校验 (0.5.7, docs/API.MD 十三): agent 启用持久化时
+    # 2.5. 持久化字段校验 (0.5.7, docs/API.MD 7.1): agent 启用持久化时
     #      POST 响应应带 persisted=true, status 应汇报 store_path
     status = task_get_status(skip_print=True)
     persistence = (status or {}).get("persistence") or {}
@@ -2346,7 +2346,7 @@ def _noise_initiator(ctrl_priv_b64: str, agent_pub_b64: str):
 
 def _ws_host_port():
     # 0.6.6: 返回 (host, port, path_prefix) —— proxy_url 带路径前缀时 (kisama-hub 中继形态
-    # https://hub/{KNAME}, docs/API.MD 十九), /api/ws/* 的 WebSocket 路径必须携带该前缀
+    # https://hub/{KNAME}, docs/API.MD 十二), /api/ws/* 的 WebSocket 路径必须携带该前缀
     parsed = urllib.parse.urlparse(CONFIG["proxy_url"])
     prefix = parsed.path.rstrip("/")
     return parsed.hostname or "127.0.0.1", parsed.port or 80, prefix
@@ -2995,7 +2995,7 @@ def _print_help():
   task_get_log_summary()                                 # 查看日志统计
   print_task_logs(task_get_onetime_log(5).get("logs"))  # 打印日志
 
-🔗 argo 隧道绑定 (0.6.8, docs/API.MD 七):
+🔗 argo 隧道绑定 (0.6.8, docs/API.MD 十):
   python control2.py --argo-list                                # 查询隧道列表 (含 shz_name/shz_url 绑定)
   python control2.py --argo-bind 8080                           # 绑定 shz.al 上报 (缺省派生 KNAME-端口)
   python control2.py --argo-bind 8080 --shz-name myapp --shz-key mysecret-key

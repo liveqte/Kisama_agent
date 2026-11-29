@@ -1,7 +1,7 @@
 package config
 
 // 💾 .env 自举 (py agent.py _load_dotenv / js agent.js / java/java11 loadDotEnv 同款行为, Go 本批补齐:
-// docs/API.MD 第九节"守护行为环境变量(支持同目录 .env)"与第十三节"KSTORE 可经 .env 注入"此前对 Go
+// docs/API.MD 3.3.6"守护行为环境变量(支持同目录 .env)"与 7.1.1"KSTORE 可经 .env 注入"此前对 Go
 // 是文档承诺而非实现):
 // - 只查可执行文件同目录的 .env (py/js 为脚本同目录, java/java11 为 jar/class 同目录, 与 keys/ 同路径约定);
 // - 真实环境变量优先, .env 只填补空缺 (setdefault 语义, 对齐 java putIfAbsent / py setdefault / js in 判断);

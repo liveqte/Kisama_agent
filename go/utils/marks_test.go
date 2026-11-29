@@ -172,7 +172,7 @@ func TestMarksCapEffBit(t *testing.T) {
 	}
 }
 
-// markNetadmin: CapEff bit 12 (CAP_NET_ADMIN), docs/API.MD section 15.17.
+// markNetadmin: CapEff bit 12 (CAP_NET_ADMIN), docs/API.MD 4.3.17.
 func TestMarkNetadmin(t *testing.T) {
 	f := newMarksFixture(t)
 	status := filepath.Join(f.proc, "self", "status")

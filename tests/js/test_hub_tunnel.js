@@ -1,4 +1,4 @@
-// KMODE=3 kisama-hub 出站隧道 (0.6.6, docs/API.MD 十九) 离线单元测试。
+// KMODE=3 kisama-hub 出站隧道 (0.6.6, docs/API.MD 十二) 离线单元测试。
 // 运行: node tests/js/test_hub_tunnel.js
 //
 // 覆盖:
@@ -18,7 +18,7 @@
 const assert = require('assert');
 const http = require('http');
 const { execFileSync } = require('child_process');
-const { HubTunnelManager, HubWSStream, HubTunnelRegistrar, HubRegisterError, hubKnameError, hubPublicUrlError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, Config, proxySetRuntimePorts, proxyEffectivePorts, httpRequestRaw } = require('../../js/agent.js');
+const { HubTunnelManager, HubWSStream, HubTunnelRegistrar, HubRegisterError, hubKnameError, hubPublicUrlError, hubGroupError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, Config, proxySetRuntimePorts, proxyEffectivePorts, httpRequestRaw } = require('../../js/agent.js');
 
 let failed = 0;
 async function test(name, fn) {
@@ -44,7 +44,9 @@ function makeManager(opts = {}) {
       warning: (...p) => logs.push(['warn', p.join(' ')]),
       error: (...p) => logs.push(['error', p.join(' ')]),
       debug: () => {}
-    }
+    },
+    'startup',
+    opts.group || ''
   );
   mgr.logs = logs;
   return mgr;
@@ -134,7 +136,7 @@ async function main() {
   await test('snapshot 字段齐全', () => {
     const mgr = makeManager();
     const snap = mgr.snapshot();
-    for (const key of ['tunnel_status', 'source', 'hub', 'resolved_hub', 'kname', 'url', 'public_url', 'ports', 'consecutive_failures', 'last_error', 'last_error_at', 'last_connected_at', 'relay_count']) {
+    for (const key of ['tunnel_status', 'source', 'hub', 'resolved_hub', 'kname', 'url', 'public_url', 'group', 'ports', 'consecutive_failures', 'last_error', 'last_error_at', 'last_connected_at', 'relay_count']) {
       assert.ok(key in snap, key);
     }
     assert.strictEqual(snap.kname, 'demo1');
@@ -143,6 +145,7 @@ async function main() {
     assert.strictEqual(snap.resolved_hub, 'http://hub.test');
     assert.strictEqual(snap.url, 'http://hub.test/demo1');
     assert.strictEqual(snap.public_url, 'http://hub.test');  // 缺省自动上报 KHUB 派生基址 (0.6.6 续批二)
+    assert.strictEqual(snap.group, '');  // 未配置 = 根组 (恒输出空串, 0.6.10 起 additive)
   });
 
   console.log('== shz.al Hub 别名解析 ==');
@@ -432,6 +435,52 @@ async function main() {
     assert.strictEqual(harness.sent[0].public_url, 'http://hub.test');
     harness.handlers.close.forEach((cb) => cb(1000, 'test'));
     await done;
+  });
+
+  console.log('== 节点分组 group (0.6.10 起) ==');
+
+  await test('hubGroupError 校验契约 (对齐 hub 端 ValidateGroup)', () => {
+    for (const raw of ['edge1', 'my-group', 'a']) {
+      assert.strictEqual(hubGroupError(raw), null, raw);
+    }
+    assert.strictEqual(hubGroupError(''), null);   // 未配置 = 合法缺省 (根组)
+    assert.strictEqual(hubGroupError(null), null);
+    for (const raw of ['-abc', 'ab_c', 'ab.cd', 'ab cd', '分组', 'a'.repeat(64)]) {
+      assert.notStrictEqual(hubGroupError(raw), null, raw);
+    }
+  });
+
+  await test('注册帧缺省不携带 group 键 (根组, 仅非空携带)', async () => {
+    const mgr = makeManager();
+    const harness = fakeHubWs();
+    mgr._wsFactory = () => { harness.created(); return harness.ws; };
+    const done = mgr._connectOnce().catch(() => {});
+    await harness.ready;
+    harness.handlers.open.forEach((cb) => cb());
+    assert.strictEqual(harness.sent.length, 1);
+    assert.ok(!('group' in harness.sent[0]), '根组注册帧不应携带 group 键 (旧 hub 兼容)');
+    harness.handlers.close.forEach((cb) => cb(1000, 'test'));
+    await done;
+  });
+
+  await test('注册帧携带归一化 group (0.6.10 起)', async () => {
+    const mgr = makeManager({ group: '  Edge1 ' });
+    const harness = fakeHubWs();
+    mgr._wsFactory = () => { harness.created(); return harness.ws; };
+    const done = mgr._connectOnce().catch(() => {});
+    await harness.ready;
+    harness.handlers.open.forEach((cb) => cb());
+    assert.strictEqual(harness.sent.length, 1);
+    assert.strictEqual(harness.sent[0].group, 'edge1');  // trim+小写归一化后上报
+    harness.handlers.close.forEach((cb) => cb(1000, 'test'));
+    await done;
+  });
+
+  await test('非法 group 告警回退根组 (不阻断注册)', () => {
+    const mgr = makeManager({ group: 'bad group!' });
+    assert.strictEqual(mgr.group, '');
+    assert.strictEqual(mgr.snapshot().group, '');
+    assert.ok(mgr.logs.some(([lv, msg]) => lv === 'warn' && msg.includes('group')));
   });
 
   console.log('== req 分发 (注入 _request 缝) ==');

@@ -211,7 +211,7 @@ func AuthEncryptMiddleware(cm *crypto.CryptoManager, cfg *config.Config, tk *tem
 
 		// ============================================================================
 		// 🌟 核心修复 4：业务层执行结束，在出口网关统一收网进行响应体加密
-		// 🔐 0.5.6 分流 (docs/API.MD 十二): /api/baseinfo 恒走 ECIES (密钥分发握手,
+		// 🔐 0.5.6 分流 (docs/API.MD 2.4): /api/baseinfo 恒走 ECIES (密钥分发握手,
 		// 静态签名->静态公钥 / 临时签名->临时公钥); 其余认证端点用 session_key 对
 		// 原始响应字节做 AES-256-GCM 加密
 		// ============================================================================
@@ -244,7 +244,7 @@ func AuthEncryptMiddleware(cm *crypto.CryptoManager, cfg *config.Config, tk *tem
 					bufferWriter.ResponseWriter.Write([]byte(encrypted))
 					return
 				}
-				// 🌟 x-encrypted 模式位规范 (docs/API.MD 第十节)：生产加密失败禁止明文回退
+				// 🌟 x-encrypted 模式位规范 (docs/API.MD 2.3)：生产加密失败禁止明文回退
 				// → 500 且不发送 x-encrypted（false 仅属于 DEBUG 模式）
 				logger.Errorf("Failed to encrypt response: %v", encErr)
 				bufferWriter.ResponseWriter.Header().Del("x-encrypted")

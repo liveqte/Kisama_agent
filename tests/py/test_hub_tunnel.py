@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KMODE=3 kisama-hub 出站隧道 (0.6.6, docs/API.MD 十九) 离线单元测试。
+"""KMODE=3 kisama-hub 出站隧道 (0.6.6, docs/API.MD 十二) 离线单元测试。
 
 覆盖:
 1. hub 注册名校验 hub_kname_error (与 hub 端 ValidateKName 同源契约)
@@ -62,10 +62,11 @@ class _FakeWsCm:
         return False
 
 
-def _make_manager(ports=None, retry_base=2.0, retry_max=60.0, hub_url="http://hub.test"):
+def _make_manager(ports=None, retry_base=2.0, retry_max=60.0, hub_url="http://hub.test", group=""):
     mgr = agent.HubTunnelManager(
         hub_url=hub_url, kname="Demo1", port=58000,
         ports=ports if ports is not None else [7788, 8080],
+        group=group,
     )
     # 测试线程不启动 (不调 start), 直接操作协程方法
     mgr._ws_lock = _FakeLock()
@@ -459,7 +460,7 @@ class HubTunnelManagerSnapshotTest(unittest.TestCase):
     def test_snapshot_fields(self):
         mgr = _make_manager(ports=[9090, 7788])
         snap = mgr.snapshot()
-        for key in ("tunnel_status", "source", "hub", "resolved_hub", "kname", "url", "public_url", "ports",
+        for key in ("tunnel_status", "source", "hub", "resolved_hub", "kname", "url", "public_url", "group", "ports",
                     "consecutive_failures", "last_error", "last_error_at",
                     "last_connected_at", "relay_count"):
             self.assertIn(key, snap, key)
@@ -469,6 +470,7 @@ class HubTunnelManagerSnapshotTest(unittest.TestCase):
         self.assertEqual(snap["resolved_hub"], "http://hub.test")
         self.assertEqual(snap["url"], "http://hub.test/demo1")
         self.assertEqual(snap["public_url"], "http://hub.test")  # 缺省自动上报 KHUB 派生基址 (0.6.6 续批二)
+        self.assertEqual(snap["group"], "")  # 未配置 = 根组 (恒输出空串, 0.6.10 起 additive)
         self.assertIn(snap["tunnel_status"], ("alive", "reconnecting", "failed"))
 
 
@@ -529,6 +531,55 @@ class HubPublicUrlTest(unittest.TestCase):
 
         sent = asyncio.run(run())
         self.assertEqual(sent[0]["public_url"], "http://hub.test")  # 缺省自动上报 KHUB 派生基址 (0.6.6 续批二)
+
+
+class HubGroupTest(unittest.TestCase):
+    """KHUB_GROUP 节点分组 (0.6.10 起, docs/API.MD 12.2/12.4):
+    校验契约对齐 hub 端 ValidateGroup; 注册帧仅非空携带 group; 非法值告警回退根组不阻断注册;
+    snapshot 恒输出 group (空=根组)。"""
+
+    def test_validation_contract(self):
+        # 合法 (归一化前大小写/空白交由调用方; 校验函数只判归一化形态) / 空值合法缺省 / 非法
+        for raw in ("edge1", "my-group", "a"):
+            self.assertIsNone(agent.hub_group_error(raw), raw)
+        self.assertIsNone(agent.hub_group_error(""))   # 未配置 = 合法缺省 (根组)
+        self.assertIsNone(agent.hub_group_error(None))
+        for raw in ("-abc", "ab_c", "ab.cd", "ab cd", "分组", "a" * 64):
+            self.assertIsNotNone(agent.hub_group_error(raw), raw)
+
+    def test_register_frame_omits_group_by_default(self):
+        async def run():
+            mgr = _make_manager()  # 未配置分组 = 根组
+            ws = _FakeWS()
+            mgr._ws_factory = lambda session, url: _FakeWsCm(ws)
+            with self.assertRaises(ConnectionError):
+                await mgr._connect_once(None)
+            return ws.sent
+
+        sent = asyncio.run(run())
+        self.assertNotIn("group", sent[0], "根组注册帧不应携带 group 键 (仅非空携带, 旧 hub 兼容)")
+
+    def test_register_frame_carries_normalized_group(self):
+        async def run():
+            mgr = _make_manager(group="  Edge1 ")
+            ws = _FakeWS()
+            mgr._ws_factory = lambda session, url: _FakeWsCm(ws)
+            with self.assertRaises(ConnectionError):
+                await mgr._connect_once(None)
+            return ws.sent
+
+        sent = asyncio.run(run())
+        self.assertEqual(sent[0]["group"], "edge1")  # TrimSpace+小写归一化后上报
+
+    def test_invalid_group_falls_back_to_root(self):
+        mgr = _make_manager(group="bad group!")
+        self.assertEqual(mgr.group, "")  # 非法 → 告警回退根组, 不阻断注册
+        snap = mgr.snapshot()
+        self.assertEqual(snap["group"], "")
+
+    def test_snapshot_group_when_set(self):
+        mgr = _make_manager(group="edge1")
+        self.assertEqual(mgr.snapshot()["group"], "edge1")
 
 
 class HubBackoffTest(unittest.TestCase):
@@ -761,11 +812,12 @@ class _FakeHubManager:
 
     instances = []
 
-    def __init__(self, hub_url, kname, port, ports=None, source="startup"):
+    def __init__(self, hub_url, kname, port, ports=None, source="startup", group=""):
         self.hub_url = hub_url
         self.kname = (kname or "").lower()
         self.ports = list(ports or [])
         self.source = source
+        self.group = (group or "").strip().lower()
         self.result = (True, None)      # (ok, err) — 测试按场景覆盖
         self.stopped = False
         _FakeHubManager.instances.append(self)

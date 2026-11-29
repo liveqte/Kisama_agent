@@ -1,6 +1,6 @@
 package utils
 
-// 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 第十八节)。
+// 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 3.5)。
 //
 // 出站域名解析统一走 DNS-over-HTTPS JSON API, 防御本地 DNS 污染/劫持:
 //   - 覆盖面: go 端出站点为 fetchIP 的 http 客户端与 /kisamaproxy 上游
@@ -376,7 +376,7 @@ func matchDNSFamily(ip string, family int) bool {
 // KISAMA_DNS=off (默认): 与系统解析完全一致; on: 域名先经 DoH 解析 (带缓存) 再拨 IP,
 // TLS ServerName/证书校验仍由 http.Transport 按调用方原始主机名处理, 不降级。
 // 全部 DoH 服务器失败时回落系统解析 (可用性优先, 限频告警)。
-// 未来新增出站域名连接 (如 argo-go) 一律经此挂载, 见 docs/API.MD 第十八节覆盖矩阵。
+// 未来新增出站域名连接 (如 argo-go) 一律经此挂载, 见 docs/API.MD 3.5覆盖矩阵。
 func SecureDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)

@@ -297,7 +297,7 @@ class TempKeyResponse(BaseModel):
     """获取临时密钥响应模型"""
     status: str = Field("ok", examples=["ok"])
     key_id: str = Field(..., description="临时密钥标识", examples=["3f9a0b2c4d5e6f78"])
-    ttl_seconds: int = Field(..., description="有效期(秒)", examples=[86400])
+    ttl_seconds: int = Field(..., description="有效期(秒)", examples=[31536000])
     created_at: str = Field(..., description="生成时间 (UTC ISO8601)", examples=["2026-08-08T10:00:00Z"])
     expires_at: str = Field(..., description="过期时间 (UTC ISO8601)", examples=["2026-08-09T10:00:00Z"])
     ecdsa: TempKeyEcdsaPair
@@ -453,7 +453,7 @@ class FileMkdirResponse(BaseModel):
     status: str
     path: str
 
-# --- ZIP 压缩/解压 (0.5.4, docs/API.MD 12.1/12.2) ---
+# --- ZIP 压缩/解压 (0.5.4, docs/API.MD 端点 12.1/12.2) ---
 class FileZipRequest(BaseModel):
     path: str = Field(..., description="目标 zip 路径; 父目录自动创建, 已存在时覆盖重建")
     items: Optional[List[str]] = Field(None, description="待压缩文件/目录列表; 目录递归打包; 单项失败不中断")
@@ -505,7 +505,7 @@ class OneTimeTaskRequest(RootModel):
 class OneTimeTaskResponse(CountResponse):
     tasks: List[str]
     executed: Optional[List[Any]] = None
-    persisted: Optional[bool] = Field(None, description="是否已持久化落盘 (docs/API.MD 十三)", examples=[True])
+    persisted: Optional[bool] = Field(None, description="是否已持久化落盘 (docs/API.MD 7.1)", examples=[True])
 
 # --- 响应模型 (GET/POST 共用) ---
 class CronTasksResponse(CountResponse):
@@ -514,7 +514,7 @@ class CronTasksResponse(CountResponse):
         description="Cron表达式与命令的映射字典",
         examples=[{"*/10 * * * *": "python /opt/scripts/health_check.py"}]
     )
-    persisted: Optional[bool] = Field(None, description="是否已持久化落盘 (docs/API.MD 十三)", examples=[True])
+    persisted: Optional[bool] = Field(None, description="是否已持久化落盘 (docs/API.MD 7.1)", examples=[True])
 # --- 日志条目基础模型 ---
 class BaseLogEntry(BaseModel):
     ts: str = Field(..., description="执行时间戳", examples=["2024-01-15T10:30:45Z"])
@@ -554,7 +554,7 @@ class CronStatus(BaseModel):
     count: int = Field(..., description="当前配置的定时任务数量", examples=[2])
     check_interval: int = Field(..., description="检查间隔(秒)", examples=[30])
 
-# --- 子模型：任务持久化状态 (0.5.7, docs/API.MD 十三) ---
+# --- 子模型：任务持久化状态 (0.5.7, docs/API.MD 7.1) ---
 class TaskPersistenceStatus(BaseModel):
     enabled: bool = Field(..., description="任务持久化是否启用 (KSTORE_KEY/KSTORE)", examples=[True])
     store_path: Optional[str] = Field(None, description="加密存储文件路径", examples=["/root/.tmp/store.enc"])
@@ -800,7 +800,7 @@ class Config:
         cls._raw_key = get_random_bytes(32)
         cls.SESSION_KEY = base64.b64encode(cls._raw_key).decode('utf-8')
         # status 有缓存且含动态数据, 必须同步失效; baseinfo 系统快照 (P/T) 不含凭证,
-        # 轮换只换响应阶段装配的凭证, 不再清空 (docs/API.MD 16.4 第 4 条)
+        # 轮换只换响应阶段装配的凭证, 不再清空 (docs/API.MD 4.4.3 第 4 条)
         cls._status_cache = None
         cls._status_cache_time = 0.0
         Logger.warning('🔄 [SECURITY] 临时密钥过期, 已轮换 SESSION_KEY 与控制端 Noise 密钥对 (合法控制端需重新认证获取 baseinfo 新密钥)')
@@ -816,7 +816,7 @@ class Config:
     # 是否允许操作符号链接
     FOLLOW_SYMLINKS = os.getenv("FOLLOW_SYMLINKS", "false").lower() == "true"
 
-    # 🔐 0.6.1 M10 下载加密契约 (docs/API.MD 下载加密小节): 请求带 x-dl-enc:1 且文件大小
+    # 🔐 0.6.1 M10 下载加密契约 (docs/API.MD 端点 9 下载加密契约): 请求带 x-dl-enc:1 且文件大小
     # ≤ 此值(字节) 时, /api/file/download 响应改走 0.5.6 AES-256-GCM(session_key) 容器并盖
     # x-encrypted: true; 其余情形 (无 opt-in 头 / 超阈值) 保持原始字节流——旧客户端零适配,
     # 大文件不付 Base64(+33%) 与整读内存的代价。0 = 关闭加密 (恒明文)。
@@ -852,10 +852,11 @@ class Config:
     # 日志最大条数限制
     MAX_TASK_LOG_SIZE = int(os.getenv("MAX_TASK_LOG", "100"))
     # ================= 新增：临时密钥模块配置 =================
-    # 临时密钥默认有效期(小时)
-    TEMPKEY_DEFAULT_TTL_HOURS = int(os.getenv("TEMPKEY_TTL", "24"))
-    # 临时密钥最大有效期(小时), 防止无期限授权
-    TEMPKEY_MAX_TTL_HOURS = int(os.getenv("TEMPKEY_MAX_TTL", "168"))
+    # 临时密钥默认有效期(小时) —— 0.6.9 起 24 → 8760 (365 天, docs/API.MD 端点 25):
+    # 进程不重启且请求 ttl 不变即长期持有同一密钥, 幂等/ttl 变更轮换语义不变
+    TEMPKEY_DEFAULT_TTL_HOURS = int(os.getenv("TEMPKEY_TTL", "8760"))
+    # 临时密钥最大有效期(小时), 防止无期限授权 (上限随默认值放宽到 365 天)
+    TEMPKEY_MAX_TTL_HOURS = int(os.getenv("TEMPKEY_MAX_TTL", "8760"))
     # ================= 🚀 新增：缓存模块配置 =================
     # BaseInfo P 级: 进程生命周期内只探测一次 (arch/cpu/os/marks 等静态字段)
     # BaseInfo T 级: local 组 30s (disk/mem/swap), net 组 3600s (ipv4/ipv6)
@@ -969,12 +970,12 @@ class Config:
     # 域名文件路径, 缺省 $HOME/domain.txt, 支持 $HOME / ~ 前缀
     KPATH = os.getenv("KPATH", "")
 
-    # KMODE=3 kisama-hub 中继 (docs/API.MD 十九): KHUB=hub 基址 (ws/wss 由 scheme 推导),
+    # KMODE=3 kisama-hub 中继 (docs/API.MD 十二): KHUB=hub 基址 (ws/wss 由 scheme 推导),
     # KNAME 复用为 hub 注册名 (独立于 shz.al 的校验, hub_kname_error 判定);
     # KHUB_PORTS=HUB 组反代白名单 env 下限 (逗号分隔, 缺省空=禁用; 非法条目忽略, activate 时提示),
     # 只约束 hub 链路端口反代 (/{KNAME}/{PORT}/*);
     # KPROXY_PORTS=本地组反代白名单 env 下限 (0.6.7 续批六分组口径), 只约束本地路由
-    # /api/proxy/{port} 与 /api/proxyws/{port}; 两组互不影响 (docs/API.MD 20.2);
+    # /api/proxy/{port} 与 /api/proxyws/{port}; 两组互不影响 (docs/API.MD 11.2.2);
     # 重试/心跳/限额与 argo 同风格 env 可调
     KHUB = os.getenv("KHUB", "").strip()
     KHUB = KHUB if is_shzal_hub_alias(KHUB) else KHUB.rstrip("/")
@@ -982,6 +983,10 @@ class Config:
     # 上报给 hub, hub 拼订阅/页面/ack url 时优先用它; 未配置时缺省自动上报本轮实际 Hub 基址, 本变量
     # 用于内网 KHUB 等派生值 ≠ 公网地址的部署; 非法值告警并回退本轮实际 Hub 基址
     KHUB_PUBLIC_URL = os.getenv("KHUB_PUBLIC_URL", "").strip().rstrip("/")
+    # KHUB_GROUP=节点分组 (可选, 0.6.10 起): 注册时经 group 字段上报, hub /sub 可按组过滤订阅
+    # (docs/API.MD 12.2/12.3); 空缺省=根组 (无组, 行为与不配置完全一致); 与 11.2.8 反代白名单
+    # 分组无关; 非法值在 HubTunnelManager 构造时告警回退根组, 不阻断注册
+    KHUB_GROUP = os.getenv("KHUB_GROUP", "").strip().lower()
     KHUB_PORTS = tuple(sorted({
         int(p.strip()) for p in os.getenv("KHUB_PORTS", "").split(",")
         if p.strip().isdigit() and 1 <= int(p.strip()) <= 65535
@@ -996,14 +1001,14 @@ class Config:
     KISAMA_HUB_RELAY_TIMEOUT = float(os.getenv("KISAMA_HUB_RELAY_TIMEOUT", "60") or 60)
     KISAMA_HUB_MAX_BODY = int(os.getenv("KISAMA_HUB_MAX_BODY", str(64 * 1024 * 1024)) or 64 * 1024 * 1024)
 
-    # 内置加密 DNS (DoH, docs/API.MD 第十八节): off=系统解析 (默认, 零行为变化);
+    # 内置加密 DNS (DoH, docs/API.MD 3.5): off=系统解析 (默认, 零行为变化);
     # on=全部出站域名解析走 DoH JSON API 防污染。KISAMA_DOH_SERVERS 逗号分隔自定义
     # DoH 服务器链, 缺省 阿里 223.5.5.5 → Cloudflare 1.1.1.1 → Google 8.8.8.8
     DNS_MODE = os.getenv("KISAMA_DNS", "off").strip().lower()
     DOH_SERVERS = os.getenv("KISAMA_DOH_SERVERS", "").strip()
 
     # 代理版本信息
-    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.6.9-python")
+    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.0-python")
     
     # ================= 启动校验 =================
     
@@ -1117,7 +1122,7 @@ class Logger:
             cls._log(message, "ERROR")
 
 # ============================================================================
-# 🌐 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 第十八节)
+# 🌐 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 3.5)
 # ============================================================================
 # 出站域名解析统一走 DNS-over-HTTPS JSON API, 防御本地 DNS 污染/劫持:
 # - 覆盖面: 包装 socket.getaddrinfo 即覆盖 aiohttp/urllib/http.client/socket 全部
@@ -1712,7 +1717,7 @@ class CryptoManager:
     @staticmethod
     def encrypt_data(plaintext: bytes, key: bytes) -> str:
         """
-        使用 AES-256-GCM 加密 (decrypt_data 的对称操作, 0.5.6 响应加密用, docs/API.MD 十二)
+        使用 AES-256-GCM 加密 (decrypt_data 的对称操作, 0.5.6 响应加密用, docs/API.MD 2.4)
         :param plaintext: 明文字节
         :param key: 32字节密钥
         :return: Base64(JSON{nonce, tag, ciphertext}) 密文字符串, nonce 每次随机 12 字节
@@ -1906,7 +1911,7 @@ class TempKeyManager:
 
         now = int(time.time())
         ttl_seconds = int(ttl_hours) * 3600
-        # 短格式下发字段 (0.5.8, docs/API.MD 十四): ECDSA 私钥标量 hex + 双曲线压缩公钥 Base64
+        # 短格式下发字段 (0.5.8, docs/API.MD 9.1): ECDSA 私钥标量 hex + 双曲线压缩公钥 Base64
         ecdsa_pub65 = b"\x04" + sk.get_verifying_key().to_string()
         return {
             "key_id": secrets.token_hex(8),
@@ -1955,7 +1960,7 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
         request.state.is_authenticated = False  
         
         # 🌟 核心修复 2：优先判断 DEBUG 模式，如果为 True 直接拉满权限并放行
-        # 🌟 x-encrypted 模式位规范 (docs/API.MD 第十节)：DEBUG 模式一切响应恒为 false
+        # 🌟 x-encrypted 模式位规范 (docs/API.MD 2.3)：DEBUG 模式一切响应恒为 false
         if Config.DEBUG:
             request.state.is_authenticated = True
             response = await call_next(request)
@@ -1968,7 +1973,7 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
 
         # 🔐 安全修复：提前读取请求体，将 method/path/body 摘要纳入签名消息，
         # 防止捕获的签名头被改换请求体后重放。/api/fileraw (大文件裸流) 与 /api/proxy
-        # 数据面 (反代透传体, 任意二进制, docs/API.MD 二十) 统一按空 body 计算摘要;
+        # 数据面 (反代透传体, 任意二进制, docs/API.MD 11.2) 统一按空 body 计算摘要;
         # /api/proxy/config 管理端点无特例 (0.6.7 续批四: 按十二节 v2 规范签真实 body,
         # 与其他路由同管线 —— 空体特例曾使按规范签名的面板 401)。
         raw_request_body = await request.body()
@@ -2069,7 +2074,7 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
         except Exception as exc:
             raise exc
 
-        # 📡 /api/proxy/* 本地端口反代 (0.6.7, docs/API.MD 二十): 响应原样透传 ——
+        # 📡 /api/proxy/* 本地端口反代 (0.6.7, docs/API.MD 11.2): 响应原样透传 ——
         # 不缓冲、不加密、不改写头, 上游 content-type 与字节保真 (请求侧验签照常)
         if path.startswith("/api/proxy/"):
             return response
@@ -2084,7 +2089,7 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
             try:
                 # 根据中间件最终确立的真伪身份标签，决定是否在出口裹上密文外衣
                 if getattr(request.state, "is_authenticated", False):
-                    # 🔐 0.5.6 响应加密分流 (docs/API.MD 十二): /api/baseinfo 恒走 ECIES
+                    # 🔐 0.5.6 响应加密分流 (docs/API.MD 2.4): /api/baseinfo 恒走 ECIES
                     # (密钥分发握手, 静态签名->静态公钥 / 临时签名->临时公钥); 其余认证端点
                     # 用 session_key 对原始响应字节做 AES-256-GCM 加密 (省一次 parse/stringify)
                     if path == "/api/baseinfo" or Config.DEBUG:
@@ -2123,7 +2128,7 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
         for item in items:
             yield item
 # ============================================================================
-#  主机标记 (marks) 探测常量与只读工具 (docs/API.MD 第十五节)
+#  主机标记 (marks) 探测常量与只读工具 (docs/API.MD 4.3)
 #  所有根路径集中为模块级变量, 便于离线单测注入临时夹具目录;
 #  探测只读本地文件/系统调用, 零子进程、零网络, 日志不得输出文件原文.
 # ============================================================================
@@ -2349,7 +2354,7 @@ class SystemInfoCollector:
             Logger.debug(f"系统信息字段探测失败(非致命): {e}", 11)
             return fallback
 
-    # ---------------- 主机标记 marks 探测 (只读/无子进程/无网络, 见 API.MD 十五) ----------------
+    # ---------------- 主机标记 marks 探测 (只读/无子进程/无网络, 见 API.MD 4.3) ----------------
     def _detect_marks(self) -> List[str]:
         """主机探测标记 (仅 Linux) 与配置类标记 (全平台) 按固定顺序探测; 单个标记异常只丢弃该项"""
         marks: List[str] = []
@@ -2367,7 +2372,7 @@ class SystemInfoCollector:
                         marks.append(name)
                 except Exception as e:
                     Logger.debug(f"marks 探测失败 [{name}]: {e}", 11)
-        # 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 15.8-15.16): agent 自身配置事实,
+        # 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 4.3.8-4.3.16): agent 自身配置事实,
         # 与平台无关 (非 Linux 同样输出); KMODE 已在 Config 归一化 (2q/2quic → "2")
         for name, probe in (
             ("kstore", self._mark_kstore),
@@ -2397,7 +2402,7 @@ class SystemInfoCollector:
         return Config.KMODE == "2"
 
     def _mark_kmode3(self) -> bool:
-        """KMODE 配置为 3 (kisama-hub 出站隧道中继, docs/API.MD 十九)"""
+        """KMODE 配置为 3 (kisama-hub 出站隧道中继, docs/API.MD 十二)"""
         return Config.KMODE == "3"
 
     def _mark_root(self) -> bool:
@@ -3543,9 +3548,9 @@ class FileManager:
         except Exception as e:
             raise FileOperationError(f"Mkdir failed: {e}", e) from e
     
-    # ================= ZIP 压缩/解压 (0.5.4, docs/API.MD 12.1/12.2) =================
+    # ================= ZIP 压缩/解压 (0.5.4, docs/API.MD 端点 12.1/12.2) =================
     
-    # 限额: 条目数 / 解压总 uncompressed 字节 (docs/API.MD 12.1)
+    # 限额: 条目数 / 解压总 uncompressed 字节 (docs/API.MD 端点 12.1)
     ZIP_MAX_ENTRIES = 20000
     ZIP_MAX_TOTAL_BYTES = 512 * 1024 * 1024
     # 响应 files 列表最多返回条数, 超出置 files_truncated=true
@@ -7959,7 +7964,7 @@ class CloudflareQuickTunnel:
         self.last_registered_at = None    # 最近一次成功注册时间 (int epoch, 无则 None)
         # 🛡️ 守护重建换新域名时的回调 (old_domain, new_domain); KMODE 接线后自动再上报/重写域名文件
         self.on_domain_change = None
-        # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): None=未绑定; 绑定后换域名自动重报 (409->PUT 覆盖)
+        # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): None=未绑定; 绑定后换域名自动重报 (409->PUT 覆盖)
         self.shz_name = None             # 上报名 (缺省派生 KNAME-端口, 接口可显式指定)
         self.shz_key = None              # 管理密钥 (缺省派生 上报名+"123", 接口可显式指定; 不随查询接口下发)
         self.shz_key_explicit = False    # 密钥是否接口显式指定 (仅显式指定时持久化进 kstore data.argobinds)
@@ -8177,7 +8182,7 @@ class ArgoTunnelManager:
     # 管理全部 Cloudflare 临时隧道:
     # - 默认同一端口只允许一条隧道, 携带 duplicate=True 才可重复创建
     # - 线程安全: 查询 / 创建 / 停止均加锁
-    # - 0.6.8: 动态绑定 shz.al 上报 (bind/unbind_tunnel, docs/API.MD 七); store 为 TaskStore
+    # - 0.6.8: 动态绑定 shz.al 上报 (bind/unbind_tunnel, docs/API.MD 十); store 为 TaskStore
     #   实例引用 (绑定集合落盘 data.argobinds), None=未注入 (绑定仅内存)
     def __init__(self, logger=None, store=None):
         self._tunnels = []                      # 全部隧道实例 (按创建顺序)
@@ -8270,7 +8275,7 @@ class ArgoTunnelManager:
         }
 
     # ------------------------------------------------------------------
-    # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): 绑定 / 解绑 / 持久化
+    # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): 绑定 / 解绑 / 持久化
     # ------------------------------------------------------------------
     def _apply_bind(self, tunnel, name, key, explicit_key=False):
         # 写绑定字段 + 覆盖实例级 on_domain_change (守护重建换域名时按绑定名重报, 409->PUT 覆盖);
@@ -8326,7 +8331,7 @@ class ArgoTunnelManager:
             return targets[0]
 
     def bind_tunnel(self, port, tunnel_domain=None, shz_name=None, shz_key=None):
-        # 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 七)
+        # 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 十)
         # - 参数校验 400 (KNAME 派生失败 / 显式名非法 / 显式密钥 <8 字符)
         # - KMODE=1/2 自建隧道不可绑定 409 (语义冲突防护, 防止两个位置管理同一隧道)
         # - 端口已被其他隧道绑定 409; 重复绑定同一隧道 = 幂等重报
@@ -8454,7 +8459,7 @@ class ArgoTunnelManager:
 
 
 # ----------------------------------------------------------------------------
-# KMODE=3 kisama-hub 出站隧道 (docs/API.MD 十九)
+# KMODE=3 kisama-hub 出站隧道 (docs/API.MD 十二)
 # - agent 主动向 hub 建立出站 WebSocket 长连接 (ws/wss 由 KHUB scheme 推导), 首帧注册;
 # - hub 把 /{KNAME}/api/* 与 /{KNAME}/{PORT}/* 的外部请求封装成 req 帧经隧道下发:
 #   api 模式回环到 agent 自身服务 (验签/加密/白名单全链路不变, 中间件零改动),
@@ -8498,6 +8503,21 @@ def hub_public_url_error(url):
         return "public_url 过长 (%d > 512 字符)" % len(normalized)
     if not _HUB_PUBLIC_URL_RE.match(normalized):
         return "public_url %r 非法: 必须以 http:// 或 https:// 开头且无空白字符" % normalized
+    return None
+
+
+_HUB_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+def hub_group_error(group):
+    """节点分组校验 (与 hub 端 ValidateGroup 同源契约, 0.6.10 起); 返回错误文本, 合法返回 None
+    空值 = 根组 (合法缺省)。调用方先 TrimSpace+小写归一化; 非法值 agent 端告警回退根组不阻断
+    注册 (hub 端同规则硬拒绝作纵深)。仅订阅视图组织, 不是访问控制 (docs/API.MD 12.2/12.4)。"""
+    normalized = (group or "").strip().lower()
+    if not normalized:
+        return None
+    if not _HUB_GROUP_RE.match(normalized):
+        return "group %r 非法: 限 1-63 字符小写字母/数字/连字符, 首位字母或数字" % normalized
     return None
 
 
@@ -8671,7 +8691,7 @@ class HubRegisterError(Exception):
 
 
 class LoopbackRelayError(Exception):
-    """回环转发失败 (0.6.7: hub req 帧与本地 /api/proxy 路由共用核心, docs/API.MD 二十)
+    """回环转发失败 (0.6.7: hub req 帧与本地 /api/proxy 路由共用核心, docs/API.MD 11.2)
 
     code 枚举 (与 hub 端 relay.go 错误映射对齐):
     - port_not_allowed: KHUB_PORTS 未放行 (拒绝时不发起连接, 无端口扫描侧信道)
@@ -8727,7 +8747,7 @@ async def loopback_relay_stream(session, *, port, whitelist, method, path, query
 
 async def loopback_relay_request(session, *, port, whitelist, method, path, query, headers, body,
                                  relay_timeout, max_body, request_fn=None, forwarded_for=None):
-    """回环缓冲转发 (hub req 帧路径用, docs/API.MD 十九/二十): 全量 read + 响应体超限检查,
+    """回环缓冲转发 (hub req 帧路径用, docs/API.MD 十二/11.2): 全量 read + 响应体超限检查,
     与本地路由共用前置检查层 (_loopback_relay_prepare) — 白名单语义一份实现。
 
     - whitelist=None: api 模式 (回环 agent 自身端口, 不做白名单校验); 传容器则 port 必须在列
@@ -8767,7 +8787,7 @@ class HubTunnelManager:
     - _request(session, method, url, headers, body) → (status, headers, body)
     """
 
-    def __init__(self, hub_url, kname, port, ports=None, source="startup"):
+    def __init__(self, hub_url, kname, port, ports=None, source="startup", group=""):
         self.hub_url = normalize_hub_url(hub_url)
         self.kname = (kname or "").strip().lower()
         self.port = int(port)
@@ -8782,6 +8802,14 @@ class HubTunnelManager:
             self.public_url = None
         else:
             self.public_url = (Config.KHUB_PUBLIC_URL or "").strip().rstrip("/") or None
+        # KHUB_GROUP 节点分组 (可选, 0.6.10 起): 注册时上报 group 字段, hub /sub 按组过滤;
+        # 空缺省 = 根组; 非法值告警回退根组不阻断注册 (与 KHUB_PUBLIC_URL 非法回退同风格)
+        _grp_err = hub_group_error(group)
+        if _grp_err:
+            self.log.warning(f"[KMODE3] ⚠️ {_grp_err} (源值 {group!r}), 回退根组上报")
+            self.group = ""
+        else:
+            self.group = (group or "").strip().lower()
         # 中继地址: 上报基址 = 覆盖值 || 本轮解析基址 (与注册帧 public_url 字段一致)
         self.resolved_hub = None if is_shzal_hub_alias(self.hub_url) else self.hub_url
         self.relay_url = "%s/%s" % (self.public_url or self.resolved_hub or self.hub_url, self.kname)
@@ -8822,6 +8850,7 @@ class HubTunnelManager:
             "kname": self.kname,
             "url": self.relay_url,
             "public_url": self.public_url or self.resolved_hub or self.hub_url,
+            "group": self.group,            # 节点分组 (空=根组, 0.6.10 起 additive)
             "ports": sorted(self.ports),
             "consecutive_failures": self.consecutive_failures,
             "last_error": self.last_error,
@@ -8948,6 +8977,8 @@ class HubTunnelManager:
                 "version": Config.AGENT_VERSION, "ports": sorted(self.ports),
             }
             reg["public_url"] = self.public_url or effective_hub
+            if self.group:
+                reg["group"] = self.group  # 节点分组 (0.6.10 起, 仅非空携带; 旧 hub 忽略未知字段)
             await self._send(ws, reg)
             ack_msg = await ws.receive(timeout=15)
             if ack_msg.type != aiohttp.WSMsgType.TEXT:
@@ -9187,7 +9218,7 @@ class HubWSStream:
 
 
 # ----------------------------------------------------------------------------
-# HubTunnelRegistrar — hub 注册表 (0.6.6 续批, docs/API.MD 19.10)
+# HubTunnelRegistrar — hub 注册表 (0.6.6 续批, docs/API.MD 端点 12.10)
 # 管理多条 HubTunnelManager (kname 唯一键): KMODE=3 静态项 (source=startup) 与
 # POST /api/hub 动态项 (source=dynamic, 持久化到 kstore data.hubregs) 共存;
 # register 同步等待注册结果 (wait_connected), 永久性错误 (name_taken 等) 不保留
@@ -9198,11 +9229,12 @@ class HubTunnelRegistrar:
         self._items = {}                  # kname -> HubTunnelManager
         self._lock = threading.Lock()
 
-    def register(self, hub_url, kname, ports=None, source="dynamic", wait_timeout=15.0):
+    def register(self, hub_url, kname, ports=None, source="dynamic", wait_timeout=15.0, group=""):
         """注册一条隧道并同步等待结果; 返回 (snapshot, error_code_or_None)
         error_code: None=成功; "unreachable"=网络类 (注册项保留继续退避); 其余为
         HubRegisterError.code (invalid_name/name_taken/full, 注册项不保留)
-        本地 KNAME 冲突 (同 registrar 内) 同 name_taken 语义"""
+        本地 KNAME 冲突 (同 registrar 内) 同 name_taken 语义
+        group: 节点分组 (0.6.10 起, 可选; 非法值由 HubTunnelManager 告警回退根组)"""
         name_err = hub_kname_error(kname)
         norm_hub = normalize_hub_url(hub_url)
         if name_err:
@@ -9214,7 +9246,7 @@ class HubTunnelRegistrar:
             if norm_kname in self._items:
                 existing = self._items[norm_kname]
                 return existing.snapshot(), "name_taken", "KNAME 已在本 agent 注册表中 (kname 唯一)"
-        manager = HubTunnelManager(norm_hub, kname, Config.PORT, ports=ports, source=source)
+        manager = HubTunnelManager(norm_hub, kname, Config.PORT, ports=ports, source=source, group=group)
         manager.start()
         ok, err = manager.wait_connected(wait_timeout)
         if ok:
@@ -9303,7 +9335,7 @@ class KModeController:
     def report_shzal(cls, domain, name=None, key=None):
         # 上报隧道域名到 shz.al: POST 创建 (409 冲突则 PUT 覆盖), 全程静默 —
         # 不输出域名 / 上报结果 / 平台 URL, 失败返回 False 不抛错, 不影响正常启动。
-        # 0.6.8: name/key 可选参数供 argo 动态绑定上报复用同一协议 (docs/API.MD 七/九),
+        # 0.6.8: name/key 可选参数供 argo 动态绑定上报复用同一协议 (docs/API.MD 十/3.3),
         # 缺省 None 走 Config (KMODE=2 语义: name=KNAME, key=KNAME_KEY 缺省复用 KNAME) 不变
         kmode_call = name is None   # 未传 name = KMODE 路径 (跟踪内存域名; 动态绑定路径不跟踪)
         if name is None:
@@ -9490,7 +9522,7 @@ class KModeController:
 
 
 # ----------------------------------------------------------------------------
-# 0.6.8 argo 动态绑定 shz.al 上报 (docs/API.MD 七): 缺省派生与校验
+# 0.6.8 argo 动态绑定 shz.al 上报 (docs/API.MD 十): 缺省派生与校验
 # - 缺省派生: 上报名 = 节点名 (KNAME) - 端口, 管理密钥 = 最终上报名 + "123" (字面后缀,
 #   保证最短合法名也满足 shz.al 平台密钥 >=8 字符约束); 接口可显式指定完整覆盖派生值
 # - 上报协议逐字复用 KMODE=2 (report_shzal: c/n/s/e=7d, 409 -> PUT 覆盖)
@@ -9549,7 +9581,7 @@ class ArgoTunnelInfo(BaseModel):
     last_error_at: Optional[str] = Field(default=None, description="最近失败时间 (ISO8601 UTC)", examples=["2026-11-09T14:20:00Z"])
     consecutive_failures: Optional[int] = Field(default=None, description="连续失败轮数", examples=[0])
     last_registered_at: Optional[str] = Field(default=None, description="最近成功注册时间 (ISO8601 UTC)", examples=["2026-11-09T14:10:36Z"])
-    # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): 未绑定 null, 绑定后恒可见; 管理密钥不下发
+    # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): 未绑定 null, 绑定后恒可见; 管理密钥不下发
     shz_name: Optional[str] = Field(default=None, description="绑定上报名 (缺省派生 KNAME-端口, 接口可显式指定)", examples=["myname-8000"])
     shz_url: Optional[str] = Field(default=None, description="绑定上报地址 (shz.al 发布页完整 URL)", examples=["https://shz.al/~myname-8000"])
 
@@ -9565,7 +9597,7 @@ class ArgoTunnelCreateRequest(BaseModel):
     port: Optional[int] = Field(default=None, ge=1, le=65535, description="隧道转发端口, 缺省使用 agent 自身监听端口", examples=[8000])
     duplicate: bool = Field(default=False, description="是否允许同一端口重复建隧道 (默认 false)", examples=[False])
     quic: bool = Field(default=False, description="该隧道边缘传输是否走 QUIC (UDP/7844, 缺省 h2); QUIC 连续建连失败自动回退 h2", examples=[False])
-    # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 七): shz=true 或 shz_name/shz_key 任一非空即创建后绑定;
+    # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): shz=true 或 shz_name/shz_key 任一非空即创建后绑定;
     # 缺省派生 上报名=KNAME-端口 / 密钥=上报名+"123", 显式指定完整覆盖派生值
     shz: bool = Field(default=False, description="创建后绑定 shz.al 上报 (上报名缺省派生 KNAME-端口)", examples=[False])
     shz_name: Optional[str] = Field(default=None, description="显式指定上报名 (完整覆盖派生值, 不再拼接端口; ≥3 字符)", examples=["myapp"])
@@ -9591,7 +9623,7 @@ class ArgoTunnelCreateResponse(BaseModel):
 
 
 class ArgoBindRequest(BaseModel):
-    # POST/DELETE /api/argo/bind 请求体 (0.6.8 动态绑定, docs/API.MD 七)
+    # POST/DELETE /api/argo/bind 请求体 (0.6.8 动态绑定, docs/API.MD 十)
     port: int = Field(..., ge=1, le=65535, description="目标隧道转发端口", examples=[8000])
     tunnel_domain: Optional[str] = Field(default=None, description="同端口多隧道时用于精确定位", examples=["https://lucky-wildflower-1a2b3c4d.trycloudflare.com"])
     shz_name: Optional[str] = Field(default=None, description="显式指定上报名 (完整覆盖派生值 KNAME-端口; ≥3 字符)", examples=["myapp"])
@@ -9625,10 +9657,11 @@ class ArgoTunnelDeleteResponse(BaseModel):
 
 
 class HubRegisterRequest(BaseModel):
-    # POST /api/hub 请求体 (0.6.6 续批, docs/API.MD 19.10 动态注册)
+    # POST /api/hub 请求体 (0.6.6 续批, docs/API.MD 端点 12.10 动态注册)
     hub: str = Field(..., description="kisama-hub 基址 (http/https 前缀)", examples=["https://hub.example.com"])
-    kname: str = Field(..., description="注册名 (单个 hub 内唯一, 规则见 19.4)", examples=["myhost"])
+    kname: str = Field(..., description="注册名 (单个 hub 内唯一, 规则见 12.4)", examples=["myhost"])
     ports: Optional[List[int]] = Field(default=None, description="端口反代白名单 (注册项成立即自动并入; 缺省空=不改白名单)", examples=[[7788]])
+    group: Optional[str] = Field(default=None, description="节点分组 (可选, 0.6.10 起; TrimSpace+小写后限小写字母/数字/连字符 1-63, 空=根组; 非法 422 invalid_group)", examples=["edge1"])
 
 
 class HubDeleteRequest(BaseModel):
@@ -9663,7 +9696,7 @@ async def lifespan(app: FastAPI):
         check_interval=Config.CRON_CHECK_INTERVAL
     )
 
-    # 💾 任务持久化恢复 (0.5.7, docs/API.MD 十三): 离线自治
+    # 💾 任务持久化恢复 (0.5.7, docs/API.MD 7.1): 离线自治
     # - 恢复出的定时任务非空则启动既有调度循环
     # - 恢复出的启动任务在后台执行一次 (不阻塞 HTTP 就绪), 执行后 run_onetime_tasks
     #   置 InitTask=False, 远端再 POST /api/task/onetime 不会二次触发 (单次执行语义)
@@ -9686,7 +9719,7 @@ async def lifespan(app: FastAPI):
     app.state.argo_tunnel_manager = ArgoTunnelManager(
         store=getattr(app.state.task_manager, "store", None))
 
-    # 📡 本地端口反代共享回环会话 (0.6.7, docs/API.MD 二十): auto_decompress=False 字节保真
+    # 📡 本地端口反代共享回环会话 (0.6.7, docs/API.MD 11.2): auto_decompress=False 字节保真
     app.state.loopback_session = aiohttp.ClientSession(auto_decompress=False)
 
     # KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报 (docs/API.MD 第九节)
@@ -9694,7 +9727,7 @@ async def lifespan(app: FastAPI):
     if Config.KMODE == "1" or (Config.KMODE == "2" and KModeController.kname_valid()):
         KModeController.activate(app.state.argo_tunnel_manager)
 
-    # KMODE=3: kisama-hub 出站隧道 (docs/API.MD 十九); KHUB/KNAME 缺失或非法时
+    # KMODE=3: kisama-hub 出站隧道 (docs/API.MD 十二); KHUB/KNAME 缺失或非法时
     # 告警并保持普通启动 (本地服务照常, 静态注册不建立)。
     # 0.6.6 续批: 引入 HubTunnelRegistrar 注册表 — KMODE=3 静态项 (source=startup) 与
     # 动态注册项 (source=dynamic, 持久化于 kstore data.hubregs) 共存, GET/POST/DELETE /api/hub 管理
@@ -9710,7 +9743,8 @@ async def lifespan(app: FastAPI):
             if not ports:
                 Logger.info("[KMODE3] 💡 KHUB_PORTS 未配置, 端口反代已禁用 (仅中继 /api 与终端)")
             snap, err_code, err_msg = app.state.hub_registrar.register(
-                Config.KHUB, Config.KNAME, ports=ports, source="startup", wait_timeout=0)
+                Config.KHUB, Config.KNAME, ports=ports, source="startup", wait_timeout=0,
+                group=Config.KHUB_GROUP)
             if err_code:
                 Logger.warning("[KMODE3] ⚠️ 静态注册失败 (%s: %s), KMODE=3 未生效" % (err_code, err_msg))
             else:
@@ -9729,7 +9763,8 @@ async def lifespan(app: FastAPI):
     for _reg in _hubreg_items:
         try:
             _snap, _code, _msg = app.state.hub_registrar.register(
-                _reg["hub"], _reg["kname"], ports=_reg.get("ports") or [], source="dynamic", wait_timeout=0)
+                _reg["hub"], _reg["kname"], ports=_reg.get("ports") or [], source="dynamic", wait_timeout=0,
+                group=_reg.get("group") or "")
             if _code:
                 Logger.warning(f"[KMODE3] ⚠️ 恢复注册项 {_reg['kname']} 失败 ({_code}: {_msg}), 该项不注册 (kstore 条目保留)")
             else:
@@ -9737,7 +9772,7 @@ async def lifespan(app: FastAPI):
         except Exception as _exc:
             Logger.warning(f"[KMODE3] ⚠️ 恢复注册项 {_reg.get('kname')} 异常: {_exc}")
 
-    # 📡 反代运行时白名单恢复 (0.6.7 续批六分组口径, docs/API.MD 20.8): kstore data.proxyports
+    # 📡 反代运行时白名单恢复 (0.6.7 续批六分组口径, docs/API.MD 11.2.8): kstore data.proxyports
     # → 两组运行时列表; 兼容旧平铺数组形状 (归入本地组)
     _tm_pp = getattr(app.state, "task_manager", None)
     if _tm_pp is not None and getattr(_tm_pp, "store", None) is not None:
@@ -9757,7 +9792,7 @@ async def lifespan(app: FastAPI):
         except Exception as _exc:
             Logger.debug(f"[ProxyRoute] 反代白名单恢复读取失败: {_exc}", 11)
 
-    # 📡 argo shz.al 绑定恢复 (0.6.8, docs/API.MD 七/十三): kstore data.argobinds →
+    # 📡 argo shz.al 绑定恢复 (0.6.8, docs/API.MD 十/7.1): kstore data.argobinds →
     # 逐条新建隧道 (source="restore") 并按持久化名称绑定上报 — 上报地址分毫不差;
     # KMODE=1/2 自建隧道不进该体系 (语义冲突防护), 端口被占用/创建失败仅告警、kstore 条目保留
     _tm_ab = getattr(app.state, "task_manager", None)
@@ -9872,7 +9907,7 @@ async def create_argo_tunnel(
     # - port 缺省时使用 agent 自身监听端口 (KPORT / PORT / SERVER_PORT, 默认 8000)
     # - 默认同一端口只允许一条隧道 (409); duplicate=true 时强制创建
     # - 创建失败 (cloudflared 注册 / 网络异常) 返回 500
-    # - 0.6.8: shz/shz_name/shz_key 触发创建后绑定 shz.al 上报 (docs/API.MD 七)
+    # - 0.6.8: shz/shz_name/shz_key 触发创建后绑定 shz.al 上报 (docs/API.MD 十)
     manager = request.app.state.argo_tunnel_manager
     port = payload.port if payload.port is not None else Config.PORT
     try:
@@ -9908,7 +9943,7 @@ async def bind_argo_tunnel(
     request: Request,
     payload: ArgoBindRequest = Body(...),
 ):
-    # 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 七)
+    # 0.6.8: 给已启动隧道绑定 shz.al 上报 (docs/API.MD 十)
     # - 上报名/管理密钥缺省派生 (KNAME-端口 / 上报名+"123"), shz_name/shz_key 显式覆盖
     # - 端口无隧道/无匹配 -> 404; 同端口多隧道未指定 -> 409; KMODE 自建隧道/端口已被绑定 -> 409
     # - KMODE=1/2 自建隧道不可绑定 (语义冲突防护); 绑定信息经 GET /api/argo 可查
@@ -9949,13 +9984,14 @@ def _persist_hubregs(state) -> bool:
     registrar = getattr(state, "hub_registrar", None)
     items = registrar.list() if registrar is not None else []
     return store.save_hubregs([
-        {"hub": i["hub"], "kname": i["kname"], "ports": i.get("ports") or []} for i in items
+        {"hub": i["hub"], "kname": i["kname"], "ports": i.get("ports") or [],
+         "group": (i.get("group") or "").strip().lower()} for i in items
     ])
 
 
 @app.get("/api/hub")
 async def get_hub_status(request: Request):
-    # KMODE=3 / 动态注册的 kisama-hub 隧道状态 (docs/API.MD 十九 19.8/19.10)。
+    # KMODE=3 / 动态注册的 kisama-hub 隧道状态 (docs/API.MD 十二 12.8/12.10)。
     # additive 兼容: tunnel = KMODE=3 静态实例快照 (无则 null); registrations = 注册表全量列表。
     # 该端点走验签 (非白名单)。
     registrar = getattr(request.app.state, "hub_registrar", None)
@@ -9973,7 +10009,7 @@ async def get_hub_status(request: Request):
 
 @app.post("/api/hub")
 async def register_hub(request: Request, payload: HubRegisterRequest = Body(...)):
-    # 动态注册到 kisama-hub (docs/API.MD 19.10): 同步等待注册结果 (15s), 永久性错误
+    # 动态注册到 kisama-hub (docs/API.MD 端点 12.10): 同步等待注册结果 (15s), 永久性错误
     # (invalid_name/name_taken/full) 不保留注册项, 网络类失败保留并继续退避 (500, 后查 GET)。
     # 注册成功立即落盘 kstore data.hubregs (KSTORE 启用时), 重启自动恢复; 未启用 persisted=false。
     registrar = getattr(request.app.state, "hub_registrar", None)
@@ -9982,10 +10018,14 @@ async def register_hub(request: Request, payload: HubRegisterRequest = Body(...)
     hub_url = normalize_hub_url(payload.hub)
     if not hub_url.lower().startswith(("http://", "https://")):
         return JSONResponse(status_code=422, content={"status": "error", "code": "invalid_hub", "message": "hub 必须以 http:// 或 https:// 开头"})
+    grp_err = hub_group_error(payload.group)
+    if grp_err:
+        return JSONResponse(status_code=422, content={"status": "error", "code": "invalid_group", "message": grp_err})
     snap, code, msg = registrar.register(hub_url, payload.kname, ports=payload.ports or [],
-                                         source="dynamic", wait_timeout=15.0)
+                                         source="dynamic", wait_timeout=15.0,
+                                         group=(payload.group or "").strip().lower())
     if code is None or code == "unreachable":
-        # 注册端口并入 HUB 组运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 19.9/20.8): 注册项
+        # 注册端口并入 HUB 组运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 12.9/11.2.8): 注册项
         # 成立 (含退避中) 即生效, 永久拒绝 (invalid_name/name_taken/full) 不并入; DELETE
         # /api/proxy/config?scope=hub 可整体收回, hubregs 恢复路径不重新并入 (与管理动作一致)
         if payload.ports:
@@ -10018,7 +10058,7 @@ async def unregister_hub(request: Request, payload: HubDeleteRequest = Body(...)
 
 
 # ============================================================================
-# 📡 本地端口反代路由 (0.6.7, docs/API.MD 二十): 不注册 hub 时, 控制端经 agent 自身
+# 📡 本地端口反代路由 (0.6.7, docs/API.MD 11.2): 不注册 hub 时, 控制端经 agent 自身
 # 路由访问本机端口 HTTP 服务。语义与 hub /{KNAME}/{PORT}/* 对齐: KHUB_PORTS 白名单
 # (缺省空=禁用, 拒绝不发起连接无扫描侧信道)、缓冲全量、KISAMA_HUB_MAX_BODY 双向限制;
 # 回环转发核心与 hub req 帧共用 loopback_relay_request (一份实现两处消费)。
@@ -10030,7 +10070,7 @@ _PROXY_STRIPPED_AUTH_HEADERS = (
 )
 _PROXY_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 
-# 📡 运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 20.2/20.8): 两组独立管理 ——
+# 📡 运行时白名单 (0.6.7 续批六分组口径, docs/API.MD 11.2.2/11.2.8): 两组独立管理 ——
 # HUB 组 (env KHUB_PORTS ∪ hub 运行时) 只约束 hub 链路端口反代 (/{KNAME}/{PORT}/*, 0.6.6);
 # 本地组 (env KPROXY_PORTS ∪ 本地运行时) 只约束本地路由 /api/proxy/{port} 与 /api/proxyws/{port}。
 # 运行时列表经 POST /api/proxy/config (scope 区分组, 整体覆盖) 设置, KSTORE data.proxyports
@@ -10079,7 +10119,7 @@ def proxy_set_runtime_ports(group, ports) -> None:
 
 
 def proxy_merge_runtime_ports(group, ports) -> None:
-    """并入组运行时白名单 (POST /api/hub 注册端口并入 HUB 组, docs/API.MD 19.9/20.8):
+    """并入组运行时白名单 (POST /api/hub 注册端口并入 HUB 组, docs/API.MD 12.9/11.2.8):
     同组只增不覆盖, 同规则静默过滤"""
     cleaned = _clean_port_list(ports)
     if not cleaned:
@@ -10113,7 +10153,7 @@ def _proxy_error_response(exc):
 
 @app.get("/api/proxy/config")
 async def get_proxy_config(request: Request):
-    # 反代白名单配置查询 (验签, docs/API.MD 20.8, 0.6.7 续批六分组口径): HUB 组/本地组
+    # 反代白名单配置查询 (验签, docs/API.MD 11.2.8, 0.6.7 续批六分组口径): HUB 组/本地组
     # 各自 env/运行时/聚合三视图 (HUB 组 env=KHUB_PORTS, 本地组 env=KPROXY_PORTS)。
     # 路由注册在 /api/proxy/{port} 之前 (FastAPI 顺序匹配, 避免 "config" 被当作端口段);
     # /api/proxy/config 不走中间件 bypass (管理端点必须验签)
@@ -10267,7 +10307,7 @@ async def _proxy_ws_pump_upstream_to_client(upstream, websocket):
 @app.websocket("/api/proxyws/{port}/{rest:path}")
 @app.websocket("/api/proxyws/{port}")
 async def proxy_port_ws(websocket: WebSocket, port: str, rest: str = ""):
-    # 本地端口反代 WS 透传 (0.6.7, docs/API.MD 20.6): 白名单唯一门禁 (匿名放行, Owner 拍板
+    # 本地端口反代 WS 透传 (0.6.7, docs/API.MD 11.2.6): 白名单唯一门禁 (匿名放行, Owner 拍板
     # 2026-11-18) —— Starlette websocket scope 不经 HTTP 认证中间件, 白名单即为全部门禁。
     # 回环拨 ws://127.0.0.1:{port} 双向泵 (text/binary 保真, 任一侧关闭联动);
     # 白名单拒绝不发起回环连接 (与 HTTP 端口反代同语义), Starlette 无法回 HTTP 403 → close 1008
@@ -10311,7 +10351,7 @@ async def proxy_port_ws(websocket: WebSocket, port: str, rest: str = ""):
             pass
 
 
-# 📡 同路径 upgrade 嗅探 (0.6.7 续批三, Owner 拍板仅 py/js, docs/API.MD 20.6): 浏览器应用
+# 📡 同路径 upgrade 嗅探 (0.6.7 续批三, Owner 拍板仅 py/js, docs/API.MD 11.2.6): 浏览器应用
 # 从页面 URL 派生 WS 地址, upgrade 与 HTTP 反代同路径直达 → Starlette 按 scope type 分发、
 # 同路径可共存, 与 /api/proxyws 同一泵。java/java11 的 Spark/Jetty WebSocketServlet 按
 # 路径前缀整树接管、与 HTTP 路由结构性二选一 (同路径实测 upgrade 被路由吞成 :port="ws"
@@ -10347,7 +10387,7 @@ async def get_smart_payload(request: Request) -> ExecRequestJSON:
 async def get_baseinfo(request: Request):
     """
     获取代理端基础信息
-    🔐 P 级进程快照 + T 级 local(30s)/net(3600s) 分组快照 (docs/API.MD 第十六节)
+    🔐 P 级进程快照 + T 级 local(30s)/net(3600s) 分组快照 (docs/API.MD 4.4)
     🔐 有认证头时返回完整加密信息，无认证头时返回基础明文（剔除动态密钥）
     """
     # P 级只探测一次; local 组复用 P 级 virtualization; net 组独立 3600s
@@ -10470,7 +10510,7 @@ async def exec_command(
 # ============================================================================
 
 def _resolve_tempkey_format(raw: str) -> str:
-    """解析 /api/tempkey 的 format 参数 (0.5.8, docs/API.MD 十四)。
+    """解析 /api/tempkey 的 format 参数 (0.5.8, docs/API.MD 9.1)。
 
     缺省/"full" → "full" (现行 PEM/hex 全格式); "short" → 短格式
     (ECDSA 私钥 64位hex 标量、双公钥 33字节压缩点 Base64); 其他值 422。
@@ -10495,7 +10535,7 @@ async def get_tempkey(
     - 过期后自动生成新的密钥对, 旧密钥立即作废
     - 临时持有者: 用 ecdsa.private_key 签名请求, 用 ecies.private_key 解密响应
     - format=short 返回短格式 (AI 友好): ECDSA 私钥 64位hex、双公钥 33字节压缩点 Base64;
-      JSON 结构与字段名不变, 仅值编码不同 (0.5.8, docs/API.MD 十四)
+      JSON 结构与字段名不变, 仅值编码不同 (0.5.8, docs/API.MD 9.1)
     """
     key_format = _resolve_tempkey_format(format)
     manager = request.app.state.temp_key_manager
@@ -10532,7 +10572,7 @@ async def get_tempkey(
 
 
 # ============================================================================
-# 💾 任务持久化 (0.5.7, docs/API.MD 十三)
+# 💾 任务持久化 (0.5.7, docs/API.MD 7.1)
 # - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
 #   持久化关闭 (fail-closed, 绝不明文落盘)
 # - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc
@@ -10654,7 +10694,8 @@ class TaskStore:
         data = doc.get("data") or {}
         onetasks = [str(x) for x in (data.get("onetasks") or [])]
         crontasks = {str(k): str(v) for k, v in (data.get("crontasks") or {}).items()}
-        # hub 注册任务 (0.6.6): 结构化条目 {hub, kname, ports}, 非法条目静默过滤 (additive 键, 老版本回写会丢弃, 见 API.MD 十三)
+        # hub 注册任务 (0.6.6): 结构化条目 {hub, kname, ports}, 非法条目静默过滤 (additive 键, 老版本回写会丢弃, 见 API.MD 7.1)
+        # 0.6.10 起条目含可选 group (节点分组; 老版本条目缺省空=根组)
         regs = []
         for item in (data.get("hubregs") or []):
             if isinstance(item, dict) and isinstance(item.get("hub"), str) and isinstance(item.get("kname"), str):
@@ -10663,9 +10704,10 @@ class TaskStore:
                     "hub": item["hub"],
                     "kname": item["kname"],
                     "ports": [int(p) for p in ports if isinstance(p, (int, float)) and 1 <= int(p) <= 65535] if isinstance(ports, list) else [],
+                    "group": str(item.get("group") or "").strip().lower(),
                 })
         self.hubregs = regs
-        # 反代运行时白名单 (0.6.7 续批六, docs/API.MD 20.8): 对象形状 {"hub": [..], "local": [..]},
+        # 反代运行时白名单 (0.6.7 续批六, docs/API.MD 11.2.8): 对象形状 {"hub": [..], "local": [..]},
         # 各组整数端口列表, 非法条目静默过滤; 兼容旧平铺数组形状 (归入本地组)
         raw_pp = data.get("proxyports")
         if isinstance(raw_pp, dict):
@@ -10678,7 +10720,7 @@ class TaskStore:
         else:
             self.proxyports = {"hub": [], "local": [int(p) for p in (raw_pp or [])
                                                     if isinstance(p, (int, float)) and 1 <= int(p) <= 65535]}
-        # argo shz.al 绑定 (0.6.8, docs/API.MD 七/十三): 条目 {port, name, key?} — key 仅显式
+        # argo shz.al 绑定 (0.6.8, docs/API.MD 十/7.1): 条目 {port, name, key?} — key 仅显式
         # 指定时持久化 (派生密钥 name+"123" 确定性可重算); 非法条目静默过滤
         binds = []
         for item in (data.get("argobinds") or []):
@@ -10711,7 +10753,7 @@ class TaskStore:
         return [dict(x) for x in (self.argobinds or [])]
 
     def save_argobinds(self, items) -> bool:
-        """落盘 argo shz.al 绑定集合 (additive 键, 0.6.8 docs/API.MD 七/十三); 合并当前内存任务表
+        """落盘 argo shz.al 绑定集合 (additive 键, 0.6.8 docs/API.MD 十/7.1); 合并当前内存任务表
         整体原子写, 返回是否成功。条目 {port, name, key?} — key 仅显式指定时持久化 (派生密钥
         name+"123" 确定性可重算, 缺省场景 KSTORE 无密钥材料); 未启用/只读时直接返回 False"""
         if not self.enabled or self.locked:
@@ -10730,7 +10772,7 @@ class TaskStore:
         return self.save(Config.onetasks, Config.crontasks)
 
     def save_proxyports(self, ports) -> bool:
-        """落盘反代运行时白名单 (additive 键, 0.6.7 续批六 docs/API.MD 20.8): 接受对象形状
+        """落盘反代运行时白名单 (additive 键, 0.6.7 续批六 docs/API.MD 11.2.8): 接受对象形状
         {"hub": [..], "local": [..]} (兼容平铺数组 → 归入本地组); 合并当前内存任务表
         整体原子写, 返回是否成功。未启用/只读时直接返回 False 且不更新内存字段"""
         if not self.enabled or self.locked:
@@ -10756,7 +10798,8 @@ class TaskStore:
         self.hubregs = [
             {"hub": str(i["hub"]), "kname": str(i["kname"]),
              "ports": [int(p) for p in (i.get("ports") or [])
-                       if isinstance(p, int) and 1 <= p <= 65535]}
+                       if isinstance(p, int) and 1 <= p <= 65535],
+             "group": str(i.get("group") or "").strip().lower()}
             for i in (items or []) if isinstance(i, dict) and i.get("hub") and i.get("kname")
         ]
         return self.save(Config.onetasks, Config.crontasks)
@@ -10816,7 +10859,7 @@ class TaskStore:
 
 class TaskManager:
     """
-    任务管理器 - 内存存储 + 加密持久化 (0.5.7, docs/API.MD 十三), 动态执行
+    任务管理器 - 内存存储 + 加密持久化 (0.5.7, docs/API.MD 7.1), 动态执行
     - 启动任务: 一次性执行，执行后自动清除
     - 定时任务: Crontab 表达式调度，后台循环检查
     """
@@ -10847,7 +10890,7 @@ class TaskManager:
         if restored_cron:
             Config.crontasks = restored_cron
     
-    # ================= 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 四) =================
+    # ================= 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 七) =================
     # 任务身份 = 脚本首行保留注释 `kisama-task: id=<创建ms> updated=<修改ms>`
     # (Unix `#` / Windows `rem` 注释语法, 随脚本逐字往返; POST 设置时在此规范化盖章:
     #  同任务内容未变→幂等保留原 id/updated, 内容变化→保留 id 刷新 updated, 全新任务→赋 id=now)
@@ -11515,7 +11558,7 @@ async def file_download(
     file_path, mime_type, size = fm.download_file(body.path)
 
     # 🔐 0.6.1 M10 修复: x-dl-enc:1 且 ≤ DOWNLOAD_ENCRYPT_MAX → 响应走 AES-GCM(session_key) 容器;
-    # 客户端一律按 x-encrypted 响应头分支 (docs/API.MD 下载加密契约)。加密失败 fail-closed 500,
+    # 客户端一律按 x-encrypted 响应头分支 (docs/API.MD 端点 9 下载加密契约)。加密失败 fail-closed 500,
     # 与 JSON 通道模式位规范一致, 绝不静默降级明文。
     if not Config.DEBUG and request.headers.get("x-dl-enc") == "1" and 0 < Config.DOWNLOAD_ENCRYPT_MAX and size <= Config.DOWNLOAD_ENCRYPT_MAX:
         try:
@@ -11622,7 +11665,7 @@ async def file_zip(
 ):
     if not body.path:
         return JSONResponse(status_code=400, content={"error": "path required"})
-    # items 必填: 手动校验返回 400 (避免 pydantic 缺省 422 与 docs/API.MD 12.2 不一致)
+    # items 必填: 手动校验返回 400 (避免 pydantic 缺省 422 与 docs/API.MD 端点 12.2 不一致)
     if not body.items or not isinstance(body.items, list):
         return JSONResponse(status_code=400, content={"error": "items required (non-empty array)"})
     
@@ -11672,7 +11715,7 @@ async def set_onetime_tasks(
     设置启动任务列表
     请求体必须是: ["cmd1", "cmd2"]
     """
-    # 1. 写入任务 (返回值含 persisted 字段, 0.5.7 docs/API.MD 十三)
+    # 1. 写入任务 (返回值含 persisted 字段, 0.5.7 docs/API.MD 7.1)
     result_tm = request.app.state.task_manager.set_onetime_tasks(tasks)
     # 2. 构建基础返回
     res = {

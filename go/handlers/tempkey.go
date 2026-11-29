@@ -34,7 +34,7 @@ type tempKeyPayload struct {
 	ECIES      tempKeyECIES `json:"ecies"`
 }
 
-// GetTempKey GET /api/tempkey?ttl=<小时>&format=<full|short> (1~168, 默认24, 超范围422)
+// GetTempKey GET /api/tempkey?ttl=<小时>&format=<full|short> (1~8760, 默认8760=365天, 超范围422)
 // - 有效期内重复请求返回同一密钥对 (幂等, 不重复生成)
 // - 过期后自动生成新的密钥对, 旧密钥立即作废
 // - 响应按验签来源加密: 静态密钥->控制端静态公钥, 临时密钥->当前临时 ECIES 公钥

@@ -99,7 +99,7 @@ kisama_service.sh - Kisama Agent (Go) Linux 服务管理脚本
 未注入的键沿用 agent.env 原值, 也可直接编辑 agent.env 后执行 restart):
   KPORT        监听端口 (优先级见 --port; 环境变量注入同样覆盖 agent.env 旧值)
   ECDSA_PUBKEY ECIES_PUBKEY LOG_LEVEL FILE_ROOT EXEC_TIMEOUT EXEC_SHELL
-  KSTORE_KEY   任务持久化加密密钥 (API.MD 十三; hex 64 字符或 std base64 解码后恰
+  KSTORE_KEY   任务持久化加密密钥 (API.MD 7.1; hex 64 字符或 std base64 解码后恰
                为 32 字节)。未注入时沿用 agent.env 已有密钥 (无则自动生成随机密钥);
                注入与已存不同的密钥会覆盖轮换并告警 (旧 store.enc 解密失败被隔离,
                任务会丢失; 手工换钥后执行 restart 生效)
@@ -578,7 +578,7 @@ write_env_file() {
         # 注入即生效: 本次执行给过的环境变量覆盖 agent.env 旧值 (同值由 env_set 跳过)
         env_set "$_k" "$_v"
     done
-    # 任务持久化 (API.MD 十三): 未注入时沿用 agent.env 已有密钥 (无则生成一次) — 自动
+    # 任务持久化 (API.MD 7.1): 未注入时沿用 agent.env 已有密钥 (无则生成一次) — 自动
     # 路径绝不轮换; 注入与已存不同的密钥则覆盖并告警 (换钥后旧 store.enc 解密失败被
     # 隔离, 已恢复的任务全部丢失)
     _kk=$(printenv KSTORE_KEY 2>/dev/null || true)

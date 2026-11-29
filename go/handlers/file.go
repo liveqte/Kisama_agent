@@ -770,12 +770,12 @@ func MkdirRecursive(c *gin.Context) {
 	})
 }
 
-// ========== File ZIP/Unzip (0.5.4, docs/API.MD 12.1/12.2) ==========
+// ========== File ZIP/Unzip (0.5.4, docs/API.MD 端点 12.1/12.2) ==========
 
-// zipMaxEntries 限制写入 zip 的总条目数 (docs/API.MD 12.1/12.2)
+// zipMaxEntries 限制写入 zip 的总条目数 (docs/API.MD 端点 12.1/12.2)
 const zipMaxEntries = 20000
 
-// zipMaxTotalBytes 限制解压总 uncompressed 字节 (docs/API.MD 12.1)
+// zipMaxTotalBytes 限制解压总 uncompressed 字节 (docs/API.MD 端点 12.1)
 const zipMaxTotalBytes = int64(512) * 1024 * 1024
 
 // zipMaxListedFiles 响应 files 列表最多返回条数, 超出置 files_truncated=true
@@ -793,7 +793,7 @@ func relDisplay(root, target string) string {
 	return rel
 }
 
-// ZipFile 将文件/目录(递归)打包为 zip (0.5.4, docs/API.MD 12.2):
+// ZipFile 将文件/目录(递归)打包为 zip (0.5.4, docs/API.MD 端点 12.2):
 // 父目录自动创建、已存在时覆盖重建 (等价 zip -r)、单项失败不中断
 func ZipFile(c *gin.Context) {
 	cfg := config.Get()
@@ -1059,7 +1059,7 @@ func ZipFile(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
-// UnzipFile 解压 zip 到指定目录 (0.5.4, docs/API.MD 12.1):
+// UnzipFile 解压 zip 到指定目录 (0.5.4, docs/API.MD 端点 12.1):
 // 缺省解压到 zip 所在目录; 防 zip-slip (归一化后逃出目标目录的条目计入 skipped 不报错);
 // 限额 20000 条目 / 512MB, 超出部分计入 skipped
 func UnzipFile(c *gin.Context) {

@@ -1,4 +1,4 @@
-"""TaskStore 任务持久化单测 (0.5.7, 不启动 agent, docs/API.MD 十三)
+"""TaskStore 任务持久化单测 (0.5.7, 不启动 agent, docs/API.MD 7.1)
 
 运行: python tests/py/test_task_store.py
 """
@@ -190,13 +190,14 @@ class TaskStoreHubRegTest(unittest.TestCase):
 
     def test_save_hubregs_load_roundtrip(self):
         s = make_store(self.d)
-        self.assertTrue(s.save_hubregs([{"hub": "https://hub.example.com", "kname": "demo1", "ports": [7788]}]))
+        self.assertTrue(s.save_hubregs([{"hub": "https://hub.example.com", "kname": "demo1", "ports": [7788], "group": "  Edge1 "}]))
         # load 填充 hubregs (TaskManager 启动恢复语义)
         s2 = make_store(self.d)
         onetasks, crontasks = s2.load()
         self.assertEqual((onetasks, crontasks), ([], {}))
         self.assertEqual(len(s2.hubregs), 1)
-        self.assertEqual(s2.hubregs[0], {"hub": "https://hub.example.com", "kname": "demo1", "ports": [7788]})
+        # 0.6.10 起条目含 group (归一化落盘; 老条目/缺省为空串=根组)
+        self.assertEqual(s2.hubregs[0], {"hub": "https://hub.example.com", "kname": "demo1", "ports": [7788], "group": "edge1"})
         self.assertEqual(s2.get_hubregs(), s2.hubregs)
 
     def test_save_preserves_existing_hubregs(self):
