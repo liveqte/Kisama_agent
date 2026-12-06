@@ -2,7 +2,7 @@
 """KMODE=3 配置解析 (0.6.6, docs/API.MD 十二) 离线测试 — 子进程读 env 后断言 Config。
 
 覆盖:
-1. KMODE=3 合法 (解析点 py :936 对 "3" 原样保留, 归一化只处理 2q/2quic)
+1. KMODE=3 合法 (Config 对 "3" 原样保留, 归一化只处理 1q/1quic、2q/2quic 的 q 后缀; 取值矩阵见 test_argo_quic.py)
 2. KHUB 尾斜杠剥除 / 缺省空串
 3. KHUB_PORTS / KPROXY_PORTS 逗号分隔解析: 合法收集、非法 (非数字/越界) 静默忽略、排序去重 (0.6.7 续批六分组口径)
 4. 重试/心跳/超时/限额缺省值与 env 覆盖

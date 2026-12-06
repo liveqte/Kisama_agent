@@ -314,7 +314,8 @@ class MarksProbeTest(unittest.TestCase):
             self.assertFalse(self.collector._mark_kstore())
 
     def test_kmode_marks_by_config_value(self):
-        # 2q/2quic → "2" 的归一化发生在 Config 定义处 (py :936), marks 只消费归一化结果;
+        # 1q/1quic → "1"、2q/2quic → "2" 的归一化发生在 Config 定义处, marks 只消费归一化结果
+        # (env 取值矩阵见 test_argo_quic.py::test_kmode_parsing);
         # 0.6.6 新增 kmode3 (KMODE=3 kisama-hub 出站隧道, docs/API.MD 4.3.11)
         cases = {
             "0": (False, False, False),

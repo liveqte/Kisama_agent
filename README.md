@@ -116,6 +116,7 @@ KMODE 借隧道 / 中继把 agent 借道公网暴露，并按模式用不同方�
 ```bash
 KMODE=1 python agent.py                                     # 域名写入缺省 $HOME/domain.txt
 KMODE=1 KPATH=$HOME/.cache/domain.txt python agent.py       # 自定义路径
+KMODE=1q python agent.py                                    # 行为同 KMODE=1，启动隧道改走 QUIC（见下文 1q / 2q）
 ```
 
 获取隧道域名两条途径任选：
@@ -139,13 +140,14 @@ KMODE=2 KNAME=env01a KNAME_KEY=s3cret-key python agent.py   # 需与读值分离
 - `KNAME` 缺失或非法时静默退化为普通启动（等同 KMODE=0），不报错。
 - 安全口径：预测 URL 无认证即可读，暴露的只是隧道域名本身；agent 接口仍有完整认证与加密，风险面与 KMODE=1 写本地文件相当。
 
-### KMODE=2q / 2quic：QUIC 边缘传输
+### KMODE=1q / 2q：QUIC 边缘传输
 
-`KMODE=2q`（或 `2quic`，大小写不敏感）语义等同 `KMODE=2`，仅云边长连接改走 QUIC（UDP/7844，与 cloudflared 同款传输），UDP 可用但 TCP/7844 被干扰的网络下更稳：
+在 `KMODE=1` 或 `KMODE=2` 后加 `q`（或长形 `quic`，大小写不敏感）即 `1q`/`1quic`、`2q`/`2quic`：语义等同对应的数字模式（`1q` 同 KMODE=1 写域名文件 + stdin，`2q` 同 KMODE=2 上报 shz.al），仅启动隧道的云边长连接改走 QUIC（UDP/7844，与 cloudflared 同款传输），UDP 可用但 TCP/7844 被干扰的网络下更稳：
 
 - 手写 QUIC v1 + TLS 1.3 零依赖实现；缺省仍为 h2，零行为变化；
 - 自动回退：QUIC 连续 5 轮建连失败自动回退 h2（同一注册凭据无需重注册），重启进程恢复 QUIC；
-- py / js / java 已实机验证（注册 + HTTP + WebSocket 全链路）；java11 解析该值但建连仍走 h2。
+- 2026-12-05：QUIC 握手改为同时携带 x25519 + secp256r1（P-256）两路 key share——边缘现按服务端偏好选 P-256，旧版只带 x25519 的 ClientHello 会被拒（HRR / handshake_failure），升级前 QUIC 隧道（含 `2q` 与 `/api/argo` 的 `quic: true`）可能全部连不上；同批修复 java 端收到边缘 PING / PADDING 即断连重连的问题（旧版 java 的 QUIC 隧道约每 20 秒掉线一次）；
+- py / js / java 已实机验证（注册 + HTTP + WebSocket 全链路）；java11 解析该值（按对应模式启动）但建连仍走 h2。
 
 `/api/argo` 动态创建的隧道也可逐条选择 QUIC（请求体 `"quic": true`，见下文）。
 
@@ -175,6 +177,7 @@ KHUB_PUBLIC_URL=https://实际公网基址
 | --- | --- | --- | --- |
 | `0`（默认） | 不建隧道 | 直接访问 agent 监听端口 | 有公网端口 / 域名的机器 |
 | `1` | trycloudflare | 读域名文件，或发 `/domain` stdin 指令 | 翼龙等可交互面板 |
+| `1q` / `1quic` | trycloudflare（QUIC 边缘） | 同 KMODE=1 | 可交互面板，且 UDP 可用但 TCP 被干扰的网络 |
 | `2` | trycloudflare | `https://shz.al/~KNAME` 预测 URL | 读不到文件 / stdin 的托管环境 |
 | `2q` / `2quic` | trycloudflare（QUIC 边缘） | 同 KMODE=2 | UDP 可用但 TCP 被干扰的网络 |
 | `3` | 自建 kisama-hub | `https://<hub>/<KNAME>` 或 hub `/sub` 订阅 | 隧道端口被禁用、网络连接受限 |
@@ -200,7 +203,7 @@ KHUB_PUBLIC_URL=https://实际公网基址
 - `DELETE /api/argo`：删除隧道（带绑定的隧道同步清持久化并后台删除远端 shz.al 记录）；
 - `POST /api/argo/bind` / `DELETE /api/argo/bind`：给已有隧道绑定 / 解绑 shz.al 上报。上报名缺省派生 `KNAME-端口`、管理密钥缺省派生 `上报名+"123"`，均可显式覆盖；KSTORE 启用时绑定持久化（`data.argobinds`），agent 重启自动重建隧道且上报名分毫不差。KMODE=1/2 自建隧道不进持久化、不可被动态绑定（防两处管理同一隧道）。
 
-隧道断线由守护自愈：指数退避重注册，状态透明上报（面板灰显）。
+隧道断线由守护自愈：指数退避重注册，状态透明上报（面板灰显）。KMODE 启动注册失败同样纳入守护（同一指数退避持续重试，成功后自动补写域名文件 / 上报，注册成功前不出现在列表）。
 
 ### 本地端口反代 `/api/proxy/{port}`
 
@@ -245,7 +248,7 @@ KHUB_PUBLIC_URL=https://实际公网基址
 | 核心 API（baseinfo / exec / 文件 / 任务 / 终端 / tempkey） | ✅ | ✅ | ✅ | ✅ | ✅ | 部分 |
 | KSTORE 任务持久化 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | KMODE=1 / 2（trycloudflare + 文件 / shz.al） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
-| KMODE=2q QUIC 边缘传输 | ✅ | ✅ | ❌ | ✅ | ❌（走 h2） | ❌ |
+| KMODE=1q / 2q QUIC 边缘传输 | ✅ | ✅ | ❌ | ✅ | ❌（走 h2） | ❌ |
 | KMODE=3 kisama-hub 中继（含动态注册） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
 | Hub shz.al 别名解析（每次重连刷新） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
 | Argo 隧道 API（含 shz.al 动态绑定） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
@@ -261,6 +264,6 @@ KHUB_PUBLIC_URL=https://实际公网基址
 - `docs/API.MD` — API 契约权威文档：全部端点定义、签名与加密协议、KMODE 与 hub 中继协议全量细节；
 - `UPDATE.MD` — 变更台账：每批次落地的可对账记录（路径、行号、命令、哈希）；
 - [kisama-panel](https://github.com/liveqte/kisama-panel) — 控制面板（本 agent 的主要控制端）；
-- kisama-hub — KMODE=3 公网中继服务（独立 Go 仓）；
+- [kisama-hub](https://github.com/liveqte/kisama-panel)  — KMODE=3 公网中继服务（独立 Go 仓）；
 - kisama-skill — AI 控制端操作技能（ZCode 等会话按技能触发，覆盖命令 / 文件 / 终端 / 任务 / 隧道 / 反代操作）；
 - `tools/control.py` — 命令行控制端（调试与验收用）。

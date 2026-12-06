@@ -7,9 +7,10 @@
 # 5. 传输参数: 我方 varint 编码 + 边缘定长大端解析 (双口径)
 # 6. QuicOffsetBuffer 乱序重组
 # 7. capnp ReturnResult 实机抓包回归 (bootstrap 跳过 + 注册成功 + location)
-# 8. KMODE 2q 解析, 1q/0q 非法回退
+# 8. KMODE 1q/2q 解析 (归一化为数字 + KMODE_QUIC 开关), 0q/3q 等非法值不归一化
 # 9. ArgoTunnelManager entry transport + list 字段
 # 10. verify_edge_quic_certificate 软校验 (openssl 生成对照证书, 无 openssl 时跳过)
+# 11. KMODE=1q/2q 激活接线: create_tunnel 的 quic 实参 + 域名交付语义 (域名文件 / shz.al 上报)
 # 全部离线, 不依赖外网。
 import base64
 import os
@@ -17,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "py"))
 
@@ -170,6 +173,117 @@ def test_offset_buffer():
     print("✅ QuicOffsetBuffer 乱序重组")
 
 
+def test_tls_key_share():
+    # 边缘实测取证 (2026-12-05, 干净网络): ClientHello 只带 x25519 key share 时边缘回 HelloRetryRequest
+    # (selectedGroup=0x0017=P-256), supported_groups 仅宣告 x25519 时直接 handshake_failure (CRYPTO_ERROR 296)。
+    # 对策: ClientHello 同时携带 x25519 与 P-256 两路 key share, 服务端选哪组就用哪组算 ECDH。
+    import hashlib
+    import hmac
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    def craft_server_hello(random, extensions):
+        exts = b"".join(t.to_bytes(2, "big") + len(v).to_bytes(2, "big") + v for t, v in extensions)
+        body = b"\x03\x03" + random + b"\x00" + b"\x13\x01" + b"\x00" + len(exts).to_bytes(2, "big") + exts
+        return b"\x02" + len(body).to_bytes(3, "big") + body
+
+    def edge_exchange(edge, group, point):
+        if group == 0x001D:
+            return edge.exchange(X25519PublicKey.from_public_bytes(point))
+        return edge.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point))
+
+    parameters = agent._quic_encode_transport_parameters([
+        (agent.QUIC_PARAM["max_idle_timeout"], 30000), (agent.QUIC_PARAM["initial_max_data"], 4194304),
+        (agent.QUIC_PARAM["active_connection_id_limit"], 8),
+        (agent.QUIC_PARAM["initial_source_connection_id"], bytes.fromhex("01020304050607")),
+    ])
+    client = agent.QuicTlsClient("quic.cftunnel.com", "argotunnel", parameters)
+    hello = client.build_client_hello()
+    assert hello[0] == 1 and int.from_bytes(hello[1:4], "big") + 4 == len(hello), "握手消息长度前缀应自洽"
+    # 解析: legacy_version(2) random(32) legacy_session_id(1+n) cipher_suites(2+n) compression(1+n) extensions(2+n)
+    body = hello[4:]
+    pos = 2 + 32
+    pos += 1 + body[pos]
+    pos += 2 + int.from_bytes(body[pos:pos + 2], "big")
+    pos += 1 + body[pos]
+    end = pos + 2 + int.from_bytes(body[pos:pos + 2], "big")
+    pos += 2
+    ext = {}
+    while pos < end:
+        ext_type = int.from_bytes(body[pos:pos + 2], "big")
+        ext_len = int.from_bytes(body[pos + 2:pos + 4], "big")
+        ext[ext_type] = body[pos + 4:pos + 4 + ext_len]
+        pos += 4 + ext_len
+    assert pos == end, "扩展区应恰好解析完"
+    assert ext[0x000A] == bytes.fromhex("0004001d0017"), "supported_groups 宣告 x25519 + P-256 (两路均已实现)"
+    ks = ext[0x0033]
+    assert int.from_bytes(ks[:2], "big") == (4 + 32) + (4 + 65), "key_share 列表长度 = 两组条目之和"
+    g1, l1 = int.from_bytes(ks[2:4], "big"), int.from_bytes(ks[4:6], "big")
+    k1 = ks[6:6 + l1]
+    o = 6 + l1
+    g2, l2 = int.from_bytes(ks[o:o + 2], "big"), int.from_bytes(ks[o + 2:o + 4], "big")
+    k2 = ks[o + 4:o + 4 + l2]
+    assert (g1, l1, k1 == client.public_key) == (0x001D, 32, True), "第一路 key share = x25519 / 32 字节 / 本端公钥"
+    assert (g2, l2, k2 == client.p256_public_key) == (0x0017, 65, True), "第二路 key share = secp256r1 / 65 字节 / 本端公钥"
+    assert k2[0] == 4 and len(ks) == o + 4 + l2, "P-256 key share 应为非压缩点 04||X||Y 且列表无多余字节"
+    assert k1 != k2, "两路公钥彼此独立"
+
+    # 两组 ECDH + 握手密钥派生: 对端 (模拟边缘) 用独立密钥对, 两侧共享密钥必须一致且恒为 32 字节
+    cases = ((0x001D, X25519PrivateKey.generate, Encoding.Raw), (0x0017, lambda: ec.generate_private_key(ec.SECP256R1()), Encoding.X962))
+    for group, generate, encoding in cases:
+        edge = generate()
+        fmt = PublicFormat.Raw if group == 0x001D else PublicFormat.UncompressedPoint
+        edge_point = edge.public_key().public_bytes(encoding, fmt)
+        client_side = client._compute_shared_secret({"group": group, "key": edge_point})
+        edge_side = edge_exchange(edge, group, client.public_key if group == 0x001D else client.p256_public_key)
+        assert len(client_side) == 32 and client_side == edge_side, "组 0x%X 两侧 ECDH 结果应一致且为 32 字节" % group
+        # 经真实 handle_server_hello: 密钥派生与本地按 RFC 8446 重算的参考值一致 (sha256 / aes-128-gcm);
+        # 探测实例有自己的一对密钥, 参考值按"边缘私钥 × 探测实例公钥"重算
+        probe = agent.QuicTlsClient("quic.cftunnel.com", "argotunnel", parameters)
+        probe.build_client_hello()
+        keys = probe.handle_server_hello(craft_server_hello(os.urandom(32), [
+            (0x002B, b"\x03\x04"),
+            (0x0033, group.to_bytes(2, "big") + len(edge_point).to_bytes(2, "big") + edge_point),
+        ]))
+        edge_side_probe = edge_exchange(edge, group, probe.public_key if group == 0x001D else probe.p256_public_key)
+        zeros = bytes(32)
+        early = hmac.new(zeros, zeros, hashlib.sha256).digest()
+        derived = agent.hkdf_expand_label("sha256", early, "derived", hashlib.sha256().digest(), 32)
+        assert probe.handshake_secret == hmac.new(derived, edge_side_probe, hashlib.sha256).digest(), \
+            "组 0x%X handshake_secret 派生应与参考值一致" % group
+        assert keys["send"].secret == probe.client_handshake_secret and keys["recv"].secret == probe.server_handshake_secret
+        assert probe.state == "awaiting-handshake"
+
+    # 非法 key share 一律拒绝 (组不支持 / 长度不符 / P-256 非非压缩点编码)
+    for group, key in ((0x0017, b"\x01" * 32), (0x001D, b"\x01" * 65), (0x001D, b""), (0x0018, b"\x04" + b"\x01" * 64),
+                       (0x0017, b"\x03" + b"\x01" * 64)):
+        try:
+            client._compute_shared_secret({"group": group, "key": key})
+            raise AssertionError("应拒绝 group=0x%X len=%d" % (group, len(key)))
+        except ValueError:
+            pass
+
+    # HelloRetryRequest: 报错带上边缘选中的组 (HRR 的 key_share 只有 2 字节组号, 实机抓包形态)
+    hrr = craft_server_hello(agent.QUIC_HRR_RANDOM, [(0x002B, b"\x03\x04"), (0x0033, b"\x00\x17")])
+    try:
+        client.handle_server_hello(hrr)
+        raise AssertionError("HRR 应被拒绝")
+    except ValueError as exc:
+        assert "HelloRetryRequest (selected group 0x17)" in str(exc), str(exc)
+    try:
+        client.handle_server_hello(craft_server_hello(agent.QUIC_HRR_RANDOM, [(0x002B, b"\x03\x04")]))
+        raise AssertionError("无扩展的 HRR 应被拒绝")
+    except ValueError as exc:
+        assert "selected group unknown" in str(exc), str(exc)
+    try:
+        client.handle_server_hello(craft_server_hello(os.urandom(32), [(0x002B, b"\x03\x04")]))
+        raise AssertionError("缺 key_share 的 ServerHello 应被拒绝")
+    except ValueError as exc:
+        assert "no key_share" in str(exc), str(exc)
+    print("✅ QuicTlsClient 双 key share (x25519 + P-256): ClientHello 编码 + 两组 ECDH/握手密钥派生 + 非法拒绝 + HRR 报错带组")
+
+
 def test_capnp_return_result():
     # 实机抓包 (2026-10-31, AWS 干净网络, trycloudflare QUIC 注册应答):
     # 消息A = bootstrap 应答 (content = capability), 消息B = registerConnection 应答 (成功, iad09)
@@ -205,11 +319,136 @@ def test_kmode_parsing():
         assert run("2quic") == ("2", True)
         assert run("2Q") == ("2", True)
         assert run("2") == ("2", False), "显式 2 不带后缀应关闭 QUIC"
+        assert run("1q") == ("1", True), "env KMODE=1q 应归一化为 1 并开启 QUIC"
+        assert run("1quic") == ("1", True)
+        assert run("1Q") == ("1", True), "1q 后缀应大小写不敏感"
+        assert run("1") == ("1", False), "显式 1 不带后缀应关闭 QUIC"
+        assert run("0q") == ("0q", False), "0q 组合不存在, 原样保留 (消费点等值比较落回 0)"
+        assert run("3q") == ("3q", False), "3q 组合不存在, 原样保留"
         assert run("1")[0] == "1"
         assert run("0")[0] == "0"
-        print("✅ KMODE env 子进程解析: 2q/2quic/2Q → 2+QUIC, 1/0/2 原样")
+        print("✅ KMODE env 子进程解析: 1q/2q (及 quic 长形) → 数字+QUIC, 1/0/2 原样, 0q/3q 不归一化")
     finally:
         shutil.rmtree(env_work, ignore_errors=True)
+
+
+def test_kmode_activation():
+    # KMODE=1q/2q 激活接线 (离线, stub 掉网络与 stdin): 启动隧道按 KMODE_QUIC 以 quic= 创建
+    # (source=kmode); 数字的交付语义不变 —— 1 写域名文件 + 守护换域名重写文件, 2 静默上报 shz.al
+    class _StubManager:
+        def __init__(self):
+            self.calls = []
+            self.on_domain_change = None
+
+        def create_tunnel(self, port, duplicate=False, silent=False, quic=False, source="api", **_):
+            self.calls.append({"port": port, "silent": silent, "quic": quic, "source": source})
+
+        def list_tunnels(self):
+            return [{"tunnel_domain": "https://kmodeq.trycloudflare.com", "port": 8100}]
+
+    controller = agent.KModeController
+    saved = (agent.Config.KMODE, agent.Config.KMODE_QUIC, agent.Config.PORT,
+             controller._stdin_loop, controller.write_domain_file, controller.kname_valid, controller.report_shzal)
+    written = []
+    reported = []
+    saved_domain = controller._domain
+    done = threading.Event()   # 域名交付 (写文件 / 上报) 完成信号, 由下方 stub 置位
+    try:
+        controller._stdin_loop = classmethod(lambda cls: None)   # 单测不读 stdin
+        # 与真实 write_domain_file 同步跟踪内存域名 (/domain 指令取值), 但不落盘
+        controller.write_domain_file = classmethod(
+            lambda cls, domain: (setattr(cls, "_domain", domain), written.append(domain), done.set())[1])
+        controller.kname_valid = classmethod(lambda cls: True)
+        controller.report_shzal = classmethod(
+            lambda cls, domain, name=None, key=None: (reported.append(domain), done.set(), True)[2])
+        agent.Config.PORT = 8100
+        # (KMODE, KMODE_QUIC, 期望 quic 实参, 期望 silent, 域名交付方式)
+        cases = [
+            ("1", True, True, False, "file"),
+            ("1", False, False, False, "file"),
+            ("2", True, True, True, "report"),
+            ("2", False, False, True, "report"),
+        ]
+        for kmode, quic, expect_quic, expect_silent, delivery in cases:
+            agent.Config.KMODE, agent.Config.KMODE_QUIC = kmode, quic
+            written_before, reported_before = len(written), len(reported)
+            done = threading.Event()
+            stub = _StubManager()
+            controller.activate(stub)
+            assert done.wait(3), "kmode-tunnel 线程应在 stub 下及时完成域名交付"
+            assert stub.calls == [{"port": 8100, "silent": expect_silent, "quic": expect_quic, "source": "kmode"}], \
+                "KMODE=%s%s 的 create_tunnel 实参不符: %r" % (kmode, "q" if quic else "", stub.calls)
+            domain = "https://kmodeq.trycloudflare.com"
+            if delivery == "file":
+                assert written[written_before:] == [domain], "KMODE=1 应把域名写入文件"
+                assert len(reported) == reported_before, "KMODE=1 不应上报 shz.al"
+            else:
+                assert reported[reported_before:] == [domain], "KMODE=2 应把域名上报 shz.al"
+                assert len(written) == written_before, "KMODE=2 不应写域名文件"
+            assert callable(stub.on_domain_change), "守护换域名回调应已接线"
+            stub.on_domain_change("https://old.trycloudflare.com", "https://new.trycloudflare.com")
+            if delivery == "file":
+                assert written[-1] == "https://new.trycloudflare.com", "KMODE=1 换域名应重写域名文件"
+                assert controller._domain == "https://new.trycloudflare.com", "/domain 指令应输出最新域名"
+            else:
+                assert reported[-1] == "https://new.trycloudflare.com", "KMODE=2 换域名应重新上报 shz.al"
+        print("✅ KMODE=1/1q/2/2q 激活接线: create_tunnel(quic=...) 实参 + 域名交付与换域名回调语义")
+    finally:
+        controller._domain = saved_domain
+        (agent.Config.KMODE, agent.Config.KMODE_QUIC, agent.Config.PORT,
+         controller._stdin_loop, controller.write_domain_file, controller.kname_valid,
+         controller.report_shzal) = saved
+
+
+def test_kmode_activation_pending_registration():
+    # 启动注册失败已转入守护 (create_tunnel 返回 tunnel_domain=None): 不写域名文件 / 不上报,
+    # 也不能拿 list_tunnels 末条 (可能是别的隧道) 冒充本隧道域名; 域名由守护回调 on_domain_change 交付
+    class _PendingManager:
+        def __init__(self):
+            self.on_domain_change = None
+
+        def create_tunnel(self, port, duplicate=False, silent=False, quic=False, source="api", **_):
+            return {"status": "ok", "created": True, "tunnel_domain": None, "created_at": None}
+
+        def list_tunnels(self):
+            return [{"tunnel_domain": "https://other.trycloudflare.com", "port": 8101}]
+
+    controller = agent.KModeController
+    saved = (agent.Config.KMODE, agent.Config.KMODE_QUIC, agent.Config.PORT,
+             controller._stdin_loop, controller.write_domain_file, controller.kname_valid,
+             controller.report_shzal, controller.report_domain_change)
+    written = []
+    reported = []
+    try:
+        controller._stdin_loop = classmethod(lambda cls: None)   # 单测不读 stdin
+        controller.write_domain_file = classmethod(lambda cls, domain: written.append(domain))
+        controller.kname_valid = classmethod(lambda cls: True)
+        controller.report_shzal = classmethod(lambda cls, domain, name=None, key=None: reported.append(domain) or True)
+        controller.report_domain_change = classmethod(lambda cls, domain, name=None, key=None: reported.append(domain))
+        agent.Config.PORT = 8101
+        # (KMODE, 期望交付方式)
+        for kmode, delivery in (("1", "file"), ("2", "report")):
+            agent.Config.KMODE, agent.Config.KMODE_QUIC = kmode, False
+            written.clear()
+            reported.clear()
+            stub = _PendingManager()
+            controller.activate(stub)
+            time.sleep(0.4)   # kmode-tunnel 线程无可等待的交付信号, 留出完成时间
+            assert written == [] and reported == [], \
+                "KMODE=%s 启动注册失败转入守护后不应立即交付域名 (更不能写入别的隧道域名): %r %r" % (kmode, written, reported)
+            assert callable(stub.on_domain_change), "守护回调应已接线"
+            stub.on_domain_change(None, "https://late.trycloudflare.com")   # 守护注册成功: 首次域名回调
+            if delivery == "file":
+                assert written == ["https://late.trycloudflare.com"], "KMODE=1 应由守护回调写入域名文件"
+                assert reported == [], "KMODE=1 不应上报 shz.al"
+            else:
+                assert reported == ["https://late.trycloudflare.com"], "KMODE=2 应由守护回调上报 shz.al"
+                assert written == [], "KMODE=2 不应写域名文件"
+        print("✅ KMODE 启动注册失败转入守护: 激活侧不交付占位域名, 首次域名经守护回调交付")
+    finally:
+        (agent.Config.KMODE, agent.Config.KMODE_QUIC, agent.Config.PORT,
+         controller._stdin_loop, controller.write_domain_file, controller.kname_valid,
+         controller.report_shzal, controller.report_domain_change) = saved
 
 
 def test_manager_transport():
@@ -276,8 +515,11 @@ def main():
     test_ack()
     test_transport_params()
     test_offset_buffer()
+    test_tls_key_share()
     test_capnp_return_result()
     test_kmode_parsing()
+    test_kmode_activation()
+    test_kmode_activation_pending_registration()
     test_manager_transport()
     test_cert_verify()
     print("\nALL ARGO QUIC PY TESTS PASSED")

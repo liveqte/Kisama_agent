@@ -352,7 +352,7 @@ class FileAPIContractTest(unittest.TestCase):
                 self.fm.create_directory("readonly/child")
         self.assertEqual(ctx.exception.reason, "read_only_file_system")
 
-        with mock.patch("builtins.open", side_effect=read_only):
+        with mock.patch("os.open", side_effect=read_only):
             with self.assertRaises(agent.FileOperationError) as ctx:
                 self.fm.upload_file(b"data", "upload.txt")
         self.assertEqual(ctx.exception.reason, "read_only_file_system")

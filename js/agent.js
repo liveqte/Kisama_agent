@@ -818,6 +818,14 @@ function relayLoopbackPrepare(opts) {
   const url = `http://127.0.0.1:${port}${path}${query ? '?' + query : ''}`;
   const reqHeaders = filterLoopbackHeaders(headers);
   if (opts.forwardedFor) reqHeaders['x-forwarded-for'] = opts.forwardedFor;
+  // 📏 显式声明请求体长度 (0.7.1 修复): Node http 客户端对 DELETE/OPTIONS 等方法默认
+  // 不启用 chunked 分帧 (useChunkedEncodingByDefault=false)。hub 中继路径在 Cloudflare/
+  // HTTP2 上游改写分帧后拿不到 content-length, 裸写 body 会被回环侧按"无请求体"解析,
+  // 签名摘要与实际 body 不符 → 401 Bad signature。按实际字节数重算并覆盖上游头,
+  // 有体/无体都显式声明 (无体=0), 与各端回环实现口径一致。
+  const reqBodyLen = Buffer.isBuffer(body) ? body.length
+    : (typeof body === 'string' ? Buffer.byteLength(body) : 0);
+  reqHeaders['content-length'] = String(reqBodyLen);
   return { url, headers: reqHeaders };
 }
 
@@ -1057,14 +1065,14 @@ class Config {
   static PORT = parseInt(process.env.KPORT || process.env.PORT || process.env.SERVER_PORT || '8000');
   // KMODE 启动模式: '1'=启动时自动创建临时隧道并开启 stdin /domain 指令监听;
   // '2'=启动时自动创建临时隧道并把域名上报至 shz.al (全程静默);
-  // '2q'/'2quic'=KMODE=2 且启动隧道走 QUIC (UDP/7844) 边缘传输 (详见 docs/API.MD 第九节)。
-  // KMODE 归一化为数字 ('2q'→'2'), KMODE_QUIC 是其后缀派生的内部开关 —— KMODE 只影响启动
-  // 行为; /api/argo 创建隧道时经请求体 quic 字段独立选择传输; '1q'/'0q' 等组合不存在。
+  // '1q'/'1quic'/'2q'/'2quic'=对应数字模式且启动隧道走 QUIC (UDP/7844) 边缘传输 (详见 docs/API.MD 第九节)。
+  // KMODE 归一化为数字 ('1q'→'1', '2q'→'2'), KMODE_QUIC 是其后缀派生的内部开关 —— KMODE 只影响启动
+  // 行为; /api/argo 创建隧道时经请求体 quic 字段独立选择传输; '0q'/'3q' 等组合不存在。
   static KMODE = (() => {
     const raw = (process.env.KMODE || '0').trim();
-    return /^2q(?:uic)?$/i.test(raw) ? '2' : (raw || '0');
+    return /^[12]q(?:uic)?$/i.test(raw) ? raw[0] : (raw || '0');
   })();
-  static KMODE_QUIC = /^2q(?:uic)?$/i.test((process.env.KMODE || '').trim());
+  static KMODE_QUIC = /^[12]q(?:uic)?$/i.test((process.env.KMODE || '').trim());
   // KMODE=2: shz.al 自定义名 (可预测 URL 的组成部分); KNAME_KEY 缺省复用 KNAME
   static KNAME = (process.env.KNAME || '').trim();
   static KNAME_KEY = (process.env.KNAME_KEY || '').trim();
@@ -1097,7 +1105,7 @@ class Config {
   static DNS_MODE = (process.env.KISAMA_DNS || 'off').trim().toLowerCase();
   static DOH_SERVERS = (process.env.KISAMA_DOH_SERVERS || '').trim();
   static DOH_SERVERS_DEFAULT = ['https://223.5.5.5/resolve', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/resolve'];
-  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.0-js';
+  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.1-js';
   static SESSION_KEY = crypto.randomBytes(32).toString('base64');
   // static SESSION_KEY =""
   static NOISE_KEYS_INTERNAL = NoiseKeyGenerator.generatePair();
@@ -1298,19 +1306,20 @@ class Config {
     }
 
     // 3. 动态覆盖 KMODE 启动模式 (docs/API.MD 第九节): '0'=普通启动, '1'=隧道+域名文件+stdin,
-    //    '2'=隧道+shz.al 静默上报, '2q'/'2quic'=2+QUIC 传输, '3'=kisama-hub 出站隧道 (十九节)。
-    //    显式传 '0'/0 可强制关闭环境变量设置的隧道模式; 非法取值 (含不存在的 '1q'/'0q' 后缀组合)
+    //    '2'=隧道+shz.al 静默上报, '1q'/'1quic'/'2q'/'2quic'=对应模式+QUIC 传输, '3'=kisama-hub 出站隧道 (十九节)。
+    //    显式传 '0'/0 可强制关闭环境变量设置的隧道模式; 非法取值 (含不存在的 '0q'/'3q' 后缀组合)
     //    回退 '0' 并告警。消费点均为运行时动态读取, 在 main() 合并阶段覆盖即生效。
     if (options.KMODE !== undefined && options.KMODE !== null) {
       const raw = String(options.KMODE).trim();
-      if (/^(?:0|1|2|2q|2quic|3)$/i.test(raw)) {
+      if (/^(?:0|1|2|3|[12]q(?:uic)?)$/i.test(raw)) {
         const lower = raw.toLowerCase();
-        this.KMODE = lower.startsWith('2') ? '2' : lower;
-        this.KMODE_QUIC = /^2q(?:uic)?$/.test(lower);
+        const quic = /^[12]q/.test(lower);
+        this.KMODE = quic ? lower[0] : lower;
+        this.KMODE_QUIC = quic;
       } else {
         this.KMODE = '0';
         this.KMODE_QUIC = false;
-        Logger.warn(`[KMODE] ⚠️ 非法 KMODE 入参 (${String(options.KMODE)}), 已回退 0 (普通启动); 合法取值: 0/1/2/2q/3`);
+        Logger.warn(`[KMODE] ⚠️ 非法 KMODE 入参 (${String(options.KMODE)}), 已回退 0 (普通启动); 合法取值: 0/1/2/3 及 1q/2q (quic 长形等价)`);
       }
     }
 
@@ -2263,7 +2272,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
       }
     }
     // 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 4.3.8-4.3.16): agent 自身配置事实,
-    // 非 Linux 同样输出; KMODE 已在 Config 归一化 (2q/2quic → '2')
+    // 非 Linux 同样输出; KMODE 已在 Config 归一化 (1q/1quic → '1', 2q/2quic → '2')
     const configProbes = [
       ['kstore', () => this._markKstore()],
       ['kmode1', () => this._markKmode1()],
@@ -2288,7 +2297,7 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
   }
 
   _markKmode1() {
-    // KMODE 配置为 1 (隧道 + 域名文件 + stdin)
+    // KMODE 配置为 1 (含 1q/1quic, Config 归一化后为 '1'; 隧道 + 域名文件 + stdin)
     return Config.KMODE === '1';
   }
 
@@ -6921,6 +6930,12 @@ class QuicTlsClient {
         this.parameters = parameters;
         this.keyPair = crypto.generateKeyPairSync('x25519');
         this.publicKey = this.keyPair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+        // 🚦 P-256 (secp256r1) 第二路密钥交换: 边缘现在按服务端偏好选中 P-256 —— 实机取证 (2026-12-05)
+        // ClientHello 只带 x25519 key share 时边缘回 HelloRetryRequest(selectedGroup=0x0017), supported_groups
+        // 仅宣告 x25519 时直接 handshake_failure (CRYPTO_ERROR 296)。故 ClientHello 同时携带两路 key share,
+        // 服务端在 ServerHello 里选哪一组就用哪一组算 ECDH (同组共享密钥恒为 32 字节)
+        this.p256KeyPair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+        this.p256PublicKey = this.p256KeyPair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-65);
         this.hash = 'sha256';
         this.hashLength = 32;
         this.cipher = 'aes-128-gcm';
@@ -6958,10 +6973,13 @@ class QuicTlsClient {
             .build();
         const versions = new QuicWriter().byte(2).u16(0x0304).build();
         const keyShare = new QuicWriter()
-            .u16(4 + this.publicKey.length)
+            .u16((4 + this.publicKey.length) + (4 + this.p256PublicKey.length))
             .u16(0x001d)
             .u16(this.publicKey.length)
             .bytes(this.publicKey)
+            .u16(0x0017)
+            .u16(this.p256PublicKey.length)
+            .bytes(this.p256PublicKey)
             .build();
         const alpnList = Buffer.concat([Buffer.from([this.alpn.length]), Buffer.from(this.alpn, 'utf8')]);
         const alpn = new QuicWriter().u16(alpnList.length).bytes(alpnList).build();
@@ -7011,9 +7029,6 @@ class QuicTlsClient {
         const reader = new QuicReader(message.subarray(4));
         reader.u16();
         const random = reader.bytes(32);
-        if (random.equals(QUIC_HRR_RANDOM)) {
-            throw new Error('edge requested a HelloRetryRequest, which is not supported');
-        }
         const sessionId = reader.bytes(reader.byte());
         const cipherSuite = reader.u16();
         reader.byte();
@@ -7025,22 +7040,25 @@ class QuicTlsClient {
             const length = reader.u16();
             const value = reader.bytes(length);
             extensionsSeen += 1;
-            if (type === 0x0033 && value.length >= 4) {
+            if (type === 0x0033 && value.length >= 2) {
                 const view = new QuicReader(value);
                 const group = view.u16();
-                const keyLength = view.u16();
-                serverKey = { group: group, key: view.bytes(keyLength) };
+                // 完整 ServerHello: 组 + 长度 + 密钥; HelloRetryRequest 的 key_share 只有选中的组 (2 字节, 无密钥)
+                const keyLength = value.length >= 4 ? view.u16() : 0;
+                serverKey = { group: group, key: keyLength > 0 && view.remaining >= keyLength ? view.bytes(keyLength) : Buffer.alloc(0) };
             } else if (type === 0x002b && value.length >= 2) {
                 if (value.readUInt16BE(0) !== 0x0304) {
                     throw new Error('edge selected an unsupported TLS version');
                 }
             }
         }
+        if (random.equals(QUIC_HRR_RANDOM)) {
+            // HRR 不做二次握手; 报错带上边缘选中的组, 便于定位服务端偏好变化 (两路 key share 已覆盖时不应再触发)
+            const selected = serverKey === null ? 'unknown' : '0x' + serverKey.group.toString(16);
+            throw new Error('edge requested a HelloRetryRequest (selected group ' + selected + '), which is not supported');
+        }
         if (serverKey === null) {
             throw new Error('ServerHello has no key_share');
-        }
-        if (serverKey.group !== 0x001d) {
-            throw new Error('edge selected unsupported key share group ' + serverKey.group);
         }
         if (cipherSuite === 0x1301) {
             this.hash = 'sha256';
@@ -7054,12 +7072,7 @@ class QuicTlsClient {
             throw new Error('edge selected unsupported cipher suite ' + cipherSuite.toString(16));
         }
         this.messages.push(message);
-        const publicKey = crypto.createPublicKey({
-            key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), serverKey.key]),
-            format: 'der',
-            type: 'spki',
-        });
-        const shared = crypto.diffieHellman({ privateKey: this.keyPair.privateKey, publicKey: publicKey });
+        const shared = this.computeSharedSecret(serverKey);
         const zeros = Buffer.alloc(this.hashLength);
         const early = hkdfExtract(this.hash, zeros, zeros);
         const derived = hkdfExpandLabel(this.hash, early, 'derived', crypto.createHash(this.hash).digest(), this.hashLength);
@@ -7072,6 +7085,25 @@ class QuicTlsClient {
             send: new QuicKeys(this.hash, this.cipher, this.clientHandshakeSecret),
             recv: new QuicKeys(this.hash, this.cipher, this.serverHandshakeSecret),
         };
+    }
+
+    // 按服务端在 ServerHello 选中的 key share 组计算 ECDH 共享密钥:
+    // 0x001d = x25519 (32 字节), 0x0017 = secp256r1 (65 字节非压缩点 04||X||Y); 其余组或长度不符一律拒绝。
+    // 对端公钥以 SPKI DER 导入 (标准前缀 + 原始公钥字节), Node 的 diffieHellman 对两组都输出 32 字节
+    computeSharedSecret(serverKey) {
+        let privateKey;
+        let publicKeyDer;
+        if (serverKey.group === 0x001d && serverKey.key.length === 32) {
+            privateKey = this.keyPair.privateKey;
+            publicKeyDer = Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), serverKey.key]);
+        } else if (serverKey.group === 0x0017 && serverKey.key.length === 65 && serverKey.key[0] === 0x04) {
+            privateKey = this.p256KeyPair.privateKey;
+            publicKeyDer = Buffer.concat([Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex'), serverKey.key]);
+        } else {
+            throw new Error('edge selected unsupported key share group ' + serverKey.group + ' (' + serverKey.key.length + ' bytes)');
+        }
+        const publicKey = crypto.createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
+        return crypto.diffieHellman({ privateKey: privateKey, publicKey: publicKey });
     }
 
     // returns null until the server's Finished completes the handshake, then the client
@@ -9032,30 +9064,39 @@ class ArgoTunnelManager {
     }
 
     let hostname, accountTag, tunnelSecret, tunnelId;
+    let registerError = null;
     try {
       // 🧪 复用 _requester 注入缝 (生产恒为 requestQuickTunnel), 供离线单测 mock 注册请求
       [hostname, accountTag, tunnelSecret, tunnelId] = await (this._requester || requestQuickTunnel)('https://api.trycloudflare.com');
     } catch (e) {
-      const err = new Error('failed to create tunnel: ' + e.message);
-      err.status = 500;
-      err.port = port;
-      throw err;
+      if (source !== 'kmode') {
+        const err = new Error('failed to create tunnel: ' + e.message);
+        err.status = 500;
+        err.port = port;
+        throw err;
+      }
+      // 🛡️ KMODE 启动注册失败也纳入守护 (2026-12-05): 不抛出, 以"尚无凭据"条目进入同一条守护循环,
+      // 由既有的重新注册路径按同一指数退避重试 (不设终态); 注册成功后经 onDomainChange(oldDomain=null,
+      // newDomain) 交付域名 (KMODE=1 重写域名文件 / KMODE=2 重报)。仅 kmode 来源: /api/argo 创建保持
+      // 同步失败语义 (不产生"无域名的已创建条目")。注册成功前 tunnelDomain 为 null (不出现在 list()),
+      // 重试过程只在日志可见。
+      registerError = e;
     }
-
-    const tunnelDomain = hostname.startsWith('https://') ? hostname : 'https://' + hostname;
+    const registered = registerError === null;
+    const tunnelDomain = registered ? (hostname.startsWith('https://') ? hostname : 'https://' + hostname) : null;
     const entry = {
       tunnelDomain: tunnelDomain,
       port: port,
-      createdAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      createdAt: registered ? new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') : null,
       // 🚦 本条隧道的边缘传输 ('h2'|'quic'): 注册协议与传输无关, 按隧道独立选择;
       // QUIC 建连连续失败达阈值自动回退 h2 (entry 级, 重启进程恢复)
       transport: quic ? 'quic' : 'h2',
       quicFailures: 0,
-      consecutiveFailures: 0,
-      status: 'alive',           // alive | reconnecting | failed
-      lastError: null,
-      lastErrorAt: null,
-      lastRegisteredAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      consecutiveFailures: registered ? 0 : 1,   // 待注册: 已失败一轮, 守护循环先按退避等待再试
+      status: registered ? 'alive' : 'failed',           // alive | reconnecting | failed
+      lastError: registered ? null : argoTruncateError(registerError && registerError.message ? registerError.message : registerError),
+      lastErrorAt: registered ? null : argoNowIso(),
+      lastRegisteredAt: registered ? new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') : null,
       // 0.6.8 隧道来源: kmode=KMODE=1/2 启动自建 | api=/api/argo 动态创建 | restore=KSTORE 绑定恢复;
       // kmode 来源不进动态绑定体系 (不可 bind、不持久化, 防止两个位置管理同一隧道)
       source: source,
@@ -9081,14 +9122,20 @@ class ArgoTunnelManager {
       });
     existing.push(entry);
     this.tunnels.set(port, existing);
-    if (wantBind) {
+    // 待注册条目 (尚无域名) 不绑定: 防御性拦截 —— 现有调用方里 kmode 来源不申请绑定, 此处仅防后续误用
+    if (wantBind && registered) {
       const finalName = shzName !== null ? String(shzName) : argoBindName(port);
       const finalKey = shzKey !== null ? String(shzKey) : argoBindKey(finalName);
       this._applyBind(entry, finalName, finalKey, shzKey !== null);
       this._persistArgobinds();
       this._reportBoundAsync(entry);
     }
-    this.log.info('argo tunnel created: ' + tunnelDomain + ' -> 127.0.0.1:' + port + ' (' + entry.transport + ')');
+    if (registered) {
+      this.log.info('argo tunnel created: ' + tunnelDomain + ' -> 127.0.0.1:' + port + ' (' + entry.transport + ')');
+    } else {
+      this.log.warning('argo tunnel register failed on port ' + port + ' (' + entry.transport + '), guarded retry with backoff: '
+        + (registerError && registerError.message ? registerError.message : registerError));
+    }
     return entry;
   }
 
@@ -9221,13 +9268,15 @@ class ArgoTunnelManager {
     const tunnels = [];
     const ports = [...this.tunnels.keys()].sort((a, b) => a - b);
     for (const port of ports) {
-      for (const entry of this.tunnels.get(port)) {
-        tunnels.push({
-          tunnel_domain: entry.tunnelDomain,
-          port: entry.port,
-          created_at: entry.createdAt,
-          transport: entry.transport,
-          status: entry.status || 'alive',
+        for (const entry of this.tunnels.get(port)) {
+          // 待注册条目 (KMODE 启动注册失败转入守护): 尚无域名可展示, 注册成功后才出现 (对齐 py)
+          if (entry.tunnelDomain === null) continue;
+          tunnels.push({
+            tunnel_domain: entry.tunnelDomain,
+            port: entry.port,
+            created_at: entry.createdAt,
+            transport: entry.transport,
+            status: entry.status || 'alive',
           last_error: entry.lastError ?? null,
           last_error_at: entry.lastErrorAt ?? null,
           consecutive_failures: entry.consecutiveFailures || 0,
@@ -9321,9 +9370,36 @@ class ArgoTunnelManager {
         await new Promise((resolve) => setTimeout(resolve, Math.min(500, ms - waited)));
       }
     };
-    entry.consecutiveFailures = 0;   // 🛡️ 提升为条目字段: 供 list() 暴露给 Panel
+    let pendingRegister = accountTag === null || accountTag === undefined;   // 尚无凭据: KMODE 启动注册失败后转入守护
+    // 🛡️ 提升为条目字段: 供 list() 暴露给 Panel (待注册条目保留启动失败那一轮的计数, 守护循环先退避再试)
+    if (!pendingRegister) entry.consecutiveFailures = 0;
     let connIndex = 0;  // 注册索引轮换, 降低 edge 侧旧连接残留导致的注册拒绝
     while (!entry.stopped) {
+      if (pendingRegister) {
+        // 🛡️ 尚无凭据 (KMODE 启动注册失败后转入守护): 复用重新注册路径, 注册成功才建连;
+        // 上一轮注册失败过则先按同一指数退避等待, 失败标 failed 但不设终态
+        if (entry.consecutiveFailures > 0) await sleep(argoBackoffSeconds(entry.consecutiveFailures) * 1000);
+        if (entry.stopped) break;
+        if (await this._reregister(entry, (tag, secret, id) => { accountTag = tag; tunnelSecret = secret; tunnelId = id; })) {
+          pendingRegister = false;
+          entry.consecutiveFailures = 0;
+          entry.quicFailures = 0;   // 注册失败不计入传输回退, 避免误降级
+          entry.status = 'alive';
+          entry.lastError = null;
+          entry.lastErrorAt = null;
+          entry.lastRegisteredAt = argoNowIso();
+        } else {
+          entry.consecutiveFailures += 1;
+          if (entry.status !== 'failed') {
+            entry.status = 'failed';
+            if (entry.lastError == null) {
+              entry.lastError = 'tunnel register failed';
+              entry.lastErrorAt = argoNowIso();
+            }
+          }
+          continue;
+        }
+      }
       let sock = null;
       let conn = null;
       let quicConn = null;
@@ -9435,7 +9511,13 @@ class ArgoTunnelManager {
       const oldDomain = entry.tunnelDomain;
       applyCredentials(accountTag, tunnelSecret, tunnelId);
       entry.tunnelDomain = hostname.startsWith('https://') ? hostname : 'https://' + hostname;
-      this.log.warning('argo tunnel domain changed: ' + oldDomain + ' -> ' + entry.tunnelDomain);
+      if (oldDomain === null) {
+        // 首次注册补上 (启动时失败): 尚无 created_at, 取注册成功时间 (对齐 py 的 created_at 语义)
+        if (entry.createdAt == null) entry.createdAt = argoNowIso();
+        this.log.warning('argo tunnel registered: ' + entry.tunnelDomain);
+      } else {
+        this.log.warning('argo tunnel domain changed: ' + oldDomain + ' -> ' + entry.tunnelDomain);
+      }
       // 0.6.8: 绑定隧道用逐条目回调 (按绑定名重报), 未绑定回落 manager 级回调 (KMODE 接线)
       const domainChangeCb = (typeof entry.onDomainChange === 'function')
         ? entry.onDomainChange : this.onDomainChange;
@@ -9444,7 +9526,8 @@ class ArgoTunnelManager {
       }
       return true;
     }).catch((err) => {
-      this.log.warning('argo tunnel re-register failed: ' + err.message);
+      // 尚无域名 = 启动注册失败后的守护重试 (而非凭据失效后的重新注册), 日志措辞区分
+      this.log.warning('argo tunnel ' + (entry.tunnelDomain === null ? 'register' : 're-register') + ' failed: ' + err.message);
       return false;
     });
   }
@@ -9906,7 +9989,7 @@ class HubWSStream {
 // KMODE=1 时: 启动即建临时隧道并把域名写入 KPATH 文件 (缺省 $HOME/domain.txt);
 // 第一次 /api/baseinfo 成功响应后删除该文件; stdin 收到 /domain 指令时输出域名。
 // KMODE=2 时: 启动即建临时隧道并把域名上报至 shz.al (可预测 URL, 全程静默)。
-// KMODE=2q/2quic: KMODE=2 且启动隧道走 QUIC 边缘传输 (仅影响启动行为;
+// KMODE=1q/2q (或 quic 长形): 对应模式且启动隧道走 QUIC 边缘传输 (仅影响启动行为;
 // /api/argo 创建隧道时经请求体 quic 字段独立选择传输)。
 // 🛡️ 守护自愈: 隧道凭据被 Cloudflare 回收时自动重新注册, 域名会变化 ——
 // KMODE=1 自动重写域名文件, KMODE=2 自动重新上报 shz.al (409 冲突走 PUT 覆盖)。
@@ -10182,23 +10265,29 @@ class KModeController {
 
   static activate(argoTunnelManager) {
     // KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报;
-    // KMODE_QUIC (KMODE=2q): 启动隧道走 QUIC 传输 (仅影响启动行为, REST 建隧道另行选传)
+    // KMODE_QUIC (KMODE=1q/2q): 启动隧道走 QUIC 传输 (仅影响启动行为, REST 建隧道另行选传)
+    const quic = Config.KMODE_QUIC === true;
     if (Config.KMODE === '2' && this.knameValid()) {
-      const quic = Config.KMODE_QUIC === true;
       Logger.info('[KMODE] 🚀 KMODE=2' + (quic ? 'q' : '') + ': 隧道域名将上报至外部平台' + (quic ? ' (QUIC 传输)' : ''));
       // 🛡️ 守护重建换新域名时自动重新上报 (静默重试, 回调异常不影响重连循环)
       argoTunnelManager.onDomainChange = (oldDomain, newDomain) => { this.reportDomainChange(newDomain); };
       // source='kmode': KMODE=1/2 自建隧道不进动态绑定体系 (0.6.8, 语义冲突防护)
+      // 启动注册失败已转入守护时 tunnelDomain 为 null: 此处不上报, 域名由守护回调 onDomainChange 交付
       argoTunnelManager.create(Config.PORT, false, quic, { source: 'kmode' })
-        .then((entry) => this.reportShzal(entry.tunnelDomain))
+        .then((entry) => (entry && entry.tunnelDomain ? this.reportShzal(entry.tunnelDomain) : undefined))
         .catch(() => { /* 全程静默 */ });
       return;
     }
-    Logger.info('[KMODE] 🚀 KMODE=1: 启动时自动创建临时隧道');
+    Logger.info('[KMODE] 🚀 KMODE=1' + (quic ? 'q' : '') + ': 启动时自动创建临时隧道' + (quic ? ' (QUIC 传输)' : ''));
     // 🛡️ 守护重建换新域名时自动重写域名文件 (原文件可能已被 baseinfo 钩子删除)
     argoTunnelManager.onDomainChange = (oldDomain, newDomain) => { this.writeDomainFile(newDomain); };
-    argoTunnelManager.create(Config.PORT, false, false, { source: 'kmode' }).then((entry) => {
-      this.writeDomainFile(entry.tunnelDomain);
+    argoTunnelManager.create(Config.PORT, false, quic, { source: 'kmode' }).then((entry) => {
+      // 启动注册失败已转入守护时 tunnelDomain 为 null: 此处不写文件, 域名由守护回调 onDomainChange 交付
+      if (entry && entry.tunnelDomain) {
+        this.writeDomainFile(entry.tunnelDomain);
+      } else {
+        Logger.info('[KMODE] ⏳ 隧道域名待定: 启动注册未成功, 守护循环将按退避重试, 成功后自动写入域名文件');
+      }
     }).catch((e) => {
       Logger.warn(`[KMODE] ⚠️ 启动隧道创建失败: ${e.message}`);
     });

@@ -53,8 +53,8 @@ public class kisama {
     private final boolean DEBUG;
     private final String HOST;
     private final int PORT;
-    private final int KMODE;   // 0=普通启动 1=隧道+域名文件+stdin 2=隧道+shz.al 静默上报; 2q=2 且启动隧道走 QUIC (docs/API.MD 第九节)
-    private final boolean KMODE_QUIC;   // KMODE=2q 派生: 启动隧道走 QUIC 传输 (仅影响启动行为, /api/argo 经请求体 quic 独立选择)
+    private final int KMODE;   // 0=普通启动 1=隧道+域名文件+stdin 2=隧道+shz.al 静默上报; 1q/2q=对应模式且启动隧道走 QUIC (docs/API.MD 第九节)
+    private final boolean KMODE_QUIC;   // KMODE=1q/2q 派生: 启动隧道走 QUIC 传输 (仅影响启动行为, /api/argo 经请求体 quic 独立选择)
     // KMODE 生效值来源: env=进程环境变量 dotenv=jar 同目录 .env build=构造参数烘焙值 default=内置缺省
     // 排障用: 烘焙值被服务器残留环境变量压住时, 日志会直接显示 src=env
     private final String KMODE_SOURCE;
@@ -249,7 +249,7 @@ public class kisama {
     // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与
     // 整读内存的代价。0 = 关闭加密 (恒明文)。
     private static final long DOWNLOAD_ENCRYPT_MAX = Long.parseLong(DOTENV.getOrDefault("DOWNLOAD_ENCRYPT_MAX", "4194304"));
-    private static final String AGENT_VERSION = "0.7.0-java";
+    private static final String AGENT_VERSION = "0.7.1-java";
     // 内置加密 DNS (DoH, docs/API.MD 3.5): off=系统解析 (默认, 零行为变化);
     // on=全部出站域名解析走 DoH JSON API 防污染。KISAMA_DOH_SERVERS 逗号分隔自定义链,
     // 缺省 阿里 223.5.5.5 → Cloudflare 1.1.1.1 → Google 8.8.8.8
@@ -363,6 +363,9 @@ public class kisama {
         // 其他值继续保持默认配置和环境变量提取
         this.DEBUG = Boolean.parseBoolean(DOTENV.getOrDefault("DEBUG", "false"));
         this.HOST = DOTENV.getOrDefault("HOST", "0.0.0.0");
+        // 烘焙入口判定: KMODE 本体纳入烘焙; 0.7.1 起 q/quic 后缀 (1q/1quic/2q/2quic) 同样进宿主构建期白名单 ——
+        // 宿主仓 kisama_agent_jplugin setup.sh 放行 0/1/1q/1quic/2/2q/2quic (整体小写归一 + 旧上游 parseKmode
+        // 不识别 1q 时构建期响亮拒绝, 无静默退化路径)。宿主可经 jar 同目录 .env / 环境变量配置 KMODE=1q (优先于烘焙值)
         this.KMODE = parseKmode(resolveSetting("KMODE", bakedKmode, "0"));
         this.KMODE_QUIC = parseKmodeQuic(resolveSetting("KMODE", bakedKmode, "0"));
         this.KMODE_SOURCE = settingSource("KMODE", bakedKmode);
@@ -1915,15 +1918,16 @@ public class kisama {
     // KMODE=1 时: 启动即建临时隧道并把域名写入 KPATH 文件 (缺省 $HOME/domain.txt);
     // 第一次 /api/baseinfo 成功响应后删除该文件; stdin 收到 /domain 指令时输出域名。
     // KMODE=2 时: 启动即建临时隧道并把域名上报至 shz.al (可预测 URL, 全程静默)。
+    // KMODE=1q/2q (或 quic 长形, 大小写不敏感): 对应模式且启动隧道走 QUIC 传输 (仅影响启动行为)。
     private static int parseKmode(String raw) {
-        if ("1".equals(raw)) return 1;
+        if ("1".equals(raw) || "1q".equalsIgnoreCase(raw) || "1quic".equalsIgnoreCase(raw)) return 1;
         if ("2".equals(raw) || "2q".equalsIgnoreCase(raw) || "2quic".equalsIgnoreCase(raw)) return 2;
         if ("3".equals(raw)) return 3;   // KMODE=3: kisama-hub 公网中继 (docs/API.MD 十二, 0.6.6)
         return 0;
     }
 
     private static boolean parseKmodeQuic(String raw) {
-        return raw != null && raw.matches("(?i)2q(?:uic)?");
+        return raw != null && raw.matches("(?i)[12]q(?:uic)?");
     }
 
     // shz.al 自定义名规则: >=3 字符, 限字母数字及 +_-[]*$=@,;/;
@@ -2913,15 +2917,19 @@ public class kisama {
             return;
         }
         // KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报
+        // (KMODE_QUIC: 1q/2q 启动隧道走 QUIC 传输, 数字模式的交付语义不变)
         if (KMODE == 2 && knameValid()) {
-            log("[KMODE] 🚀 KMODE=2: 隧道域名将上报至外部平台");
+            log("[KMODE] 🚀 KMODE=2" + (KMODE_QUIC ? "q" : "") + ": 隧道域名将上报至外部平台" + (KMODE_QUIC ? " (QUIC 传输)" : ""));
             // 🛡️ 守护重建换新域名时自动重新上报 (静默重试, 回调在独立线程执行)
             this.argoTunnelManager.onDomainChange = (oldDomain, newDomain) -> reportDomainChange(newDomain);
             Thread tunnelThread = new Thread(() -> {
                 try {
                     // source="kmode": KMODE=1/2 自建隧道不进动态绑定体系 (0.6.8, 语义冲突防护)
                     ArgoTunnelManager.TunnelEntry entry = this.argoTunnelManager.create(this.PORT, false, KMODE_QUIC, "kmode", false, null, null);
-                    reportToShzal(entry.tunnelDomain);
+                    // 启动注册失败已转入守护时 tunnelDomain 为 null: 此处不上报, 域名由守护回调 onDomainChange 交付
+                    if (entry.tunnelDomain != null) {
+                        reportToShzal(entry.tunnelDomain);
+                    }
                 } catch (Exception ignored) {
                     // 全程静默
                 }
@@ -2930,13 +2938,19 @@ public class kisama {
             tunnelThread.start();
             return;
         }
-        log("[KMODE] 🚀 KMODE=1: 启动时自动创建临时隧道");
+        log("[KMODE] 🚀 KMODE=1" + (KMODE_QUIC ? "q" : "") + ": 启动时自动创建临时隧道" + (KMODE_QUIC ? " (QUIC 传输)" : ""));
         // 🛡️ 守护重建换新域名时自动重写域名文件 (原文件可能已被 baseinfo 钩子删除)
         this.argoTunnelManager.onDomainChange = (oldDomain, newDomain) -> writeDomainFile(newDomain);
         Thread tunnelThread = new Thread(() -> {
             try {
-                ArgoTunnelManager.TunnelEntry entry = this.argoTunnelManager.create(this.PORT, false, false, "kmode", false, null, null);
-                writeDomainFile(entry.tunnelDomain);
+                ArgoTunnelManager.TunnelEntry entry = this.argoTunnelManager.create(this.PORT, false, KMODE_QUIC, "kmode", false, null, null);
+                // 启动注册失败已转入守护时 tunnelDomain 为 null: 此处不写文件, 域名由守护回调 onDomainChange 交付
+                if (entry.tunnelDomain != null) {
+                    writeDomainFile(entry.tunnelDomain);
+                } else {
+                    // 走 consoleOut 不受 LOG_LEVEL 阈值限制 (缺省阈值下 INFO/WARN 不输出): 运维需一眼看到域名文件为何还没写出
+                    consoleOut("[KMODE] ⏳ 隧道域名待定: 启动注册未成功, 守护循环将按退避重试, 成功后自动写入域名文件");
+                }
             } catch (Exception e) {
                 logWarn("[KMODE] ⚠️ 启动隧道创建失败: " + e.getMessage());
             }
@@ -6490,7 +6504,7 @@ public class kisama {
             }
         }
         // 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 4.3.8-4.3.16): agent 自身配置事实,
-        // 非 Linux 同样输出; KMODE 已由 parseKmode 归一化 (2q/2quic → 2)
+        // 非 Linux 同样输出; KMODE 已由 parseKmode 归一化 (1q/1quic → 1, 2q/2quic → 2)
         Map<String, java.util.function.BooleanSupplier> configProbes = new LinkedHashMap<>();
         configProbes.put("kstore", this::markKstore);
         configProbes.put("kmode1", this::markKmode1);
@@ -6514,7 +6528,7 @@ public class kisama {
     }
 
     private boolean markKmode1() {
-        // KMODE 配置为 1 (隧道 + 域名文件 + stdin)
+        // KMODE 配置为 1 (含 1q/1quic, parseKmode 归一化后为 1; 隧道 + 域名文件 + stdin)
         return this.KMODE == 1;
     }
 
@@ -9410,7 +9424,12 @@ public class kisama {
             throw new Exception("quick tunnel returned non-JSON (" + response.statusCode() + "): "
                     + body.substring(0, Math.min(300, body.length())));
         }
-        com.google.gson.JsonObject result = data.has("result") ? data.getAsJsonObject("result") : null;
+        // 失败响应的 result 以 null 出现: has() 对 JsonNull 同样为 true, 直接 getAsJsonObject 会抛
+        // ClassCastException 盖掉真正的错误体 (实机: 日志只剩 "JsonNull cannot be cast to JsonObject");
+        // 按类型取值, 让 success=false 的响应走到下面的 rejected 分支并把 errors 原样报出
+        com.google.gson.JsonElement resultElement = data.get("result");
+        com.google.gson.JsonObject result = resultElement != null && resultElement.isJsonObject()
+                ? resultElement.getAsJsonObject() : null;
         boolean success = !data.has("success") || data.get("success").getAsBoolean();
         if (!success || result == null) {
             String errors = data.has("errors") ? data.get("errors").toString() : "unknown";
@@ -10338,8 +10357,19 @@ public class kisama {
         return out;
     }
 
+    // QUIC v1 Initial 密钥固定 SHA-256 (RFC 9001 §5.2), 与协商套件无关
     private static byte[] quicHkdfExtract(byte[] salt, byte[] ikm) {
-        org.bouncycastle.crypto.macs.HMac hmac = new org.bouncycastle.crypto.macs.HMac(new org.bouncycastle.crypto.digests.SHA256Digest());
+        return quicHkdfExtract("sha256", salt, ikm);
+    }
+
+    // TLS 层 HKDF-Extract 跟随协商套件的哈希 (sha384 = TLS_AES_256_GCM_SHA384);
+    // 曾固定 SHA-256: 边缘若选中 0x1302 则 early / handshake / master secret 全部算错, 握手必败
+    // (py 的 _hkdf_extract / js 的 hkdfExtract 一直按协商哈希取, 此处对齐)
+    private static byte[] quicHkdfExtract(String hash, byte[] salt, byte[] ikm) {
+        org.bouncycastle.crypto.Digest digest;
+        if (hash.equals("sha384")) digest = new org.bouncycastle.crypto.digests.SHA384Digest();
+        else digest = new org.bouncycastle.crypto.digests.SHA256Digest();
+        org.bouncycastle.crypto.macs.HMac hmac = new org.bouncycastle.crypto.macs.HMac(digest);
         hmac.init(new org.bouncycastle.crypto.params.KeyParameter(salt));
         byte[] out = new byte[hmac.getMacSize()];
         hmac.update(ikm, 0, ikm.length);
@@ -10736,6 +10766,13 @@ public class kisama {
         final byte[] parameters;
         final byte[] privateKey = new byte[32];
         final byte[] publicKey = new byte[32];
+        // 🚦 P-256 (secp256r1) 第二路密钥交换: 边缘现在按服务端偏好选中 P-256 —— 实机取证 (2026-12-05)
+        // ClientHello 只带 x25519 key share 时边缘回 HelloRetryRequest(selectedGroup=0x0017), supported_groups
+        // 仅宣告 x25519 时直接 handshake_failure (CRYPTO_ERROR 296)。故 ClientHello 同时携带两路 key share,
+        // 服务端在 ServerHello 里选哪一组就用哪一组算 ECDH (同组共享密钥恒为 32 字节)
+        final org.bouncycastle.crypto.params.ECDomainParameters p256Domain;
+        final org.bouncycastle.crypto.params.ECPrivateKeyParameters p256PrivateKey;
+        final byte[] p256PublicKey = new byte[65];
         String hash = "sha256";
         int hashLength = 32;
         String cipher = "aes-128-gcm";
@@ -10755,6 +10792,43 @@ public class kisama {
             java.security.SecureRandom rand = new java.security.SecureRandom();
             org.bouncycastle.math.ec.rfc7748.X25519.generatePrivateKey(rand, privateKey);
             org.bouncycastle.math.ec.rfc7748.X25519.generatePublicKey(privateKey, 0, publicKey, 0);
+            org.bouncycastle.asn1.x9.X9ECParameters p256Curve =
+                    org.bouncycastle.crypto.ec.CustomNamedCurves.getByName("secp256r1");
+            this.p256Domain = new org.bouncycastle.crypto.params.ECDomainParameters(
+                    p256Curve.getCurve(), p256Curve.getG(), p256Curve.getN(), p256Curve.getH());
+            org.bouncycastle.crypto.generators.ECKeyPairGenerator p256Generator = new org.bouncycastle.crypto.generators.ECKeyPairGenerator();
+            p256Generator.init(new org.bouncycastle.crypto.params.ECKeyGenerationParameters(p256Domain, rand));
+            org.bouncycastle.crypto.AsymmetricCipherKeyPair p256Pair = p256Generator.generateKeyPair();
+            this.p256PrivateKey = (org.bouncycastle.crypto.params.ECPrivateKeyParameters) p256Pair.getPrivate();
+            // 非压缩点 04||X||Y (65 字节), 即 TLS key_share 的 secp256r1 线上编码
+            byte[] p256Point = ((org.bouncycastle.crypto.params.ECPublicKeyParameters) p256Pair.getPublic()).getQ().getEncoded(false);
+            System.arraycopy(p256Point, 0, p256PublicKey, 0, p256PublicKey.length);
+        }
+
+        /**
+         * 按服务端在 ServerHello 选中的 key share 组计算 ECDH 共享密钥: 0x001D = x25519 (32 字节),
+         * 0x0017 = secp256r1 (65 字节非压缩点 04||X||Y); 其余组或长度不符一律拒绝 (decodePoint 同时校验点在曲线上),
+         * x25519 全零结果 (低阶点) 同样拒绝。两组都输出 32 字节 (P-256 的 x 坐标按域长左补齐)
+         */
+        byte[] computeSharedSecret(int group, byte[] serverKey) {
+            if (group == 0x001D && serverKey.length == 32) {
+                byte[] shared = new byte[32];
+                org.bouncycastle.math.ec.rfc7748.X25519.scalarMult(privateKey, 0, serverKey, 0, shared, 0);
+                // RFC 7748 §6.1: 对端给低阶点时结果恒为全零, 必须中止 —— py/js 由各自库拒绝,
+                // BC scalarMult 不查, 此处显式拒绝以对齐
+                boolean allZero = true;
+                for (byte b : shared) if (b != 0) { allZero = false; break; }
+                if (allZero) throw new IllegalStateException("edge sent a low-order x25519 key share");
+                return shared;
+            }
+            if (group == 0x0017 && serverKey.length == 65 && (serverKey[0] & 0xFF) == 0x04) {
+                org.bouncycastle.crypto.agreement.ECDHBasicAgreement agreement = new org.bouncycastle.crypto.agreement.ECDHBasicAgreement();
+                agreement.init(p256PrivateKey);
+                java.math.BigInteger x = agreement.calculateAgreement(new org.bouncycastle.crypto.params.ECPublicKeyParameters(
+                        p256Domain.getCurve().decodePoint(serverKey), p256Domain));
+                return org.bouncycastle.util.BigIntegers.asUnsignedByteArray(32, x);
+            }
+            throw new IllegalStateException("edge selected unsupported key share group " + group + " (" + serverKey.length + " bytes)");
         }
 
         byte[] transcript(int limit) {
@@ -10782,7 +10856,10 @@ public class kisama {
             // (CONNECTION_CLOSE code=0x132=alert 50), QUIC 握手必败
             byte[] sigs = {0x00, 0x0D, 0x00, 0x0A, 0x00, 0x08, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x08, 0x07};
             byte[] versions = {0x00, 0x2B, 0x00, 0x03, 0x02, 0x03, 0x04};
-            byte[] ksBody = concatBytes(shortBytes(4 + publicKey.length), concatBytes(shortBytes(0x001D), concatBytes(shortBytes(publicKey.length), publicKey)));
+            byte[] ksBody = concatBytes(shortBytes((4 + publicKey.length) + (4 + p256PublicKey.length)),
+                    concatBytes(shortBytes(0x001D), concatBytes(shortBytes(publicKey.length),
+                            concatBytes(publicKey, concatBytes(shortBytes(0x0017),
+                                    concatBytes(shortBytes(p256PublicKey.length), p256PublicKey))))));
             byte[] keyShare = concatBytes(shortBytes(0x0033), concatBytes(shortBytes(ksBody.length), ksBody));
             byte[] alpnList = concatBytes(new byte[]{(byte) alpn.length()}, alpn.getBytes(StandardCharsets.UTF_8));
             // ALPN (RFC 7301): extension_data = u16 列表长度 + [u8 名字长度 + 名字] — 列表长度 2 字节、
@@ -10819,9 +10896,6 @@ public class kisama {
             int pos = 2;
             byte[] random = java.util.Arrays.copyOfRange(body, pos, pos + 32);
             pos += 32;
-            if (java.util.Arrays.equals(random, QUIC_HRR_RANDOM)) {
-                throw new IllegalStateException("edge requested a HelloRetryRequest, which is not supported");
-            }
             int sessionLen = body[pos] & 0xFF;
             pos += 1 + sessionLen;
             int cipherSuite = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
@@ -10830,6 +10904,7 @@ public class kisama {
             int extCount = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
             pos += 2;
             byte[] serverKey = null;
+            int serverGroup = 0;
             int seen = 0;
             while (seen < extCount && body.length - pos >= 4) {
                 int type = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
@@ -10837,18 +10912,23 @@ public class kisama {
                 byte[] value = java.util.Arrays.copyOfRange(body, pos + 4, pos + 4 + len);
                 pos += 4 + len;
                 seen++;
-                if (type == 0x0033 && value.length >= 4) {
-                    int group = ((value[0] & 0xFF) << 8) | (value[1] & 0xFF);
-                    int keyLen = ((value[2] & 0xFF) << 8) | (value[3] & 0xFF);
-                    if (group != 0x001D) {
-                        throw new IllegalStateException("edge selected unsupported key share group " + group);
-                    }
-                    serverKey = java.util.Arrays.copyOfRange(value, 4, 4 + keyLen);
+                if (type == 0x0033 && value.length >= 2) {
+                    serverGroup = ((value[0] & 0xFF) << 8) | (value[1] & 0xFF);
+                    // 完整 ServerHello: 组 + 长度 + 密钥; HelloRetryRequest 的 key_share 只有选中的组 (2 字节, 无密钥)
+                    int keyLen = value.length >= 4 ? (((value[2] & 0xFF) << 8) | (value[3] & 0xFF)) : 0;
+                    serverKey = keyLen > 0
+                            ? java.util.Arrays.copyOfRange(value, 4, Math.min(value.length, 4 + keyLen))
+                            : new byte[0];
                 } else if (type == 0x002B && value.length >= 2) {
                     if (((value[0] & 0xFF) << 8 | (value[1] & 0xFF)) != 0x0304) {
                         throw new IllegalStateException("edge selected an unsupported TLS version");
                     }
                 }
+            }
+            if (java.util.Arrays.equals(random, QUIC_HRR_RANDOM)) {
+                // HRR 不做二次握手; 报错带上边缘选中的组, 便于定位服务端偏好变化 (两路 key share 已覆盖时不应再触发)
+                String selected = serverKey == null ? "unknown" : "0x" + Integer.toHexString(serverGroup);
+                throw new IllegalStateException("edge requested a HelloRetryRequest (selected group " + selected + "), which is not supported");
             }
             if (serverKey == null) throw new IllegalStateException("ServerHello has no key_share");
             if (cipherSuite == 0x1301) {
@@ -10859,12 +10939,11 @@ public class kisama {
                 throw new IllegalStateException("edge selected unsupported cipher suite " + Integer.toHexString(cipherSuite));
             }
             messages.add(message);
-            byte[] shared = new byte[32];
-            org.bouncycastle.math.ec.rfc7748.X25519.scalarMult(privateKey, 0, serverKey, 0, shared, 0);
+            byte[] shared = computeSharedSecret(serverGroup, serverKey);
             byte[] zeros = new byte[hashLength];
-            byte[] early = quicHkdfExtract(zeros, zeros);
+            byte[] early = quicHkdfExtract(hash, zeros, zeros);
             byte[] derived = quicHkdfExpandLabel(hash, early, "derived", quicEmptyHash(hash), hashLength);
-            handshakeSecret = quicHkdfExtract(derived, shared);
+            handshakeSecret = quicHkdfExtract(hash, derived, shared);
             byte[] shHash = transcript(-1);
             clientHandshakeSecret = quicHkdfExpandLabel(hash, handshakeSecret, "c hs traffic", shHash, hashLength);
             serverHandshakeSecret = quicHkdfExpandLabel(hash, handshakeSecret, "s hs traffic", shHash, hashLength);
@@ -10924,7 +11003,7 @@ public class kisama {
             byte[] finished = concatBytes(new byte[]{20, (byte) ((clientVerify.length >> 16) & 0xFF), (byte) ((clientVerify.length >> 8) & 0xFF), (byte) (clientVerify.length & 0xFF)}, clientVerify);
             byte[] zeros = new byte[hashLength];
             byte[] derived = quicHkdfExpandLabel(hash, handshakeSecret, "derived", quicEmptyHash(hash), hashLength);
-            byte[] master = quicHkdfExtract(derived, zeros);
+            byte[] master = quicHkdfExtract(hash, derived, zeros);
             byte[] appHash = transcript(-1);
             messages.add(finished);
             byte[] clientApp = quicHkdfExpandLabel(hash, master, "c ap traffic", appHash, hashLength);
@@ -11858,6 +11937,10 @@ public class kisama {
             while (pos < payload.length) {
                 int type = payload[pos] & 0xFF;
                 pos++;
+                // PADDING(0x00)/PING(0x01) 无内容, 接收方忽略即可 (RFC 9000 §19.1/§19.2; PING 的确认由
+                // 包级 recordReceived → ACK 完成), 与 py/js 同源。曾落到末尾 "unhandled QUIC frame type"
+                // 直接断连: 边缘的保活 PING 会让隧道每次都掉线重连 (实机 2026-12-05: 注册约 40 秒后即被 0x1 打断)
+                if (type == 0x00 || type == QUIC_FRAME_PING) continue;
                 if (type == QUIC_FRAME_ACK || type == QUIC_FRAME_ACK_ECN) {
                     Object[] rd = readAckRanges(payload, pos);
                     @SuppressWarnings("unchecked")
@@ -13017,6 +13100,14 @@ public class kisama {
         private final Map<Integer, List<TunnelEntry>> tunnels = new ConcurrentHashMap<>();
         // 🛡️ 守护重建换新域名时的回调 (oldDomain, newDomain); KMODE 接线后自动再上报/重写域名文件
         volatile java.util.function.BiConsumer<String, String> onDomainChange = null;
+        // 🧪 测试注入缝 (生产恒为 null → requestQuickTunnel), 对齐 py/js 的 _requester: 供离线自检 mock 注册请求
+        volatile java.util.function.Supplier<QuickTunnelInfo> requesterOverride = null;
+
+        // 注册请求统一入口: create / reregister 共用 (两处调用方均已 catch Exception)
+        private QuickTunnelInfo registerTunnel() throws Exception {
+            java.util.function.Supplier<QuickTunnelInfo> override = requesterOverride;
+            return override != null ? override.get() : requestQuickTunnel(QUICK_SERVICE);
+        }
 
         TunnelEntry create(int port, boolean duplicate, boolean quic) throws TunnelException {
             return create(port, duplicate, quic, "api", false, null, null);
@@ -13050,32 +13141,61 @@ public class kisama {
                             "tunnel already exists on port " + port + ", set duplicate=true to force creation");
                 }
             }
-            QuickTunnelInfo info;
+            QuickTunnelInfo info = null;
+            Exception registerError = null;
             try {
-                info = requestQuickTunnel(QUICK_SERVICE);
+                info = registerTunnel();
             } catch (Exception e) {
-                throw new TunnelException(500, port, "failed to create tunnel: " + e.getMessage());
+                if (!"kmode".equals(source)) {
+                    throw new TunnelException(500, port, "failed to create tunnel: " + e.getMessage());
+                }
+                // 🛡️ KMODE 启动注册失败也纳入守护 (2026-12-05): 不抛出, 以"尚无凭据"条目进入同一条守护循环,
+                // 由既有的重新注册路径按同一指数退避重试 (不设终态); 注册成功后经 onDomainChange(oldDomain=null,
+                // newDomain) 交付域名 (KMODE=1 重写域名文件 / KMODE=2 重报)。仅 kmode 来源: /api/argo 创建保持
+                // 同步失败语义 (不产生"无域名的已创建条目")。注册成功前 tunnelDomain 为 null (不出现在 GET /api/argo),
+                // 重试过程只在日志可见。
+                registerError = e;
             }
-            String tunnelDomain = info.hostname.startsWith("https://") ? info.hostname : "https://" + info.hostname;
-            TunnelEntry entry = new TunnelEntry(tunnelDomain, port,
-                    java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString());
+            final boolean registered = info != null;
+            final QuickTunnelInfo credentials = info;
+            String tunnelDomain = registered
+                    ? (info.hostname.startsWith("https://") ? info.hostname : "https://" + info.hostname) : null;
+            TunnelEntry entry = new TunnelEntry(tunnelDomain, port, registered
+                    ? java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString() : null);
             entry.transport = quic ? "quic" : "h2";
             entry.source = source;
-            entry.runThread = new Thread(() -> runLoop(entry, info.accountTag, info.secret, info.tunnelId),
+            if (!registered) {
+                // 待注册: 已失败一轮, 守护循环先按退避等待再试
+                entry.status = "failed";
+                entry.consecutiveFailures = 1;
+                entry.lastError = argoTruncateError(registerError.getMessage() != null
+                        ? registerError.getMessage() : registerError.getClass().getSimpleName());
+                entry.lastErrorAt = argoNowIso();
+            }
+            entry.runThread = new Thread(() -> runLoop(entry,
+                            registered ? credentials.accountTag : null,
+                            registered ? credentials.secret : null,
+                            registered ? credentials.tunnelId : null),
                     "argo-tunnel-" + port);
             entry.runThread.setDaemon(true);
             entry.runThread.start();
             synchronized (tunnels) {
                 tunnels.computeIfAbsent(port, k -> new ArrayList<>()).add(entry);
             }
-            if (wantBind) {
+            // 待注册条目 (尚无域名) 不绑定: 防御性拦截 —— 现有调用方里 kmode 来源不申请绑定, 此处仅防后续误用
+            if (wantBind && registered) {
                 String finalName = shzName != null ? shzName : argoBindName(port);
                 String finalKey = shzKey != null ? shzKey : argoBindKey(finalName);
                 applyBind(entry, finalName, finalKey, shzKey != null);
                 persistArgobinds();
                 reportBoundAsync(entry);
             }
-            log("[TRACE-ARGO] 🚀 临时隧道创建成功: " + tunnelDomain + " -> 127.0.0.1:" + port);
+            if (registered) {
+                log("[TRACE-ARGO] 🚀 临时隧道创建成功: " + tunnelDomain + " -> 127.0.0.1:" + port);
+            } else {
+                logWarn("[TRACE-ARGO] ⚠️ 端口 " + port + " 临时隧道注册失败, 已转入守护按退避重试: "
+                        + (registerError.getMessage() != null ? registerError.getMessage() : registerError.getClass().getSimpleName()));
+            }
             return entry;
         }
 
@@ -13230,10 +13350,14 @@ public class kisama {
             Collections.sort(ports);
             for (int port : ports) {
                 for (TunnelEntry entry : tunnels.get(port)) {
+                    // 待注册条目 (KMODE 启动注册失败转入守护): 尚无域名可展示, 注册成功后才出现 (对齐 py/js)
+                    if (entry.tunnelDomain == null) continue;
                     Map<String, Object> m = new LinkedHashMap<>();
                     m.put("tunnel_domain", entry.tunnelDomain);
                     m.put("port", entry.port);
                     m.put("created_at", entry.createdAt);
+                    // 🚦 边缘传输 ('h2'|'quic'), 与 POST 响应体一致 (0.7.1 补: list 此前缺该字段)
+                    m.put("transport", entry.transport);
                     // 🛡️ 状态透明: 三态 + 失败原因 + 连续失败计数, 供 Panel 灰显区分 (last_* 为 null 时 Gson 省略)
                     m.put("status", entry.status);
                     m.put("last_error", entry.lastError);
@@ -13305,6 +13429,8 @@ public class kisama {
                 m.put("tunnel_domain", entry.tunnelDomain);
                 m.put("port", entry.port);
                 m.put("created_at", entry.createdAt);
+                // 🚦 边缘传输 ('h2'|'quic'), 与 GET /api/argo 同构 (0.7.1 补)
+                m.put("transport", entry.transport);
                 // 🛡️ 状态透明: 与 GET /api/argo 同构 (last_* 为 null 时 Gson 省略)
                 m.put("status", entry.status);
                 m.put("last_error", entry.lastError);
@@ -13371,10 +13497,47 @@ public class kisama {
 
         private void runLoop(TunnelEntry entry, String accountTag, byte[] tunnelSecret, byte[] tunnelId) {
             String origin = "http://127.0.0.1:" + entry.port;
+            boolean pendingRegister = accountTag == null;   // 尚无凭据: KMODE 启动注册失败后转入守护
             // 🛡️ 连续失败计数提升为条目字段 entry.consecutiveFailures: 供 GET /api/argo 暴露给 Panel
-            entry.consecutiveFailures = 0;
+            // (待注册条目保留启动失败那一轮的计数, 守护循环先退避再试)
+            if (!pendingRegister) entry.consecutiveFailures = 0;
             int connIndex = 0;  // 注册索引轮换, 降低 edge 侧旧连接残留导致的注册拒绝
             while (!entry.stopped) {
+                if (pendingRegister) {
+                    // 🛡️ 尚无凭据: 复用重新注册路径, 注册成功才建连; 上一轮注册失败过则先按同一指数退避等待,
+                    // 失败标 failed 但不设终态
+                    if (entry.consecutiveFailures > 0) {
+                        try {
+                            Thread.sleep(argoBackoffSeconds(entry.consecutiveFailures) * 1000L);
+                        } catch (InterruptedException e) {
+                            break;
+                        }
+                    }
+                    if (entry.stopped) break;
+                    QuickTunnelInfo re = reregister(entry);
+                    if (re != null) {
+                        accountTag = re.accountTag;
+                        tunnelSecret = re.secret;
+                        tunnelId = re.tunnelId;
+                        pendingRegister = false;
+                        entry.consecutiveFailures = 0;
+                        entry.quicFailures = 0;   // 注册失败不计入传输回退, 避免误降级
+                        entry.status = "alive";
+                        entry.lastError = null;
+                        entry.lastErrorAt = null;
+                        entry.lastRegisteredAt = argoNowIso();
+                    } else {
+                        entry.consecutiveFailures += 1;
+                        if (!"failed".equals(entry.status)) {
+                            entry.status = "failed";
+                            if (entry.lastError == null) {
+                                entry.lastError = "tunnel register failed";
+                                entry.lastErrorAt = argoNowIso();
+                            }
+                        }
+                        continue;
+                    }
+                }
                 javax.net.ssl.SSLSocket sock = null;
                 H2Connection conn = null;
                 QuicConnection quicConn = null;
@@ -13514,15 +13677,26 @@ public class kisama {
         private QuickTunnelInfo reregister(TunnelEntry entry) {
             QuickTunnelInfo info;
             try {
-                info = requestQuickTunnel(QUICK_SERVICE);
+                info = registerTunnel();
             } catch (Exception e) {
-                logWarn("[TRACE-ARGO] ⚠️ 重新注册失败: " + e.getMessage());
+                // 尚无域名 = 启动注册失败后的守护重试 (而非凭据失效后的重新注册), 日志措辞区分
+                logWarn(entry.tunnelDomain == null
+                        ? "[TRACE-ARGO] ⚠️ 注册失败 (守护将按退避重试): " + e.getMessage()
+                        : "[TRACE-ARGO] ⚠️ 重新注册失败: " + e.getMessage());
                 return null;
             }
             String oldDomain = entry.tunnelDomain;
             String newDomain = info.hostname.startsWith("https://") ? info.hostname : "https://" + info.hostname;
             entry.tunnelDomain = newDomain;
-            log("[TRACE-ARGO] 🔁 临时隧道域名已更换: " + oldDomain + " -> " + newDomain);
+            if (oldDomain == null) {
+                // 首次注册补上 (启动时失败): 尚无 created_at, 取注册成功时间 (对齐 py 的 created_at 语义)
+                if (entry.createdAt == null) {
+                    entry.createdAt = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
+                }
+                log("[TRACE-ARGO] 🚀 临时隧道注册成功 (守护重试): " + newDomain);
+            } else {
+                log("[TRACE-ARGO] 🔁 临时隧道域名已更换: " + oldDomain + " -> " + newDomain);
+            }
             // 0.6.8: 绑定隧道用逐条目回调 (按绑定名重报), 未绑定回落 manager 级回调 (KMODE 接线)
             java.util.function.BiConsumer<String, String> callback = entry.onDomainChange != null
                     ? entry.onDomainChange : onDomainChange;
@@ -13541,7 +13715,7 @@ public class kisama {
         }
 
         static final class TunnelEntry {
-            // 🚦 本条隧道的边缘传输 ('h2'|'quic'); java 端本批次暂走 h2, 后续批次激活
+            // 🚦 本条隧道的边缘传输 ('h2'|'quic'); java11 端 0.7.1 移植后同构激活
             volatile String transport = "h2";
             volatile int quicFailures = 0;
             // 🛡️ 状态透明: status 三态 + 失败原因, 供 GET /api/argo 暴露给 Panel 灰显区分
@@ -13550,10 +13724,11 @@ public class kisama {
             volatile String lastErrorAt = null;
             volatile int consecutiveFailures = 0;
             volatile String lastRegisteredAt = null;
-            // 🛡️ 非 final: 守护重新注册后域名会变化, list/remove 接口始终呈现最新域名
+            // 🛡️ 非 final: 守护重新注册后域名会变化, list/remove 接口始终呈现最新域名;
+            // KMODE 启动注册失败转入守护的条目创建时为 null, 注册成功后补写 (created_at = 注册成功时间, 对齐 py)
             volatile String tunnelDomain;
             final int port;
-            final String createdAt;
+            volatile String createdAt;
             // 0.6.8 隧道来源: kmode=KMODE=1/2 启动自建 | api=/api/argo 动态创建 | restore=KSTORE 绑定恢复;
             // kmode 来源不进动态绑定体系 (不可 bind、不持久化, 防止两个位置管理同一隧道)
             volatile String source = "api";

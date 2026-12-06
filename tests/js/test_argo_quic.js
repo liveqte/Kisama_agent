@@ -8,14 +8,18 @@
 // 6. QuicOffsetBuffer 乱序重组
 // 7. capnp ConnectRequest/Response 往返
 // 8. buildQuicRequest 元数据解析
-// 9. KMODE 2q 解析 (merge 注入 + env 子进程), 1q/0q 非法回退
+// 9. KMODE 1q/2q 解析 (merge 注入 + env 子进程), 0q/3q 等非法值回退 0
 // 10. ArgoTunnelManager entry.transport + list 字段
 // 11. verifyEdgeQuicCertificate 软校验 (openssl 生成对照证书, 无 openssl 时跳过)
+// 12. KMODE=1q/2q 激活接线: create 的 quic 实参 + 域名交付语义 (域名文件 / shz.al 上报)
+// 13. QuicTlsClient 双 key share (x25519 + P-256): ClientHello 编码、按服务端选中组做 ECDH 与
+//     握手密钥派生、非法 key share 拒绝、HelloRetryRequest 报错带选中组 (边缘实测 P-256 取证回归)
 // 全部离线, 不依赖外网。
 'use strict';
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 const assert = require('assert');
 
@@ -27,6 +31,30 @@ const {
   capnpReturnResult, capnpConnectRequest, capnpConnectResponse, buildQuicRequest, verifyEdgeQuicCertificate,
   ArgoTunnelManager, Config,
 } = m;
+
+// TLS 1.3 双 key share 用到的 SPKI DER 前缀 (与 QuicTlsClient.computeSharedSecret 同值): x25519 / secp256r1
+const SPKI_X25519_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const SPKI_P256_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex');
+const TLS_HRR_RANDOM = Buffer.from('cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c', 'hex');
+const SPKI = { type: 'spki', format: 'der' };
+
+function tlsExtension(type, data) {
+  const out = Buffer.alloc(4 + data.length);
+  out.writeUInt16BE(type, 0);
+  out.writeUInt16BE(data.length, 2);
+  data.copy(out, 4);
+  return out;
+}
+
+function craftServerHello(random, extensions) {
+  const total = extensions.reduce((n, e) => n + e.length, 0);
+  const body = Buffer.concat([
+    Buffer.from([0x03, 0x03]), random, Buffer.from([0x00]),          // legacy_version / random / legacy_session_id_echo
+    Buffer.from([0x13, 0x01]), Buffer.from([0x00]),                    // TLS_AES_128_GCM_SHA256 / compression
+    Buffer.from([(total >> 8) & 0xff, total & 0xff]), Buffer.concat(extensions),
+  ]);
+  return Buffer.concat([Buffer.from([2]), Buffer.from([(body.length >> 16) & 0xff, (body.length >> 8) & 0xff, body.length & 0xff]), body]);
+}
 
 const logger = { debug() {}, info() {}, warning() {} };
 
@@ -258,17 +286,27 @@ function testKmodeMerge() {
   assert.strictEqual(Config.KMODE_QUIC, false, '显式 2 不带后缀应关闭 QUIC');
   Config.merge({ KMODE: '1' });
   assert.strictEqual(Config.KMODE, '1');
+  assert.strictEqual(Config.KMODE_QUIC, false, '显式 1 不带后缀应关闭 QUIC');
   Config.merge({ KMODE: '1q' });
-  assert.strictEqual(Config.KMODE, '0', '1q 不存在, 应回退 0');
-  assert.strictEqual(Config.KMODE_QUIC, false);
+  assert.strictEqual(Config.KMODE, '1', '1q 应归一化为 1');
+  assert.strictEqual(Config.KMODE_QUIC, true, '1q 应置 KMODE_QUIC=true');
+  Config.merge({ KMODE: '1quic' });
+  assert.strictEqual(Config.KMODE, '1');
+  assert.strictEqual(Config.KMODE_QUIC, true);
+  Config.merge({ KMODE: '1Q' });
+  assert.strictEqual(Config.KMODE, '1', '1q 后缀应大小写不敏感');
+  assert.strictEqual(Config.KMODE_QUIC, true);
   Config.merge({ KMODE: '0q' });
   assert.strictEqual(Config.KMODE, '0', '0q 不存在, 应回退 0');
+  assert.strictEqual(Config.KMODE_QUIC, false);
+  Config.merge({ KMODE: '3q' });
+  assert.strictEqual(Config.KMODE, '0', '3q 不存在, 应回退 0');
   Config.merge({ KMODE: 'xyz' });
   assert.strictEqual(Config.KMODE, '0');
   Config.merge({ KMODE: 0 });
   assert.strictEqual(Config.KMODE, '0');
   reset();
-  console.log('✅ KMODE merge 解析: 2q/2quic/2Q 生效, 1q/0q/xyz 回退 0');
+  console.log('✅ KMODE merge 解析: 1q/2q (及 quic 长形) 生效, 0q/3q/xyz 回退 0');
 }
 
 function testKmodeEnv() {
@@ -282,9 +320,137 @@ function testKmodeEnv() {
   assert.deepStrictEqual(run('2q'), ['2', true], 'env KMODE=2q 应归一化');
   assert.deepStrictEqual(run('2quic'), ['2', true]);
   assert.deepStrictEqual(run('1'), ['1', false]);
-  assert.deepStrictEqual(run('1q'), ['1q', false], 'env 1q 不归一化 (消费点按 0 处理)');
+  assert.deepStrictEqual(run('1q'), ['1', true], 'env KMODE=1q 应归一化为 1 并开启 QUIC');
+  assert.deepStrictEqual(run('1QUIC'), ['1', true]);
+  assert.deepStrictEqual(run('0q'), ['0q', false], 'env 0q 不归一化 (消费点按 0 处理)');
+  assert.deepStrictEqual(run('3q'), ['3q', false], 'env 3q 不归一化 (消费点按 0 处理)');
   assert.deepStrictEqual(run('0'), ['0', false]);
-  console.log('✅ KMODE env 子进程解析: 2q/2quic → 2+QUIC');
+  console.log('✅ KMODE env 子进程解析: 1q/2q (及 quic 长形) → 数字+QUIC, 0q/3q 不归一化');
+}
+
+async function testKmodeActivation() {
+  // KMODE=1q/2q 激活接线 (离线, stub 掉网络与 stdin): 启动隧道按 KMODE_QUIC 以 quic 实参创建
+  // (source='kmode'); 数字的交付语义不变 —— 1 写域名文件 + 守护换域名重写文件, 2 静默上报 shz.al
+  const KC = m.KModeController;
+  const domain = 'https://kmodeq.trycloudflare.com';
+  const saved = {
+    KMODE: Config.KMODE, KMODE_QUIC: Config.KMODE_QUIC, PORT: Config.PORT,
+    stdin: KC.startStdinListener, writeFile: KC.writeDomainFile,
+    knameValid: KC.knameValid, reportShzal: KC.reportShzal, domain: KC._domain,
+  };
+  const written = [];
+  const reported = [];
+  try {
+    KC.startStdinListener = () => {};   // 单测不挂 stdin
+    // 与真实 writeDomainFile 同步跟踪内存域名 (/domain 指令取值), 但不落盘
+    KC.writeDomainFile = (d) => { KC._domain = d; written.push(d); };
+    KC.knameValid = () => true;
+    KC.reportShzal = (d) => { reported.push(d); return Promise.resolve(true); };
+    Config.PORT = 8100;
+    // [KMODE, KMODE_QUIC, 期望 quic 实参, 域名交付方式]
+    const cases = [
+      ['1', true, true, 'file'], ['1', false, false, 'file'], ['2', true, true, 'report'], ['2', false, false, 'report'],
+    ];
+    for (const [kmode, quic, expectQuic, delivery] of cases) {
+      Config.KMODE = kmode;
+      Config.KMODE_QUIC = quic;
+      const writtenBefore = written.length;
+      const reportedBefore = reported.length;
+      const calls = [];
+      const manager = {
+        onDomainChange: null,
+        create(port, duplicate, useQuic, opts) {
+          calls.push({ port, duplicate, quic: useQuic, opts });
+          return Promise.resolve({ tunnelDomain: domain });
+        },
+      };
+      KC.activate(manager);
+      await new Promise((resolve) => setImmediate(resolve));   // 等 create().then(...) 落地
+      assert.deepStrictEqual(calls, [{ port: 8100, duplicate: false, quic: expectQuic, opts: { source: 'kmode' } }],
+        'KMODE=' + kmode + (quic ? 'q' : '') + ' 的 create 实参不符');
+      if (delivery === 'file') {
+        assert.deepStrictEqual(written.slice(writtenBefore), [domain], 'KMODE=1 应把域名写入文件');
+        assert.strictEqual(reported.length, reportedBefore, 'KMODE=1 不应上报 shz.al');
+      } else {
+        assert.deepStrictEqual(reported.slice(reportedBefore), [domain], 'KMODE=2 应把域名上报 shz.al');
+        assert.strictEqual(written.length, writtenBefore, 'KMODE=2 不应写域名文件');
+      }
+      assert.strictEqual(typeof manager.onDomainChange, 'function', '守护换域名回调应已接线');
+      manager.onDomainChange('https://old.trycloudflare.com', 'https://new.trycloudflare.com');
+      if (delivery === 'file') {
+        assert.strictEqual(written[written.length - 1], 'https://new.trycloudflare.com', 'KMODE=1 换域名应重写域名文件');
+        assert.strictEqual(KC._domain, 'https://new.trycloudflare.com', '/domain 指令应输出最新域名');
+      } else {
+        assert.strictEqual(reported[reported.length - 1], 'https://new.trycloudflare.com', 'KMODE=2 换域名应重新上报 shz.al');
+      }
+    }
+    console.log('✅ KMODE=1/1q/2/2q 激活接线: create(quic) 实参 + 域名交付与换域名回调语义');
+  } finally {
+    Config.KMODE = saved.KMODE;
+    Config.KMODE_QUIC = saved.KMODE_QUIC;
+    Config.PORT = saved.PORT;
+    KC.startStdinListener = saved.stdin;
+    KC.writeDomainFile = saved.writeFile;
+    KC.knameValid = saved.knameValid;
+    KC.reportShzal = saved.reportShzal;
+    KC._domain = saved.domain;
+  }
+}
+
+async function testKmodeActivationPendingRegistration() {
+  // 启动注册失败已转入守护 (create 解析为 tunnelDomain=null): 不写域名文件 / 不上报;
+  // 首次域名由守护回调 onDomainChange(null, new) 交付 (KMODE=1 重写文件 / KMODE=2 重报)
+  const KC = m.KModeController;
+  const saved = {
+    KMODE: Config.KMODE, KMODE_QUIC: Config.KMODE_QUIC, PORT: Config.PORT,
+    stdin: KC.startStdinListener, writeFile: KC.writeDomainFile,
+    knameValid: KC.knameValid, reportShzal: KC.reportShzal, reportDomainChange: KC.reportDomainChange,
+    domain: KC._domain,
+  };
+  const written = [];
+  const reported = [];
+  try {
+    KC.startStdinListener = () => {};   // 单测不挂 stdin
+    KC.writeDomainFile = (d) => { KC._domain = d; written.push(d); };
+    KC.knameValid = () => true;
+    KC.reportShzal = (d) => { reported.push(d); return Promise.resolve(true); };
+    KC.reportDomainChange = (d) => { reported.push(d); return Promise.resolve(); };
+    Config.PORT = 8101;
+    Config.KMODE_QUIC = false;
+    for (const [kmode, delivery] of [['1', 'file'], ['2', 'report']]) {
+      Config.KMODE = kmode;
+      written.length = 0;
+      reported.length = 0;
+      const manager = {
+        onDomainChange: null,
+        create() { return Promise.resolve({ tunnelDomain: null }); },   // 启动注册失败, 已转入守护
+      };
+      KC.activate(manager);
+      await new Promise((resolve) => setImmediate(resolve));   // 等 create().then(...) 落地
+      assert.strictEqual(written.length, 0, 'KMODE=' + kmode + ' 待注册时不应写域名文件');
+      assert.strictEqual(reported.length, 0, 'KMODE=' + kmode + ' 待注册时不应上报 shz.al');
+      assert.strictEqual(typeof manager.onDomainChange, 'function', '守护回调应已接线');
+      manager.onDomainChange(null, 'https://late.trycloudflare.com');   // 守护注册成功: 首次域名回调
+      if (delivery === 'file') {
+        assert.deepStrictEqual(written, ['https://late.trycloudflare.com'], 'KMODE=1 应由守护回调写入域名文件');
+        assert.strictEqual(reported.length, 0, 'KMODE=1 不应上报 shz.al');
+      } else {
+        assert.deepStrictEqual(reported, ['https://late.trycloudflare.com'], 'KMODE=2 应由守护回调上报 shz.al');
+        assert.strictEqual(written.length, 0, 'KMODE=2 不应写域名文件');
+      }
+    }
+    console.log('✅ KMODE 启动注册失败转入守护: 激活侧不交付占位域名, 首次域名经守护回调交付');
+  } finally {
+    Config.KMODE = saved.KMODE;
+    Config.KMODE_QUIC = saved.KMODE_QUIC;
+    Config.PORT = saved.PORT;
+    KC.startStdinListener = saved.stdin;
+    KC.writeDomainFile = saved.writeFile;
+    KC.knameValid = saved.knameValid;
+    KC.reportShzal = saved.reportShzal;
+    KC.reportDomainChange = saved.reportDomainChange;
+    KC._domain = saved.domain;
+  }
 }
 
 async function testManagerTransport() {
@@ -309,6 +475,103 @@ async function testManagerTransport() {
     }
   }
   console.log('✅ ArgoTunnelManager entry.transport + list transport 字段');
+}
+
+function testTlsKeyShare() {
+  // 边缘实测取证 (2026-12-05, 干净网络): ClientHello 只带 x25519 key share 时边缘回 HelloRetryRequest
+  // (selectedGroup=0x0017=P-256), supported_groups 仅宣告 x25519 时直接 handshake_failure。
+  // 对策: ClientHello 同时携带 x25519 与 P-256 两路 key share, 服务端选哪组就用哪组算 ECDH。
+  const parameters = quicEncodeTransportParameters([[1, 30000], [4, 4194304], [8, 16777216], [0x0e, 8], [0x0f, Buffer.alloc(8, 7)]]);
+  const client = new m.QuicTlsClient('quic.cftunnel.com', 'argotunnel', parameters);
+  const hello = client.buildClientHello();
+  assert.strictEqual(hello[0], 1, 'ClientHello handshake 类型应为 1');
+  assert.strictEqual(hello.readUIntBE(1, 3) + 4, hello.length, '握手消息长度前缀应自洽');
+  // 解析: legacy_version(2) random(32) legacy_session_id(1+n) cipher_suites(2+n) compression(1+n) extensions(2+n)
+  const r = new QuicReader(hello.subarray(4 + 2 + 32));
+  r.bytes(r.byte());
+  r.bytes(r.u16());
+  r.bytes(r.byte());
+  const extensionsLength = r.u16();
+  const extensionsEnd = r.pos + extensionsLength;
+  const ext = {};
+  while (r.pos < extensionsEnd) {
+    const type = r.u16();
+    ext[type] = r.bytes(r.u16());
+  }
+  assert.strictEqual(r.pos, extensionsEnd, '扩展区应恰好解析完');
+  assert.deepStrictEqual(ext[0x000a], Buffer.from([0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]), 'supported_groups 宣告 x25519 + P-256 (两路均已实现)');
+  const ks = new QuicReader(ext[0x0033]);
+  assert.strictEqual(ks.u16(), (4 + 32) + (4 + 65), 'key_share 列表长度 = 两组条目之和');
+  const g1 = ks.u16(); const l1 = ks.u16(); const k1 = ks.bytes(l1);
+  const g2 = ks.u16(); const l2 = ks.u16(); const k2 = ks.bytes(l2);
+  assert.deepStrictEqual([g1, l1], [0x001d, 32], '第一路 key share = x25519 / 32 字节');
+  assert.ok(k1.equals(client.publicKey), 'x25519 key share 应为本端公钥');
+  assert.deepStrictEqual([g2, l2], [0x0017, 65], '第二路 key share = secp256r1 / 65 字节');
+  assert.strictEqual(k2[0], 0x04, 'P-256 key share 应为非压缩点 04||X||Y');
+  assert.ok(k2.equals(client.p256PublicKey), 'P-256 key share 应为本端公钥');
+  assert.strictEqual(ks.remaining, 0, 'key_share 列表不应有多余字节');
+  assert.notStrictEqual(k2.equals(k1), true, '两路公钥彼此独立');
+
+  // 两组 ECDH + 握手密钥派生: 对端 (模拟边缘) 用独立密钥对, 两侧共享密钥必须一致且恒为 32 字节
+  const cases = [
+    { group: 0x001d, make: () => crypto.generateKeyPairSync('x25519'), prefix: SPKI_X25519_PREFIX, point: client.publicKey },
+    { group: 0x0017, make: () => crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }), prefix: SPKI_P256_PREFIX, point: client.p256PublicKey },
+  ];
+  for (const item of cases) {
+    const edge = item.make();
+    const edgePoint = edge.publicKey.export(SPKI).subarray(-item.point.length);
+    const clientSide = client.computeSharedSecret({ group: item.group, key: edgePoint });
+    const edgeSide = crypto.diffieHellman({
+      privateKey: edge.privateKey,
+      publicKey: crypto.createPublicKey({ key: Buffer.concat([item.prefix, item.point]), format: 'der', type: 'spki' }),
+    });
+    assert.strictEqual(clientSide.length, 32, '组 0x' + item.group.toString(16) + ' 共享密钥应为 32 字节');
+    assert.ok(clientSide.equals(edgeSide), '组 0x' + item.group.toString(16) + ' 两侧 ECDH 结果应一致');
+    // 经真实 handleServerHello: 密钥派生与本地按 RFC 8446 重算的参考值一致 (sha256 / aes-128-gcm)。
+    // 探测实例有自己的一对密钥, 参考值按"边缘私钥 × 探测实例公钥"重算
+    const probe = new m.QuicTlsClient('quic.cftunnel.com', 'argotunnel', parameters);
+    probe.buildClientHello();
+    const probePoint = item.group === 0x001d ? probe.publicKey : probe.p256PublicKey;
+    const keys = probe.handleServerHello(craftServerHello(crypto.randomBytes(32), [
+      tlsExtension(0x002b, Buffer.from([0x03, 0x04])),
+      tlsExtension(0x0033, Buffer.concat([Buffer.from([item.group >> 8, item.group & 0xff]), Buffer.from([0x00, edgePoint.length]), edgePoint])),
+    ]));
+    const edgeSideProbe = crypto.diffieHellman({
+      privateKey: edge.privateKey,
+      publicKey: crypto.createPublicKey({ key: Buffer.concat([item.prefix, probePoint]), format: 'der', type: 'spki' }),
+    });
+    const zeros = Buffer.alloc(32);
+    const early = crypto.createHmac('sha256', zeros).update(zeros).digest();
+    const derived = hkdfExpandLabel('sha256', early, 'derived', crypto.createHash('sha256').digest(), 32);
+    const expectedSecret = crypto.createHmac('sha256', derived).update(edgeSideProbe).digest();
+    assert.ok(probe.handshakeSecret.equals(expectedSecret), '组 0x' + item.group.toString(16) + ' handshake_secret 派生应与参考值一致');
+    assert.ok(keys.send instanceof QuicKeys && keys.recv instanceof QuicKeys, '应返回握手期收发密钥');
+    assert.strictEqual(probe.state, 'awaiting-handshake');
+  }
+
+  // 非法 key share 一律拒绝 (组不支持 / 长度不符 / P-256 非非压缩点编码)
+  for (const bad of [
+    { group: 0x0017, key: Buffer.alloc(32, 1) },
+    { group: 0x001d, key: Buffer.alloc(65, 1) },
+    { group: 0x001d, key: Buffer.alloc(0) },
+    { group: 0x0018, key: Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 1)]) },
+    { group: 0x0017, key: Buffer.concat([Buffer.from([0x03]), Buffer.alloc(64, 1)]) },
+  ]) {
+    assert.throws(() => client.computeSharedSecret(bad), /unsupported key share group/, '应拒绝 group=0x' + bad.group.toString(16) + ' len=' + bad.key.length);
+  }
+
+  // HelloRetryRequest: 报错带上边缘选中的组 (HRR 的 key_share 只有 2 字节组号, 实机抓包形态)
+  const hrr = craftServerHello(TLS_HRR_RANDOM, [
+    tlsExtension(0x002b, Buffer.from([0x03, 0x04])),
+    tlsExtension(0x0033, Buffer.from([0x00, 0x17])),
+  ]);
+  assert.throws(() => client.handleServerHello(hrr), /HelloRetryRequest \(selected group 0x17\)/, 'HRR 报错应带选中组');
+  const hrrNoExt = craftServerHello(TLS_HRR_RANDOM, [tlsExtension(0x002b, Buffer.from([0x03, 0x04]))]);
+  assert.throws(() => client.handleServerHello(hrrNoExt), /HelloRetryRequest \(selected group unknown\)/);
+  // 完整 ServerHello 缺 key_share
+  const noShare = craftServerHello(crypto.randomBytes(32), [tlsExtension(0x002b, Buffer.from([0x03, 0x04]))]);
+  assert.throws(() => client.handleServerHello(noShare), /no key_share/);
+  console.log('✅ QuicTlsClient 双 key share (x25519 + P-256): ClientHello 编码 + 两组 ECDH/握手密钥派生 + 非法拒绝 + HRR 报错带组');
 }
 
 function testCertVerify() {
@@ -378,12 +641,15 @@ async function main() {
   testAck();
   testTransportParams();
   testOffsetBuffer();
+  testTlsKeyShare();
   testCapnpConnect();
   testBuildQuicRequest();
   testCapnpConnectResponse();
   testCapnpReturnResult();
   testKmodeMerge();
   testKmodeEnv();
+  await testKmodeActivation();
+  await testKmodeActivationPendingRegistration();
   await testManagerTransport();
   testCertVerify();
   console.log('\nALL ARGO QUIC TESTS PASSED');

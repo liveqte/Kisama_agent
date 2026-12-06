@@ -26,7 +26,11 @@ MARKER="# Managed-by: kisama_service.sh"
 # 速节点拉取源文件")。
 GH_PREFIX_MIRRORS="https://ghfast.top https://gh-proxy.com https://ghproxy.net https://gh.llkk.cc"
 GH_JSDELIVR="https://cdn.jsdelivr.net/gh"
-GH_MIRROR_CUSTOM=$(printenv KISAMA_GH_MIRROR 2>/dev/null | sed 's/[[:space:]/]*$//')
+# 定界符必须用 '#' 而不是 '/'：BusyBox sed (Alpine/OpenRC) 查找模式结尾时不认识
+# [[:space:]] 这种 POSIX 字符类，会把类内的 ']' 当成外层括号结束，随后括号里那个
+# '/' 就被当成定界符提前截断模式，报 "bad option in substitution expression"。
+# 换成模式中不出现的 '#' 后，GNU sed 与 BusyBox sed 解析结果一致。
+GH_MIRROR_CUSTOM=$(printenv KISAMA_GH_MIRROR 2>/dev/null | sed 's#[[:space:]/]*$##')
 
 # $0 在 bash <(curl ...) 或 curl | sh 下不是普通文件 (是 /dev/fd/N 管道),
 # 这种时候固定用脚本自己的名字, 免得提示信息里出现 "63 help" 这种怪串

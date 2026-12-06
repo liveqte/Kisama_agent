@@ -8,6 +8,7 @@
 4. KISAMA_EDGE_HOSTS 覆盖 edge 入口
 5. 0.6.4 状态透明: status 三态流转 (alive→reconnecting→failed→alive) + last_error/consecutive_failures
 6. 0.6.4 指数退避公式 (BASE × 2^(failures-1), 封顶 MAX, 指数钳制)
+7. KMODE 启动注册失败也纳入守护 (2026-12-05): 待注册条目进守护循环、同一退避重试、回调交付域名; api 来源同步失败不变
 
 全部 mock 网络层, 不依赖外网。
 """
@@ -298,6 +299,158 @@ class ArgoStatusTransitionsTest(unittest.TestCase):
         self.assertIsNone(tunnel.last_error)
         self.assertIsNone(tunnel.last_error_at)
         self.assertIsNotNone(tunnel.last_registered_at)
+
+
+class _QuietLog:
+    def warning(self, *args, **kwargs):
+        pass
+
+    def info(self, *args, **kwargs):
+        pass
+
+    def debug(self, *args, **kwargs):
+        pass
+
+
+class _FakeQuicConn:
+    registered = True
+
+    def close(self, reason):
+        pass
+
+
+class _FakeQuicSession:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def run(self):
+        raise OSError("simulated disconnect after registration")
+
+
+class ArgoStartupGuardTest(unittest.TestCase):
+    """KMODE 启动注册失败也纳入守护 (2026-12-05): 不放弃, 以"尚无凭据"条目进入同一条守护循环"""
+
+    def _wait_for(self, predicate, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_startup_failure_recovers_via_guard(self):
+        """启动注册失败 → 守护按退避重试 → 成功后回调 (None, new) 交付域名 → 建连回 alive; QUIC 不被注册失败降级"""
+        attempts = []
+        backoff_seen = []
+
+        def requester(service):
+            attempts.append(service)
+            if len(attempts) < 4:   # 第 1 次 = 启动注册, 第 2/3 次 = 守护重试, 第 4 次成功
+                raise RuntimeError('quick tunnel request was rejected: [{"code":10000}]')
+            return "https://late.trycloudflare.com", "tag", b"secret", b"id"
+
+        real_backoff = agent._argo_backoff_seconds
+
+        def recording_backoff(failures):
+            backoff_seen.append(failures)
+            return real_backoff(failures)
+
+        events = []
+        manager = agent.ArgoTunnelManager(logger=_QuietLog())
+        manager._requester = requester
+        manager.on_domain_change = lambda old, new: events.append((old, new))
+        with patch.object(agent, "ARGO_RETRY_BASE_SECONDS", 0.02), \
+             patch.object(agent, "ARGO_RETRY_MAX_SECONDS", 0.08), \
+             patch.object(agent, "_argo_backoff_seconds", recording_backoff), \
+             patch.object(agent, "connect_edge_quic", lambda *a, **k: _FakeQuicConn()), \
+             patch.object(agent, "QuicSession", _FakeQuicSession), \
+             patch.object(agent, "ARGO_REREGISTER_AFTER", 2):
+            created = manager.create_tunnel(59998, quic=True, source="kmode")
+            # 注册失败的那一刻: 不抛出, 条目为待注册态, 不出现在列表
+            self.assertTrue(created["created"])
+            self.assertEqual(created["status"], "ok")
+            self.assertIsNone(created["tunnel_domain"])
+            self.assertIsNone(created["created_at"])
+            self.assertEqual(created["tunnel_status"], "failed")
+            self.assertIn("10000", created["last_error"])
+            self.assertEqual(manager.list_tunnels(), [])
+            recovered = self._wait_for(
+                lambda: manager.list_tunnels() and manager.list_tunnels()[0]["status"] == "alive")
+            tunnel = manager._tunnels[0]
+            listed = manager.list_tunnels()
+            self.assertEqual([t["tunnel_domain"] for t in listed], ["https://late.trycloudflare.com"])
+            self.assertIsNotNone(listed[0]["created_at"])
+            deleted = manager.delete_tunnel(59998)
+        self.assertTrue(recovered, "守护重试成功后应注册出域名并建连回 alive")
+        self.assertEqual(len(attempts), 4, "1 次启动注册 + 2 次守护重试 + 1 次成功")
+        self.assertEqual(backoff_seen[:3], [1, 2, 3], "守护重试按连续失败轮数走同一指数退避公式")
+        self.assertEqual(events, [(None, "https://late.trycloudflare.com")], "首次域名经守护回调 (old=None) 交付")
+        self.assertEqual(tunnel.hostname, "https://late.trycloudflare.com")
+        self.assertEqual(tunnel.source, "kmode")
+        self.assertEqual(tunnel.transport, "quic", "注册失败不计入 QUIC 传输回退")
+        self.assertEqual(tunnel.status, "alive")
+        self.assertEqual(tunnel.consecutive_failures, 0)
+        self.assertIsNone(tunnel.last_error)
+        self.assertIsNotNone(tunnel.last_registered_at)
+        self.assertIsNotNone(tunnel.created_at)
+        self.assertEqual(deleted["deleted"], 1)
+        self.assertEqual(manager.list_tunnels(), [])
+
+    def test_startup_failure_keeps_retrying_with_backoff_and_stops(self):
+        """注册持续失败: 不放弃、按退避持续重试、status=failed 且条目不暴露; 删除后立即停止重试"""
+        attempts = []
+        backoff_seen = []
+        real_backoff = agent._argo_backoff_seconds
+
+        def requester(service):
+            attempts.append(service)
+            raise OSError("api.trycloudflare.com unreachable")
+
+        def recording_backoff(failures):
+            backoff_seen.append(failures)
+            return real_backoff(failures)
+
+        manager = agent.ArgoTunnelManager(logger=_QuietLog())
+        manager._requester = requester
+        with patch.object(agent, "ARGO_RETRY_BASE_SECONDS", 0.02), \
+             patch.object(agent, "ARGO_RETRY_MAX_SECONDS", 0.08), \
+             patch.object(agent, "_argo_backoff_seconds", recording_backoff):
+            created = manager.create_tunnel(59997, source="kmode")
+            self.assertTrue(self._wait_for(lambda: len(attempts) >= 5), "守护应持续重试注册")
+            tunnel = manager._tunnels[0]
+            self.assertEqual(tunnel.status, "failed")
+            self.assertGreaterEqual(tunnel.consecutive_failures, 4)
+            self.assertIsNone(tunnel.hostname)
+            self.assertIn("unreachable", tunnel.last_error)
+            self.assertEqual(manager.list_tunnels(), [], "注册成功前条目不出现在列表 (无域名可展示)")
+            self.assertEqual(backoff_seen[:5], [1, 2, 3, 4, 5])
+            deleted = manager.delete_tunnel(59997)   # 待注册条目 (无域名 / 无 created_at) 可正常删除
+            frozen = len(attempts)
+        self.assertEqual(deleted["deleted"], 1)
+        self.assertIsNone(deleted["tunnels"][0]["tunnel_domain"])
+        self.assertIsNone(deleted["tunnels"][0]["created_at"])
+        self.assertFalse(tunnel._thread.is_alive(), "删除 (stop) 应打断退避并退出守护线程")
+        time.sleep(0.3)
+        self.assertEqual(len(attempts), frozen, "删除后不应再发起注册请求")
+        self.assertEqual(manager.list_tunnels(), [])
+
+    def test_api_source_keeps_synchronous_failure(self):
+        """/api/argo 创建 (source=api) 行为不变: 注册失败同步返回 500, 不进守护、不留条目"""
+        attempts = []
+
+        def requester(service):
+            attempts.append(service)
+            raise OSError("api.trycloudflare.com unreachable")
+
+        manager = agent.ArgoTunnelManager(logger=_QuietLog())
+        manager._requester = requester
+        with self.assertRaises(agent.ArgoTunnelError) as ctx:
+            manager.create_tunnel(59996, source="api")
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertIn("failed to create tunnel", ctx.exception.message)
+        self.assertEqual(len(attempts), 1, "api 来源失败后不应重试注册")
+        self.assertEqual(manager._tunnels, [])
+        self.assertEqual(manager.list_tunnels(), [])
 
 
 if __name__ == "__main__":

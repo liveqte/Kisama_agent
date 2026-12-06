@@ -958,12 +958,13 @@ class Config:
 
     # KMODE 启动模式: 1=启动时自动创建临时隧道并开启 stdin /domain 指令监听;
     # 2=启动时自动创建临时隧道并把域名上报至 shz.al (全程静默);
-    # 2q/2quic=2 且启动隧道走 QUIC (UDP/7844) 边缘传输 (详见 docs/API.MD 第九节)。
-    # KMODE 归一化为数字 ('2q'→'2'), KMODE_QUIC 是其后缀派生的内部开关 —— KMODE 只影响
-    # 启动行为; /api/argo 创建隧道时经请求体 quic 字段独立选择传输; '1q'/'0q' 等组合不存在
+    # 1q/1quic、2q/2quic=对应数字模式且启动隧道走 QUIC (UDP/7844) 边缘传输 (详见 docs/API.MD 第九节)。
+    # KMODE 归一化为数字 ('1q'→'1', '2q'→'2'), KMODE_QUIC 是其后缀派生的内部开关 —— KMODE 只影响
+    # 启动行为; /api/argo 创建隧道时经请求体 quic 字段独立选择传输; '0q'/'3q' 等组合不存在
     # (按非法值处理, 消费点等值比较落回 0)
-    KMODE = "2" if re.match(r"^2q(?:uic)?$", (os.getenv("KMODE", "0").strip() or "0"), re.IGNORECASE) else (os.getenv("KMODE", "0").strip() or "0")
-    KMODE_QUIC = bool(re.match(r"^2q(?:uic)?$", os.getenv("KMODE", "").strip(), re.IGNORECASE))
+    KMODE_QUIC = bool(re.match(r"^[12]q(?:uic)?$", os.getenv("KMODE", "").strip(), re.IGNORECASE))
+    KMODE = os.getenv("KMODE", "0").strip() or "0"
+    KMODE = KMODE[0] if KMODE_QUIC else KMODE
     # KMODE=2: shz.al 自定义名 (可预测 URL 的组成部分); KNAME_KEY 缺省复用 KNAME
     KNAME = os.getenv("KNAME", "").strip()
     KNAME_KEY = os.getenv("KNAME_KEY", "").strip()
@@ -1008,7 +1009,7 @@ class Config:
     DOH_SERVERS = os.getenv("KISAMA_DOH_SERVERS", "").strip()
 
     # 代理版本信息
-    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.0-python")
+    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.1-python")
     
     # ================= 启动校验 =================
     
@@ -2119,8 +2120,12 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
                 response.body_iterator = self._async_iter([encoded])
                 response.headers["content-length"] = str(len(encoded))
                 
-            except json.JSONDecodeError:
-                pass 
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # ⚠️ 响应体不是合法 JSON（上游错误页/调试输出被标成 application/json）：
+                # 上面已把 body_iterator 消费空，必须把原始字节原样回放。否则响应仍带着
+                # 原 content-length 却没有 body，h11 报 "Too little data for declared
+                # Content-Length" 并断开（2026-12 复现，与下载截断同一条报错路径）。
+                response.body_iterator = self._async_iter(body_parts)
         return response
     
     @staticmethod
@@ -2373,7 +2378,7 @@ class SystemInfoCollector:
                 except Exception as e:
                     Logger.debug(f"marks 探测失败 [{name}]: {e}", 11)
         # 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 4.3.8-4.3.16): agent 自身配置事实,
-        # 与平台无关 (非 Linux 同样输出); KMODE 已在 Config 归一化 (2q/2quic → "2")
+        # 与平台无关 (非 Linux 同样输出); KMODE 已在 Config 归一化 (1q/1quic → "1", 2q/2quic → "2")
         for name, probe in (
             ("kstore", self._mark_kstore),
             ("kmode1", self._mark_kmode1),
@@ -2394,7 +2399,7 @@ class SystemInfoCollector:
         return TaskStore.is_env_enabled()
 
     def _mark_kmode1(self) -> bool:
-        """KMODE 配置为 1 (隧道 + 域名文件 + stdin)"""
+        """KMODE 配置为 1 (含 1q/1quic, Config 归一化后为 "1"; 隧道 + 域名文件 + stdin)"""
         return Config.KMODE == "1"
 
     def _mark_kmode2(self) -> bool:
@@ -3050,6 +3055,62 @@ class FileManager:
                 errno.ENOTDIR, "Parent path is not a directory", str(parent)
             )
     
+    def _replace_file_atomic(self, target: Path, write_body):
+        """把 write_body(outf) 写入同目录临时文件，再原子顶替 target。
+
+        下载接口 FileResponse 按 stat 结果声明 Content-Length；若这里原地
+        open(target, 'wb') 截断文件，正在流式读取的下载会读到半截内容，h11 报
+        "Too little data for declared Content-Length"（2026-12 面板升级探测复现）。
+        os.replace 换 inode 后，已打开的旧读句柄继续读旧 inode，长度与声明一致。
+        """
+        tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.upload")
+        try:
+            try:
+                # O_EXCL + 0600：数据落盘前不对同机其他用户开放（umask 为 0 的容器尤其重要）
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EPERM):
+                    raise
+                # 目录不可写（仅文件本身可写）等极端权限场景：退回原地写入，保持上传可用
+                with open(target, 'wb') as fallback:
+                    write_body(fallback)
+                return
+            with os.fdopen(fd, 'wb') as outf:
+                write_body(outf)
+            if target.exists():
+                try:
+                    # 仅保留普通读写执行位；刻意不复制 setuid/setgid（写入不应赋予特权位）
+                    os.chmod(tmp, target.stat().st_mode & 0o777)
+                except OSError:
+                    pass
+            else:
+                # 新建文件沿用常规默认权限（旧实现为 umask 结果，常见 0644）
+                try:
+                    os.chmod(tmp, 0o644)
+                except OSError:
+                    pass
+            try:
+                os.replace(tmp, target)
+            except PermissionError:
+                # Windows: 目标被不共享删除的读句柄占用时 replace 失败；
+                # 短暂重试后仍失败则退化为原地覆盖，保证上传本身可用
+                for _ in range(3):
+                    time.sleep(0.15)
+                    try:
+                        os.replace(tmp, target)
+                        break
+                    except PermissionError:
+                        continue
+                else:
+                    with open(target, 'wb') as dst, open(tmp, 'rb') as src:
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
     def _format_info(self, path: Path) -> dict:
         """格式化文件信息"""
         try:
@@ -3251,13 +3312,15 @@ class FileManager:
                         return {"status": "pending", "received": len(received), "total": total_chunks, "msg": "merging in progress"}
 
                     try:
-                        # 开始安全合并
-                        with open(target, 'wb') as outf:
+                        # 开始安全合并：先写临时文件再原子替换（不原地截断正在被下载的文件）
+                        def _write_chunks(outf):
                             for i in range(total_chunks):
                                 cf = self.chunk_dir / f"{safe_prefix}.chunk.{i}"
                                 with open(cf, 'rb') as inf:
-                                    outf.write(inf.read())
+                                    shutil.copyfileobj(inf, outf, 1024 * 1024)
                                 cf.unlink()  # 清理临时分块
+
+                        self._replace_file_atomic(target, _write_chunks)
                                 
                         self._audit("upload_chunked", str(target), "merged", 
                                    {"chunks": total_chunks, "size": target.stat().st_size})
@@ -3270,9 +3333,8 @@ class FileManager:
                     return {"status": "pending", "received": len(received), "total": total_chunks}
                     
             else:
-                # 完整上传模式
-                with open(target, 'wb') as f:
-                    f.write(file_content)
+                # 完整上传模式（同样走临时文件 + 原子替换，避免下载读句柄看到半截文件）
+                self._replace_file_atomic(target, lambda outf: outf.write(file_content))
                 self._audit("upload", str(target), "ok", {"size": len(file_content)})
                 return {"status": "ok", "path": str(target.relative_to(self.root))}
                 
@@ -4742,6 +4804,13 @@ def _argo_truncate_error(message, limit=300):
     if message is None:
         return None
     return str(message)[:limit]
+
+
+def _argo_iso(ts):
+    # epoch → ISO8601 UTC (Z 结尾); None (待注册条目尚无 created_at) 原样返回 None
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _argo_idle_timeout():
@@ -6274,6 +6343,7 @@ class QuicTlsClient:
     # 手写 TLS 1.3 握手 (QUIC-TLS): ClientHello/ServerHello/EncryptedExtensions/
     # Certificate/CertificateVerify/Finished, 密钥调度按 RFC 8446 §7.1
     def __init__(self, server_name, alpn, parameters):
+        from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -6282,6 +6352,12 @@ class QuicTlsClient:
         self.parameters = parameters
         self.key_pair = X25519PrivateKey.generate()
         self.public_key = self.key_pair.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        # 🚦 P-256 (secp256r1) 第二路密钥交换: 边缘现在按服务端偏好选中 P-256 —— 实机取证 (2026-12-05)
+        # ClientHello 只带 x25519 key share 时边缘回 HelloRetryRequest(selectedGroup=0x0017), supported_groups
+        # 仅宣告 x25519 时直接 handshake_failure (CRYPTO_ERROR 296)。故 ClientHello 同时携带两路 key share,
+        # 服务端在 ServerHello 里选哪一组就用哪一组算 ECDH (同组共享密钥恒为 32 字节)
+        self.p256_key_pair = ec.generate_private_key(ec.SECP256R1())
+        self.p256_public_key = self.p256_key_pair.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
         self.hash = "sha256"
         self.hash_length = 32
         self.cipher = "aes-128-gcm"
@@ -6310,10 +6386,13 @@ class QuicTlsClient:
         )
         versions = b"\x02" + (0x0304).to_bytes(2, "big")
         key_share = (
-            (4 + len(self.public_key)).to_bytes(2, "big")
+            ((4 + len(self.public_key)) + (4 + len(self.p256_public_key))).to_bytes(2, "big")
             + (0x001D).to_bytes(2, "big")
             + len(self.public_key).to_bytes(2, "big")
             + self.public_key
+            + (0x0017).to_bytes(2, "big")
+            + len(self.p256_public_key).to_bytes(2, "big")
+            + self.p256_public_key
         )
         alpn_list = bytes([len(self.alpn)]) + self.alpn.encode()
         alpn = len(alpn_list).to_bytes(2, "big") + alpn_list
@@ -6359,15 +6438,10 @@ class QuicTlsClient:
         return buffer[:4 + length]
 
     def handle_server_hello(self, message):
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
         body = message[4:]
         pos = 2
         random = body[pos:pos + 32]
         pos += 32
-        if random == QUIC_HRR_RANDOM:
-            raise ValueError("edge requested a HelloRetryRequest, which is not supported")
         session_len = body[pos]
         pos += 1 + session_len
         cipher_suite = int.from_bytes(body[pos:pos + 2], "big")
@@ -6383,17 +6457,20 @@ class QuicTlsClient:
             value = body[pos + 4:pos + 4 + ext_len]
             pos += 4 + ext_len
             seen += 1
-            if ext_type == 0x0033 and len(value) >= 4:
+            if ext_type == 0x0033 and len(value) >= 2:
                 group = int.from_bytes(value[:2], "big")
-                key_len = int.from_bytes(value[2:4], "big")
-                server_key = {"group": group, "key": value[4:4 + key_len]}
+                # 完整 ServerHello: 组 + 长度 + 密钥; HelloRetryRequest 的 key_share 只有选中的组 (2 字节, 无密钥)
+                key_len = int.from_bytes(value[2:4], "big") if len(value) >= 4 else 0
+                server_key = {"group": group, "key": value[4:4 + key_len] if key_len > 0 else b""}
             elif ext_type == 0x002B and len(value) >= 2:
                 if int.from_bytes(value[:2], "big") != 0x0304:
                     raise ValueError("edge selected an unsupported TLS version")
+        if random == QUIC_HRR_RANDOM:
+            # HRR 不做二次握手; 报错带上边缘选中的组, 便于定位服务端偏好变化 (两路 key share 已覆盖时不应再触发)
+            selected = "unknown" if server_key is None else "0x%x" % server_key["group"]
+            raise ValueError("edge requested a HelloRetryRequest (selected group %s), which is not supported" % selected)
         if server_key is None:
             raise ValueError("ServerHello has no key_share")
-        if server_key["group"] != 0x001D:
-            raise ValueError("edge selected unsupported key share group %d" % server_key["group"])
         if cipher_suite == 0x1301:
             self.hash, self.hash_length, self.cipher = "sha256", 32, "aes-128-gcm"
         elif cipher_suite == 0x1302:
@@ -6401,7 +6478,7 @@ class QuicTlsClient:
         else:
             raise ValueError("edge selected unsupported cipher suite %04x" % cipher_suite)
         self.messages.append(message)
-        shared = self.key_pair.exchange(X25519PublicKey.from_public_bytes(server_key["key"]))
+        shared = self._compute_shared_secret(server_key)
         zeros = bytes(self.hash_length)
         early = _hkdf_extract(self.hash, zeros, zeros)
         derived = hkdf_expand_label(self.hash, early, "derived", hashlib.new(self.hash).digest(), self.hash_length)
@@ -6414,6 +6491,21 @@ class QuicTlsClient:
             "send": QuicKeys(self.hash, self.cipher, self.client_handshake_secret),
             "recv": QuicKeys(self.hash, self.cipher, self.server_handshake_secret),
         }
+
+    def _compute_shared_secret(self, server_key):
+        # 按服务端在 ServerHello 选中的 key share 组计算 ECDH 共享密钥:
+        # 0x001D = x25519 (32 字节), 0x0017 = secp256r1 (65 字节非压缩点 04||X||Y); 其余组或长度不符一律拒绝
+        # (from_encoded_point 同时校验点在曲线上); cryptography 对两组都输出 32 字节
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+
+        group, key = server_key["group"], server_key["key"]
+        if group == 0x001D and len(key) == 32:
+            return self.key_pair.exchange(X25519PublicKey.from_public_bytes(key))
+        if group == 0x0017 and len(key) == 65 and key[0] == 4:
+            peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), key)
+            return self.p256_key_pair.exchange(ec.ECDH(), peer)
+        raise ValueError("edge selected unsupported key share group %d (%d bytes)" % (group, len(key)))
 
     def handle_handshake_message(self, message):
         self.messages.append(message)
@@ -7996,12 +8088,61 @@ class CloudflareQuickTunnel:
         self._thread.start()
         return self.hostname
 
+    def start_guarded(self):
+        # 🛡️ KMODE 启动注册失败也纳入守护 (2026-12-05): 先按 start() 注册一次; 失败不抛出, 以"尚无凭据"
+        # 状态进入同一条守护循环 _run_loop —— 由既有的重新注册路径按同一指数退避重试, 不设终态;
+        # 注册成功后经 on_domain_change(old_domain=None, new_domain) 回调交付域名 (KMODE=1 重写域名文件 /
+        # KMODE=2 重报)。仅 source=kmode 使用: /api/argo 创建保持同步失败语义 (不产生"无域名的已创建条目")。
+        # 注册成功前 hostname 为 None (不出现在 list_tunnels), 重试过程只在日志可见。
+        try:
+            return self.start()
+        except Exception as exc:
+            if self.source != "kmode":
+                raise
+            self.log.warning("tunnel register failed on port %d, guarded retry with backoff: %s", self.port, exc)
+            self.status = "failed"
+            self.last_error = _argo_truncate_error(exc)
+            self.last_error_at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat().replace("+00:00", "Z")
+            self.consecutive_failures = 1   # 已失败一轮: 守护循环先按退避等待再试, 不紧贴着失败立即重发
+            self._stop.clear()
+            self._sock = None
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                args=(None, None, None),
+                daemon=True,
+                name="argo-tunnel-%d" % self.port,
+            )
+            self._thread.start()
+            return None
+
     def _run_loop(self, account_tag, tunnel_secret, tunnel_id):
-        self.consecutive_failures = 0         # 🛡️ 提升为条目字段: 供 GET /api/argo 暴露给 Panel
+        if account_tag is not None:
+            self.consecutive_failures = 0         # 🛡️ 提升为条目字段: 供 GET /api/argo 暴露给 Panel
         conn_index = 0    # 注册索引轮换, 降低 edge 侧旧连接残留导致的注册拒绝
         terminal_error = None
         try:
             while not self._stop.is_set():
+                if account_tag is None:
+                    # 🛡️ 尚无凭据 (KMODE 启动注册失败后转入守护): 复用重新注册路径, 注册成功才建连;
+                    # 上一轮注册失败过则先按同一指数退避等待, 失败标 failed 但不设终态
+                    if self._stop.wait(_argo_backoff_seconds(self.consecutive_failures)):
+                        return
+                    credentials = self._reregister()
+                    if credentials is None:
+                        self.consecutive_failures += 1
+                        if self.status != "failed":
+                            self.status = "failed"
+                        if self.last_error is None:
+                            self.last_error = "tunnel register failed"
+                            self.last_error_at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat().replace("+00:00", "Z")
+                        continue
+                    account_tag, tunnel_secret, tunnel_id = credentials
+                    self.consecutive_failures = 0
+                    self.quic_failures = 0   # 注册失败不计入传输回退, 避免误降级
+                    self.status = "alive"
+                    self.last_error = None
+                    self.last_error_at = None
+                    self.last_registered_at = int(time.time())
                 sock = None
                 conn = None
                 quic_conn = None
@@ -8126,13 +8267,18 @@ class CloudflareQuickTunnel:
             requester = self._requester or request_quick_tunnel
             hostname, account_tag, tunnel_secret, tunnel_id = requester(self.quick_service)
         except Exception as exc:
-            self.log.warning("tunnel re-register failed: %s", exc)
+            # 尚无域名 = 启动注册失败后的守护重试 (而非凭据失效后的重新注册), 日志措辞区分
+            self.log.warning("tunnel %sfailed: %s", "register " if self.hostname is None else "re-register ", exc)
             return None
         old_hostname = self.hostname
         self.hostname = hostname if hostname.startswith("https://") else "https://" + hostname
         self.created_at = int(time.time())
-        self._tunnel_state["printed"] = True   # 新域名不向 stdout 打印 (维持首次打印/静默语义)
-        self.log.warning("tunnel domain changed: %s -> %s", old_hostname, self.hostname)
+        if old_hostname is None:
+            # 首次注册补上 (启动时失败): 与 start() 成功路径同语义, h2 首连仍按既定规则向 stdout 打印域名
+            self.log.warning("tunnel registered: %s", self.hostname)
+        else:
+            self._tunnel_state["printed"] = True   # 新域名不向 stdout 打印 (维持首次打印/静默语义)
+            self.log.warning("tunnel domain changed: %s -> %s", old_hostname, self.hostname)
         callback = self.on_domain_change
         if callback is not None:
             # 回调在独立线程执行: 上报网络耗时不阻塞重连循环, 异常不影响守护
@@ -8202,7 +8348,7 @@ class ArgoTunnelManager:
                 {
                     "tunnel_domain": tunnel.hostname,
                     "port": tunnel.port,
-                    "created_at": datetime.fromtimestamp(tunnel.created_at, timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "created_at": _argo_iso(tunnel.created_at),
                     "transport": tunnel.transport,
                     "status": tunnel.status,
                     "last_error": tunnel.last_error,
@@ -8243,16 +8389,22 @@ class ArgoTunnelManager:
         # 注册 + 建连属于网络操作, 放在锁外执行, 避免长时间阻塞查询接口
         tunnel = CloudflareQuickTunnel(port=port, logger=self.log, silent=silent, use_quic=quic, requester=self._requester, source=source)
         tunnel.on_domain_change = self.on_domain_change
-        try:
-            tunnel.start()
-        except Exception as exc:
-            self.log.warning("create tunnel on port %d failed: %s", port, exc)
-            raise ArgoTunnelError(500, "failed to create tunnel: %s" % exc) from exc
+        if source == "kmode":
+            # 🛡️ KMODE 启动注册失败也纳入守护 (start_guarded): 条目先入表, 守护循环按退避重试注册;
+            # 注册成功前 hostname 为 None (不出现在 list_tunnels), 域名经 on_domain_change 回调交付
+            tunnel.start_guarded()
+        else:
+            try:
+                tunnel.start()
+            except Exception as exc:
+                self.log.warning("create tunnel on port %d failed: %s", port, exc)
+                raise ArgoTunnelError(500, "failed to create tunnel: %s" % exc) from exc
         with self._lock:
             self._tunnels.append(tunnel)
             self._by_port.setdefault(port, []).append(tunnel)
         bound_url = None
-        if want_bind:
+        # 待注册条目 (尚无域名) 不绑定: 防御性拦截 —— 现有调用方里 kmode 来源不申请绑定, 此处仅防后续误用
+        if want_bind and tunnel.hostname is not None:
             final_name = argo_bind_name(port) if shz_name is None else str(shz_name)
             final_key = argo_bind_key(final_name) if shz_key is None else str(shz_key)
             self._apply_bind(tunnel, final_name, final_key, explicit_key=shz_key is not None)
@@ -8264,7 +8416,7 @@ class ArgoTunnelManager:
             "created": True,
             "tunnel_domain": tunnel.hostname,
             "port": port,
-            "created_at": datetime.fromtimestamp(tunnel.created_at, timezone.utc).isoformat().replace("+00:00", "Z"),
+            "created_at": _argo_iso(tunnel.created_at),
             "transport": tunnel.transport,
             "tunnel_status": tunnel.status,
             "last_error": tunnel.last_error,
@@ -8424,7 +8576,7 @@ class ArgoTunnelManager:
                 {
                     "tunnel_domain": t.hostname,
                     "port": t.port,
-                    "created_at": datetime.fromtimestamp(t.created_at, timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "created_at": _argo_iso(t.created_at),
                     "transport": t.transport,
                     "shz_name": t.shz_name,
                     "shz_url": ("https://shz.al/~" + t.shz_name) if t.shz_name else None,
@@ -9297,6 +9449,8 @@ class HubTunnelRegistrar:
 # KMODE=1 时: 启动即建临时隧道并把域名写入 KPATH 文件 (缺省 $HOME/domain.txt);
 # 第一次 /api/baseinfo 成功响应后删除该文件; stdin 收到 /domain 指令时输出域名。
 # KMODE=2 时: 启动即建临时隧道并把域名上报至 shz.al (可预测 URL, 全程静默)。
+# KMODE=1q/2q (或 quic 长形): 对应模式且启动隧道走 QUIC 边缘传输 (仅影响启动行为;
+# /api/argo 创建隧道时经请求体 quic 字段独立选择传输)。
 # 🛡️ 守护自愈: 隧道凭据被 Cloudflare 回收时自动重新注册, 域名会变化 ——
 # KMODE=1 自动重写域名文件, KMODE=2 自动重新上报 shz.al (409 冲突走 PUT 覆盖)。
 # ----------------------------------------------------------------------------
@@ -9488,15 +9642,24 @@ class KModeController:
     def _tunnel_task(cls, manager, after_domain=None, silent=False, quic=False):
         try:
             # source="kmode": KMODE=1/2 自建隧道不进动态绑定体系 (0.6.8, 语义冲突防护)
-            manager.create_tunnel(Config.PORT, silent=silent, quic=quic, source="kmode")
+            created = manager.create_tunnel(Config.PORT, silent=silent, quic=quic, source="kmode")
         except Exception as exc:
             if not silent:
                 Logger.warning(f"[KMODE] ⚠️ 启动隧道创建失败: {exc}")
             return
-        tunnels = manager.list_tunnels()
-        if not tunnels:
+        # 优先取创建返回值里的域名: 启动注册失败已转入守护时为 None —— 域名待守护回调
+        # on_domain_change 交付, 此处不写文件 / 不上报 (不能拿 list_tunnels 末条冒充本隧道域名);
+        # 返回值非 dict (测试桩) 时沿用 list_tunnels 末条的旧路径
+        domain = created.get("tunnel_domain") if isinstance(created, dict) else None
+        if not domain and not isinstance(created, dict):
+            tunnels = manager.list_tunnels()
+            if not tunnels:
+                return
+            domain = tunnels[-1]["tunnel_domain"]
+        if not domain:
+            if not silent:
+                Logger.info("[KMODE] ⏳ 隧道域名待定: 启动注册未成功, 守护循环将按退避重试, 成功后自动写入域名文件")
             return
-        domain = tunnels[-1]["tunnel_domain"]
         if after_domain:
             after_domain(domain)
         else:
@@ -9514,10 +9677,12 @@ class KModeController:
                              kwargs={"after_domain": cls.report_shzal, "silent": True, "quic": quic},
                              daemon=True, name="kmode-tunnel").start()
             return
-        Logger.info("[KMODE] 🚀 KMODE=1: 启动时自动创建临时隧道")
+        quic = Config.KMODE_QUIC   # KMODE=1q: 启动隧道走 QUIC 传输 (域名文件 / stdin 语义不变)
+        Logger.info("[KMODE] 🚀 KMODE=1%s: 启动时自动创建临时隧道%s" % ("q" if quic else "", " (QUIC 传输)" if quic else ""))
         # 🛡️ 守护重建换新域名时自动重写域名文件 (原文件可能已被 baseinfo 钩子删除)
         manager.on_domain_change = lambda old_domain, new_domain: cls.write_domain_file(new_domain)
-        threading.Thread(target=cls._tunnel_task, args=(manager,), daemon=True, name="kmode-tunnel").start()
+        threading.Thread(target=cls._tunnel_task, args=(manager,), kwargs={"quic": quic},
+                         daemon=True, name="kmode-tunnel").start()
         threading.Thread(target=cls._stdin_loop, daemon=True, name="kmode-stdin").start()
 
 

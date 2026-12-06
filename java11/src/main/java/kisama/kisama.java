@@ -56,8 +56,8 @@ public class kisama {
     private final boolean DEBUG;
     private final String HOST;
     private final int PORT;
-    private final int KMODE;   // 0=普通启动 1=隧道+域名文件+stdin 2=隧道+shz.al 静默上报; 2q=2 且启动隧道走 QUIC (docs/API.MD 第九节)
-    private final boolean KMODE_QUIC;   // KMODE=2q 派生: 启动隧道走 QUIC 传输 (java11 本批次暂走 h2, 后续批次激活)
+    private final int KMODE;   // 0=普通启动 1=隧道+域名文件+stdin 2=隧道+shz.al 静默上报; 1q/2q=对应模式且启动隧道走 QUIC (docs/API.MD 第九节)
+    private final boolean KMODE_QUIC;   // KMODE=1q/2q 派生: 启动隧道走 QUIC 传输 (0.7.1 起 java11 QUIC 栈移植后生效, 与 java 同构)
     // KMODE 生效值来源: env=进程环境变量 dotenv=jar 同目录 .env build=构造参数烘焙值 default=内置缺省
     // 排障用: 烘焙值被服务器残留环境变量压住时, 日志会直接显示 src=env
     private final String KMODE_SOURCE;
@@ -252,7 +252,7 @@ public class kisama {
     // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与
     // 整读内存的代价。0 = 关闭加密 (恒明文)。
     private static final long DOWNLOAD_ENCRYPT_MAX = Long.parseLong(DOTENV.getOrDefault("DOWNLOAD_ENCRYPT_MAX", "4194304"));
-    private static final String AGENT_VERSION = "0.7.0-java11";
+    private static final String AGENT_VERSION = "0.7.1-java11";
 
     // baseinfo 三组快照 (docs/API.MD 4.4): P 级进程内只建一次; T-local 30s; T-net 3600s.
     // 快照只含系统字段, 凭证在路由层按请求装配, 轮换不再清空
@@ -353,6 +353,9 @@ public class kisama {
         // 其他值继续保持默认配置和环境变量提取
         this.DEBUG = Boolean.parseBoolean(DOTENV.getOrDefault("DEBUG", "false"));
         this.HOST = DOTENV.getOrDefault("HOST", "0.0.0.0");
+        // 烘焙入口判定: KMODE 本体纳入烘焙; 0.7.1 起 q/quic 后缀 (1q/1quic/2q/2quic) 同样进宿主构建期白名单 ——
+        // 宿主仓 kisama_agent_jplugin setup.sh 放行 0/1/1q/1quic/2/2q/2quic (整体小写归一 + 旧上游 parseKmode
+        // 不识别 1q 时构建期响亮拒绝, 无静默退化路径)。宿主可经 jar 同目录 .env / 环境变量配置 KMODE=1q (优先于烘焙值)
         this.KMODE = parseKmode(resolveSetting("KMODE", bakedKmode, "0"));
         this.KMODE_QUIC = parseKmodeQuic(resolveSetting("KMODE", bakedKmode, "0"));
         this.KMODE_SOURCE = settingSource("KMODE", bakedKmode);
@@ -1391,6 +1394,11 @@ public class kisama {
                         "message", "port must be an integer between 1 and 65535")));
             }
             boolean duplicate = body != null && Boolean.TRUE.equals(body.get("duplicate"));
+            // 🚦 quic 字段按隧道选择边缘传输 (缺省 h2): 接受 true/1/'true', 其余按 h2
+            Object quicRaw = body != null ? body.get("quic") : null;
+            boolean quic = Boolean.TRUE.equals(quicRaw)
+                    || (quicRaw instanceof Number && ((Number) quicRaw).intValue() == 1)
+                    || "true".equalsIgnoreCase(String.valueOf(quicRaw));
             // 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): shz=true 或 shz_name/shz_key 任一非空即创建后绑定
             Object shzRaw = body != null ? body.get("shz") : null;
             boolean shz = Boolean.TRUE.equals(shzRaw)
@@ -1399,7 +1407,7 @@ public class kisama {
             String shzName = bindStrParam(body, "shz_name");
             String shzKey = bindStrParam(body, "shz_key");
             try {
-                ArgoTunnelManager.TunnelEntry tunnel = this.argoTunnelManager.create(portNum, duplicate, "api", shz, shzName, shzKey);
+                ArgoTunnelManager.TunnelEntry tunnel = this.argoTunnelManager.create(portNum, duplicate, quic, "api", shz, shzName, shzKey);
                 // 🛡️ 状态透明: Map.of 禁止 null 值, 改用 LinkedHashMap 承载 (last_* 为 null 时 Gson 省略)
                 Map<String, Object> payload = new LinkedHashMap<>();
                 payload.put("status", "ok");
@@ -1407,6 +1415,7 @@ public class kisama {
                 payload.put("tunnel_domain", tunnel.tunnelDomain);
                 payload.put("port", tunnel.port);
                 payload.put("created_at", tunnel.createdAt);
+                payload.put("transport", tunnel.transport);
                 payload.put("tunnel_status", tunnel.status);
                 payload.put("last_error", tunnel.lastError);
                 payload.put("last_error_at", tunnel.lastErrorAt);
@@ -1762,7 +1771,7 @@ public class kisama {
                     // key=null 时 bind 按最终 name 重算派生密钥 (name+"123", 与持久化值一致),
                     // 保持派生条目不以显式 key 回写 (仅显式指定时持久化的口径)
                     String bkey = bind.get("key") != null ? String.valueOf(bind.get("key")) : null;
-                    this.argoTunnelManager.create(bport, false, "restore", false, null, null);
+                    this.argoTunnelManager.create(bport, false, false, "restore", false, null, null);
                     this.argoTunnelManager.bind(bport, null, bname, bkey);
                     log("[ArgoBind] ✅ 已恢复绑定: " + bname + " (port " + bport + ")");
                 } catch (ArgoTunnelManager.TunnelException e) {
@@ -1887,15 +1896,16 @@ public class kisama {
     // KMODE=1 时: 启动即建临时隧道并把域名写入 KPATH 文件 (缺省 $HOME/domain.txt);
     // 第一次 /api/baseinfo 成功响应后删除该文件; stdin 收到 /domain 指令时输出域名。
     // KMODE=2 时: 启动即建临时隧道并把域名上报至 shz.al (可预测 URL, 全程静默)。
+    // KMODE=1q/2q (或 quic 长形, 大小写不敏感): 对应模式且启动隧道走 QUIC 传输 (仅影响启动行为)。
     private static int parseKmode(String raw) {
-        if ("1".equals(raw)) return 1;
+        if ("1".equals(raw) || "1q".equalsIgnoreCase(raw) || "1quic".equalsIgnoreCase(raw)) return 1;
         if ("2".equals(raw) || "2q".equalsIgnoreCase(raw) || "2quic".equalsIgnoreCase(raw)) return 2;
         if ("3".equals(raw)) return 3;   // KMODE=3: kisama-hub 公网中继 (docs/API.MD 十二, 0.6.6)
         return 0;
     }
 
     private static boolean parseKmodeQuic(String raw) {
-        return raw != null && raw.matches("(?i)2q(?:uic)?");
+        return raw != null && raw.matches("(?i)[12]q(?:uic)?");
     }
 
     // shz.al 自定义名规则: >=3 字符, 限字母数字及 +_-[]*$=@,;/;
@@ -2252,15 +2262,19 @@ public class kisama {
             return;
         }
         // KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报
+        // (KMODE_QUIC: 1q/2q 启动隧道走 QUIC 传输, 0.7.1 起 java11 QUIC 栈移植后与 java 同构激活)
         if (KMODE == 2 && knameValid()) {
-            log("[KMODE] 🚀 KMODE=2: 隧道域名将上报至外部平台");
+            log("[KMODE] 🚀 KMODE=2" + (KMODE_QUIC ? "q" : "") + ": 隧道域名将上报至外部平台" + (KMODE_QUIC ? " (QUIC 传输)" : ""));
             // 🛡️ 守护重建换新域名时自动重新上报 (静默重试, 回调在独立线程执行)
             this.argoTunnelManager.onDomainChange = (oldDomain, newDomain) -> reportDomainChange(newDomain);
             Thread tunnelThread = new Thread(() -> {
                 try {
                     // source="kmode": KMODE=1/2 自建隧道不进动态绑定体系 (0.6.8, 语义冲突防护)
-                    ArgoTunnelManager.TunnelEntry entry = this.argoTunnelManager.create(this.PORT, false, "kmode", false, null, null);
-                    reportToShzal(entry.tunnelDomain);
+                    ArgoTunnelManager.TunnelEntry entry = this.argoTunnelManager.create(this.PORT, false, KMODE_QUIC, "kmode", false, null, null);
+                    // 启动注册失败已转入守护时 tunnelDomain 为 null: 此处不上报, 域名由守护回调 onDomainChange 交付
+                    if (entry.tunnelDomain != null) {
+                        reportToShzal(entry.tunnelDomain);
+                    }
                 } catch (Exception ignored) {
                     // 全程静默
                 }
@@ -2269,13 +2283,19 @@ public class kisama {
             tunnelThread.start();
             return;
         }
-        log("[KMODE] 🚀 KMODE=1: 启动时自动创建临时隧道");
+        log("[KMODE] 🚀 KMODE=1" + (KMODE_QUIC ? "q" : "") + ": 启动时自动创建临时隧道" + (KMODE_QUIC ? " (QUIC 传输)" : ""));
         // 🛡️ 守护重建换新域名时自动重写域名文件 (原文件可能已被 baseinfo 钩子删除)
         this.argoTunnelManager.onDomainChange = (oldDomain, newDomain) -> writeDomainFile(newDomain);
         Thread tunnelThread = new Thread(() -> {
             try {
-                ArgoTunnelManager.TunnelEntry entry = this.argoTunnelManager.create(this.PORT, false, "kmode", false, null, null);
-                writeDomainFile(entry.tunnelDomain);
+                ArgoTunnelManager.TunnelEntry entry = this.argoTunnelManager.create(this.PORT, false, KMODE_QUIC, "kmode", false, null, null);
+                // 启动注册失败已转入守护时 tunnelDomain 为 null: 此处不写文件, 域名由守护回调 onDomainChange 交付
+                if (entry.tunnelDomain != null) {
+                    writeDomainFile(entry.tunnelDomain);
+                } else {
+                    // 走 consoleOut 不受 LOG_LEVEL 阈值限制 (缺省阈值下 INFO/WARN 不输出): 运维需一眼看到域名文件为何还没写出
+                    consoleOut("[KMODE] ⏳ 隧道域名待定: 启动注册未成功, 守护循环将按退避重试, 成功后自动写入域名文件");
+                }
             } catch (Exception e) {
                 logWarn("[KMODE] ⚠️ 启动隧道创建失败: " + e.getMessage());
             }
@@ -5738,7 +5758,7 @@ public class kisama {
             }
         }
         // 配置类标记 (kstore/kmode1/kmode2/kmode3, docs/API.MD 4.3.8-4.3.16): agent 自身配置事实,
-        // 非 Linux 同样输出; KMODE 已由 parseKmode 归一化 (2q/2quic → 2)
+        // 非 Linux 同样输出; KMODE 已由 parseKmode 归一化 (1q/1quic → 1, 2q/2quic → 2)
         Map<String, java.util.function.BooleanSupplier> configProbes = new LinkedHashMap<>();
         configProbes.put("kstore", this::markKstore);
         configProbes.put("kmode1", this::markKmode1);
@@ -5762,7 +5782,7 @@ public class kisama {
     }
 
     private boolean markKmode1() {
-        // KMODE 配置为 1 (隧道 + 域名文件 + stdin)
+        // KMODE 配置为 1 (含 1q/1quic, parseKmode 归一化后为 1; 隧道 + 域名文件 + stdin)
         return this.KMODE == 1;
     }
 
@@ -8394,6 +8414,26 @@ public class kisama {
             }
         }
 
+        // 0.7.1 QUIC 移植: ConnectResponse metadata (List<String[]> 双列文本) 结构列表编码 (对齐 java 同名方法)
+        void writeStructList(int ptrWord, List<String[]> values) {
+            if (values.isEmpty()) {
+                words[ptrWord] = 0;
+                return;
+            }
+            int tag = alloc(1);
+            int stride = 2;
+            int items = alloc(values.size() * stride);
+            long offset = tag - ptrWord - 1;
+            words[ptrWord] = (((offset << 2) | 1) & 0xFFFFFFFFL)
+                    | ((((long) values.size() * stride) << 3 | 7) << 32);
+            words[tag] = ((long) values.size() << 2) | (2L << 48);
+            for (int i = 0; i < values.size(); i++) {
+                int base = items + i * stride;
+                writeBytes(base, values.get(i)[0].getBytes(StandardCharsets.UTF_8), true);
+                writeBytes(base + 1, values.get(i)[1].getBytes(StandardCharsets.UTF_8), true);
+            }
+        }
+
         byte[] finish() {
             byte[] out = new byte[8 + len * 8];
             out[0] = 0;
@@ -8700,7 +8740,11 @@ public class kisama {
             throw new Exception("quick tunnel returned non-JSON (" + response.statusCode() + "): "
                     + body.substring(0, Math.min(300, body.length())));
         }
-        com.google.gson.JsonObject result = data.has("result") ? data.getAsJsonObject("result") : null;
+        // 失败响应的 result 以 null 出现: has() 对 JsonNull 同样为 true, 直接 getAsJsonObject 会抛
+        // ClassCastException 盖掉真正的错误体; 按类型取值, 让 success=false 的响应走到 rejected 分支
+        com.google.gson.JsonElement resultElement = data.get("result");
+        com.google.gson.JsonObject result = resultElement != null && resultElement.isJsonObject()
+                ? resultElement.getAsJsonObject() : null;
         boolean success = !data.has("success") || data.get("success").getAsBoolean();
         if (!success || result == null) {
             String errors = data.has("errors") ? data.get("errors").toString() : "unknown";
@@ -9675,6 +9719,2671 @@ public class kisama {
         }
     }
 
+    // ==================== 🚀 QUIC 边缘传输 (0.7.1 自 java 同源移植, java11 端激活; 逐行对齐 java 实现) ====================
+    // ==================== 控制流: bootstrap + register (对齐 cftunnel-product.js) ====================
+    // ============================================================================
+    // 🚀 QUIC 边缘传输 (移植自 cftunnel-product.js 经 js 端实机验证的版本, BC 加密原语)
+    // 与 h2 路径同端口 7844, 但走 UDP: SNI 固定 quic.cftunnel.com, ALPN argotunnel。
+    // 注册协议 (Cap'n Proto bootstrap/register) 与 h2 完全共用, 传输可按隧道独立选择。
+    // 实机协议取证 (2026-10-31, js 端同源): 传输参数整数值按 varint 变长编码; 客户端
+    // 所有 Initial 包填充至 1200 字节 (RFC 9000 §14.1); 控制流 (流 0) 直接承载 capnp
+    // RPC 不写签名前导; websocket 类型响应经 ConnectResponse metadata 上报真实 101。
+    // ============================================================================
+    private static final String QUIC_SERVER_NAME = "quic.cftunnel.com";
+    private static final String QUIC_ALPN = "argotunnel";
+    private static final byte[] QUIC_DATA_STREAM_PREAMBLE = bytesFromHex("0a36cd12a13e3031");
+    private static final int QUIC_VERSION = 0x00000001;
+    private static final byte[] QUIC_INITIAL_SALT = bytesFromHex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a");
+    private static final byte[] QUIC_HRR_RANDOM = bytesFromHex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c");
+    private static final int QUIC_SAMPLE_SIZE = 16;
+    private static final int QUIC_PN_LEN = 4;
+    private static final int QUIC_MAX_PACKET = 1232;
+    private static final int QUIC_MIN_INITIAL = 1200;
+    private static final int QUIC_EPOCH_INITIAL = 0;
+    private static final int QUIC_EPOCH_HANDSHAKE = 1;
+    private static final int QUIC_EPOCH_APPLICATION = 2;
+    private static final int QUIC_FRAME_PING = 0x01;
+    private static final int QUIC_FRAME_ACK = 0x02;
+    private static final int QUIC_FRAME_RESET_STREAM = 0x04;
+    private static final int QUIC_FRAME_STOP_SENDING = 0x05;
+    private static final int QUIC_FRAME_NEW_TOKEN = 0x07;
+    private static final int QUIC_FRAME_ACK_ECN = 0x03;
+    private static final int QUIC_FRAME_CRYPTO = 0x06;
+    private static final int QUIC_FRAME_STREAM = 0x08;
+    private static final int QUIC_FRAME_MAX_DATA = 0x10;
+    private static final int QUIC_FRAME_MAX_STREAM_DATA = 0x11;
+    private static final int QUIC_FRAME_MAX_STREAMS_BIDI = 0x12;
+    private static final int QUIC_FRAME_MAX_STREAMS_UNI = 0x13;
+    private static final int QUIC_FRAME_NEW_CONNECTION_ID = 0x18;
+    private static final int QUIC_FRAME_RETIRE_CONNECTION_ID = 0x19;
+    private static final int QUIC_FRAME_PATH_CHALLENGE = 0x1A;
+    private static final int QUIC_FRAME_PATH_RESPONSE = 0x1B;
+    private static final int QUIC_FRAME_TRANSPORT_CLOSE = 0x1C;
+    private static final int QUIC_FRAME_APPLICATION_CLOSE = 0x1D;
+    private static final int QUIC_FRAME_HANDSHAKE_DONE = 0x1E;
+    private static final int QUIC_FRAME_DATAGRAM = 0x30;
+    private static final int QUIC_FRAME_DATAGRAM_LEN = 0x31;
+    private static final int QUIC_PARAM_MAX_IDLE_TIMEOUT = 0x01;
+    private static final int QUIC_PARAM_MAX_UDP_PAYLOAD_SIZE = 0x03;
+    private static final int QUIC_PARAM_INITIAL_MAX_DATA = 0x04;
+    private static final int QUIC_PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL = 0x05;
+    private static final int QUIC_PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE = 0x06;
+    private static final int QUIC_PARAM_INITIAL_MAX_STREAM_DATA_UNI = 0x07;
+    private static final int QUIC_PARAM_INITIAL_MAX_STREAMS_BIDI = 0x08;
+    private static final int QUIC_PARAM_INITIAL_MAX_STREAMS_UNI = 0x09;
+    private static final int QUIC_PARAM_MAX_ACK_DELAY = 0x0B;
+    private static final int QUIC_PARAM_ACTIVE_CONNECTION_ID_LIMIT = 0x0E;
+    private static final int QUIC_PARAM_INITIAL_SOURCE_CONNECTION_ID = 0x0F;
+    private static final String QUIC_META_METHOD = "HttpMethod";
+    private static final String QUIC_META_HOST = "HttpHost";
+    private static final String QUIC_META_STATUS = "HttpStatus";
+    private static final String QUIC_META_HEADER = "HttpHeader";
+
+    private static byte[] bytesFromHex(String hex) {
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    private static int quicVarintSize(long value) {
+        if (value < 0x40L) return 1;
+        if (value < 0x4000L) return 2;
+        if (value < 0x40000000L) return 4;
+        return 8;
+    }
+
+    private static byte[] quicWriteVarint(long value) {
+        int size = quicVarintSize(value);
+        byte[] out = new byte[size];
+        long v = value;
+        long prefix;
+        if (size == 1) prefix = 0L;
+        else if (size == 2) prefix = 0x40L;
+        else if (size == 4) prefix = 0x80L;
+        else prefix = 0xC0L;
+        for (int i = size - 1; i > 0; i--) {
+            out[i] = (byte) (v & 0xFF);
+            v >>>= 8;
+        }
+        out[0] = (byte) ((v & 0x3F) | prefix);
+        return out;
+    }
+
+    private static long[] quicReadVarint(byte[] buffer, int offset) {
+        if (buffer.length - offset < 1) return null;
+        int first = buffer[offset] & 0xFF;
+        int size = 1 << (first >> 6);
+        if (buffer.length - offset < size) return null;
+        long v = first & 0x3F;
+        for (int i = 1; i < size; i++) {
+            v = (v << 8) | (buffer[offset + i] & 0xFFL);
+        }
+        return new long[]{v, size};
+    }
+
+    private static final class QuicRange {
+        long start;
+        long length;
+        byte[] bytes = new byte[0];
+        boolean retransmitted = false;
+        boolean fin = false;
+        QuicRange(long s, long l) { start = s; length = l; }
+    }
+
+    private static List<QuicRange> quicRangesRemove(List<QuicRange> list, long start, long end) {
+        List<QuicRange> out = new ArrayList<>();
+        for (QuicRange item : list) {
+            long itemEnd = item.start + item.length;
+            if (itemEnd <= start || item.start >= end) {
+                out.add(item);
+                continue;
+            }
+            if (item.start < start) out.add(new QuicRange(item.start, start - item.start));
+            if (itemEnd > end) out.add(new QuicRange(end, itemEnd - end));
+        }
+        return out;
+    }
+
+    private static List<QuicRange> quicRangesUnion(List<QuicRange> a, List<QuicRange> b) {
+        List<QuicRange> merged = new ArrayList<>(a);
+        merged.addAll(b);
+        final List<QuicRange> ref = merged;
+        ref.sort((x, y) -> Long.compare(x.start, y.start));
+        List<QuicRange> out = new ArrayList<>();
+        for (QuicRange item : ref) {
+            long itemEnd = item.start + item.length;
+            if (!out.isEmpty()) {
+                QuicRange last = out.get(out.size() - 1);
+                if (item.start <= last.start + last.length) {
+                    last.length = Math.max(last.length, itemEnd - last.start);
+                    continue;
+                }
+            }
+            out.add(new QuicRange(item.start, item.length));
+        }
+        return out;
+    }
+
+    // QUIC v1 Initial 密钥固定 SHA-256 (RFC 9001 §5.2), 与协商套件无关
+    private static byte[] quicHkdfExtract(byte[] salt, byte[] ikm) {
+        return quicHkdfExtract("sha256", salt, ikm);
+    }
+
+    // TLS 层 HKDF-Extract 跟随协商套件的哈希 (sha384 = TLS_AES_256_GCM_SHA384);
+    // 曾固定 SHA-256: 边缘若选中 0x1302 则 early / handshake / master secret 全部算错, 握手必败
+    // (py 的 _hkdf_extract / js 的 hkdfExtract 一直按协商哈希取, 此处对齐)
+    private static byte[] quicHkdfExtract(String hash, byte[] salt, byte[] ikm) {
+        org.bouncycastle.crypto.Digest digest;
+        if (hash.equals("sha384")) digest = new org.bouncycastle.crypto.digests.SHA384Digest();
+        else digest = new org.bouncycastle.crypto.digests.SHA256Digest();
+        org.bouncycastle.crypto.macs.HMac hmac = new org.bouncycastle.crypto.macs.HMac(digest);
+        hmac.init(new org.bouncycastle.crypto.params.KeyParameter(salt));
+        byte[] out = new byte[hmac.getMacSize()];
+        hmac.update(ikm, 0, ikm.length);
+        hmac.doFinal(out, 0);
+        return out;
+    }
+
+    private static byte[] quicHkdfExpand(String hash, byte[] prk, byte[] info, int length) {
+        org.bouncycastle.crypto.Digest digest;
+        if (hash.equals("sha384")) digest = new org.bouncycastle.crypto.digests.SHA384Digest();
+        else digest = new org.bouncycastle.crypto.digests.SHA256Digest();
+        org.bouncycastle.crypto.macs.HMac hmac = new org.bouncycastle.crypto.macs.HMac(digest);
+        hmac.init(new org.bouncycastle.crypto.params.KeyParameter(prk));
+        byte[] out = new byte[length];
+        byte[] block = new byte[hmac.getMacSize()];
+        int generated = 0;
+        int counter = 1;
+        while (generated < length) {
+            hmac.reset();
+            if (generated > 0) hmac.update(block, 0, block.length);
+            hmac.update(info, 0, info.length);
+            hmac.update((byte) counter);
+            hmac.doFinal(block, 0);
+            int take = Math.min(block.length, length - generated);
+            System.arraycopy(block, 0, out, generated, take);
+            generated += take;
+            counter++;
+        }
+        return out;
+    }
+
+    private static byte[] quicHkdfExpandLabel(String hash, byte[] secret, String label, byte[] context, int length) {
+        byte[] fullLabel = ("tls13 " + label).getBytes(StandardCharsets.UTF_8);
+        byte[] ctx = context == null ? new byte[0] : context;
+        byte[] info = new byte[2 + 1 + fullLabel.length + 1 + ctx.length];
+        info[0] = (byte) ((length >> 8) & 0xFF);
+        info[1] = (byte) (length & 0xFF);
+        info[2] = (byte) fullLabel.length;
+        System.arraycopy(fullLabel, 0, info, 3, fullLabel.length);
+        info[3 + fullLabel.length] = (byte) ctx.length;
+        System.arraycopy(ctx, 0, info, 4 + fullLabel.length, ctx.length);
+        return quicHkdfExpand(hash, secret, info, length);
+    }
+
+    private static final class QuicKeys {
+        final String hash;
+        final String cipherName;
+        final byte[] secret;
+        final byte[] key;
+        final byte[] iv;
+        byte[] hpKey;
+
+        QuicKeys(String hash, String cipherName, byte[] secret) {
+            this.hash = hash;
+            this.cipherName = cipherName;
+            this.secret = secret;
+            int keyLength = cipherName.equals("aes-256-gcm") ? 32 : 16;
+            this.key = quicHkdfExpandLabel(hash, secret, "quic key", new byte[0], keyLength);
+            this.iv = quicHkdfExpandLabel(hash, secret, "quic iv", new byte[0], 12);
+            this.hpKey = quicHkdfExpandLabel(hash, secret, "quic hp", new byte[0], keyLength);
+        }
+
+        byte[] nonce(long packetNumber) {
+            byte[] n = iv.clone();
+            long rest = packetNumber;
+            for (int i = 0; i < 8; i++) {
+                n[11 - i] ^= (byte) (rest & 0xFF);
+                rest >>>= 8;
+            }
+            return n;
+        }
+
+        byte[] mask(byte[] sample) {
+            org.bouncycastle.crypto.engines.AESEngine engine = new org.bouncycastle.crypto.engines.AESEngine();
+            engine.init(true, new org.bouncycastle.crypto.params.KeyParameter(hpKey));
+            byte[] block = new byte[16];
+            engine.processBlock(sample, 0, block, 0);
+            return java.util.Arrays.copyOf(block, 5);
+        }
+
+        byte[] seal(long packetNumber, byte[] plainHeader, byte[] payload) throws Exception {
+            org.bouncycastle.crypto.modes.GCMBlockCipher cipher = new org.bouncycastle.crypto.modes.GCMBlockCipher(new org.bouncycastle.crypto.engines.AESEngine());
+            cipher.init(true, new org.bouncycastle.crypto.params.AEADParameters(
+                    new org.bouncycastle.crypto.params.KeyParameter(key), 128, nonce(packetNumber), plainHeader));
+            byte[] out = new byte[payload.length + 16];
+            int written = cipher.processBytes(payload, 0, payload.length, out, 0);
+            written += cipher.doFinal(out, written);
+            return java.util.Arrays.copyOf(out, written);
+        }
+
+        byte[] open(long packetNumber, byte[] plainHeader, byte[] ciphertext) throws Exception {
+            org.bouncycastle.crypto.modes.GCMBlockCipher cipher = new org.bouncycastle.crypto.modes.GCMBlockCipher(new org.bouncycastle.crypto.engines.AESEngine());
+            cipher.init(false, new org.bouncycastle.crypto.params.AEADParameters(
+                    new org.bouncycastle.crypto.params.KeyParameter(key), 128, nonce(packetNumber), plainHeader));
+            byte[] out = new byte[Math.max(0, ciphertext.length - 16)];
+            int written = cipher.processBytes(ciphertext, 0, ciphertext.length, out, 0);
+            written += cipher.doFinal(out, written);
+            return java.util.Arrays.copyOf(out, written);
+        }
+    }
+
+    private static QuicKeys quicNextKeys(QuicKeys keys, boolean keepHeaderProtection) {
+        QuicKeys next = new QuicKeys(keys.hash, keys.cipherName,
+                quicHkdfExpandLabel(keys.hash, keys.secret, "quic ku", new byte[0], keys.secret.length));
+        if (keepHeaderProtection) {
+            // argo 边缘跨 key update 保留原 header protection key
+            next.hpKey = keys.hpKey;
+        }
+        return next;
+    }
+
+    private static QuicKeys[] quicInitialKeys(byte[] cid, boolean isClient) {
+        byte[] initial = quicHkdfExtract(QUIC_INITIAL_SALT, cid);
+        return new QuicKeys[]{
+                new QuicKeys("sha256", "aes-128-gcm", quicHkdfExpandLabel("sha256", initial, isClient ? "client in" : "server in", new byte[0], 32)),
+                new QuicKeys("sha256", "aes-128-gcm", quicHkdfExpandLabel("sha256", initial, isClient ? "server in" : "client in", new byte[0], 32)),
+        };
+    }
+
+    private static final class QuicByteSender {
+        final QuicConnection connection;
+        final java.util.List<QuicRange> pending = new ArrayList<>();
+        final java.util.List<QuicRange> unacked = new ArrayList<>();
+        byte[] data = new byte[0];
+        long frontier = 0;
+        boolean fin = false;
+        boolean finUnacked = false;
+
+        QuicByteSender(QuicConnection connection) { this.connection = connection; }
+
+        void append(byte[] payload, boolean end) {
+            if (payload.length > 0) {
+                byte[] old = data;
+                data = new byte[old.length + payload.length];
+                System.arraycopy(old, 0, data, 0, old.length);
+                System.arraycopy(payload, 0, data, old.length, payload.length);
+                pending.add(new QuicRange(old.length, payload.length));
+            }
+            if (end) {
+                fin = true;
+                finUnacked = true;
+            }
+        }
+
+        QuicRange take(long budget) {
+            if (pending.isEmpty() || budget <= 0) return null;
+            QuicRange range = pending.get(0);
+            long length = Math.min(range.length, budget);
+            QuicRange chunk = new QuicRange(range.start, length);
+            range.start += length;
+            range.length -= length;
+            if (range.length == 0) pending.remove(0);
+            chunk.bytes = java.util.Arrays.copyOfRange(data, (int) chunk.start, (int) (chunk.start + length));
+            chunk.retransmitted = chunk.start < frontier;
+            frontier = Math.max(frontier, chunk.start + length);
+            unacked.add(new QuicRange(chunk.start, length));
+            return chunk;
+        }
+
+        boolean takeFin() {
+            if (!fin || !finUnacked || !pending.isEmpty() || !unacked.isEmpty()) return false;
+            finUnacked = false;
+            return true;
+        }
+
+        void ack(long start, long length, boolean includeFin) {
+            java.util.List<QuicRange> kept = quicRangesRemove(unacked, start, start + length);
+            unacked.clear();
+            unacked.addAll(kept);
+            if (includeFin && fin && start + length >= data.length) finUnacked = false;
+            connection.onSendProgress();
+        }
+
+        void lossAll() {
+            if (!unacked.isEmpty()) {
+                frontier = unacked.get(0).start;
+                pending.addAll(unacked);
+                pending.sort((x, y) -> Long.compare(x.start, y.start));
+                unacked.clear();
+            }
+            if (fin) finUnacked = true;
+        }
+
+        void lossRanges(List<QuicRange> items) {
+            for (QuicRange item : items) {
+                if (item.length == 0) {
+                    if (item.fin && fin) finUnacked = true;
+                    continue;
+                }
+                java.util.List<QuicRange> kept = quicRangesRemove(unacked, item.start, item.start + item.length);
+                unacked.clear();
+                unacked.addAll(kept);
+                pending.add(new QuicRange(item.start, item.length));
+                pending.sort((x, y) -> Long.compare(x.start, y.start));
+            }
+        }
+
+        boolean idle() {
+            return pending.isEmpty() && unacked.isEmpty() && !finUnacked;
+        }
+    }
+
+    private static final class QuicOffsetBuffer {
+        long contiguous = 0;
+        private final java.util.List<Object[]> pending = new ArrayList<>();
+
+        byte[] accept(long start, byte[] bytes) {
+            if (start > contiguous + 1048576) return new byte[0];
+            if (start < contiguous) {
+                long drop = contiguous - start;
+                if (drop >= bytes.length) return new byte[0];
+                bytes = java.util.Arrays.copyOfRange(bytes, (int) drop, bytes.length);
+                start = contiguous;
+            }
+            if (bytes.length == 0) return new byte[0];
+            if (start != contiguous) {
+                pending.add(new Object[]{Long.valueOf(start), bytes.clone()});
+                return new byte[0];
+            }
+            java.util.List<byte[]> out = new ArrayList<>();
+            out.add(bytes);
+            contiguous += bytes.length;
+            boolean progress = true;
+            while (progress) {
+                progress = false;
+                for (int i = 0; i < pending.size(); i++) {
+                    if (((Long) pending.get(i)[0]).longValue() == contiguous) {
+                        byte[] chunk = (byte[]) pending.get(i)[1];
+                        out.add(chunk);
+                        contiguous += chunk.length;
+                        pending.remove(i);
+                        progress = true;
+                        break;
+                    }
+                }
+            }
+            int total = 0;
+            for (byte[] b : out) total += b.length;
+            byte[] merged = new byte[total];
+            int p = 0;
+            for (byte[] b : out) {
+                System.arraycopy(b, 0, merged, p, b.length);
+                p += b.length;
+            }
+            return merged;
+        }
+    }
+
+    private static byte[] quicApplyProtection(QuicKeys keys, byte[] packet, int pnOffset, boolean isLong) {
+        if (packet.length < pnOffset + 4 + QUIC_SAMPLE_SIZE) return null;
+        byte[] mask = keys.mask(java.util.Arrays.copyOfRange(packet, pnOffset + 4, pnOffset + 4 + QUIC_SAMPLE_SIZE));
+        byte[] out = packet.clone();
+        out[0] ^= mask[0] & (isLong ? 0x0F : 0x1F);
+        for (int i = 0; i < QUIC_PN_LEN; i++) {
+            out[pnOffset + i] ^= mask[1 + i];
+        }
+        return out;
+    }
+
+    private static Object[] quicRemoveProtection(QuicKeys keys, byte[] packet, int pnOffset, boolean isLong) {
+        if (packet.length < pnOffset + 4 + QUIC_SAMPLE_SIZE) return null;
+        byte[] mask = keys.mask(java.util.Arrays.copyOfRange(packet, pnOffset + 4, pnOffset + 4 + QUIC_SAMPLE_SIZE));
+        byte[] copy = packet.clone();
+        copy[0] ^= mask[0] & (isLong ? 0x0F : 0x1F);
+        int pnLength = (copy[0] & 0x03) + 1;
+        for (int i = 0; i < pnLength; i++) {
+            copy[pnOffset + i] ^= mask[1 + i];
+        }
+        long packetNumber = 0;
+        for (int i = 0; i < pnLength; i++) {
+            packetNumber = packetNumber * 256 + (copy[pnOffset + i] & 0xFF);
+        }
+        return new Object[]{java.util.Arrays.copyOf(copy, pnOffset + pnLength), Long.valueOf(packetNumber)};
+    }
+
+    private static long quicDecodePacketNumber(long largest, int bits, long truncated) {
+        long expected = largest + 1;
+        long mask = (1L << bits) - 1;
+        long candidate = (expected & ~mask) | truncated;
+        long half = 1L << (bits - 1);
+        if (candidate + half <= expected) {
+            candidate += 1L << bits;
+        } else if (candidate > expected + half && candidate >= (1L << bits)) {
+            candidate -= 1L << bits;
+        }
+        return candidate;
+    }
+
+    private static byte[] quicEncodeAck(List<QuicRange> ranges) {
+        java.util.List<QuicRange> sorted = new ArrayList<>(ranges);
+        sorted.sort((a, b) -> Long.compare(a.start, b.start));
+        QuicRange last = sorted.get(sorted.size() - 1);
+        long largest = last.start + last.length - 1;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        out.write(QUIC_FRAME_ACK);
+        try {
+            out.write(quicWriteVarint(largest));
+            out.write(quicWriteVarint(0));
+            out.write(quicWriteVarint(sorted.size() - 1));
+            out.write(quicWriteVarint(largest - last.start));
+            long smallest = last.start;
+            for (int i = sorted.size() - 2; i >= 0; i--) {
+                QuicRange r = sorted.get(i);
+                long end = r.start + r.length - 1;
+                out.write(quicWriteVarint(smallest - end - 2));
+                out.write(quicWriteVarint(end - r.start));
+                smallest = r.start;
+            }
+        } catch (java.io.IOException ignored) {
+        }
+        return out.toByteArray();
+    }
+
+    private static long[] quicDecodeTransportParametersFull(byte[] buffer) {
+        long[] out = new long[64];
+        int pos = 0;
+        while (pos < buffer.length) {
+            long[] idP = quicReadVarint(buffer, pos);
+            if (idP == null) break;
+            int id = (int) idP[0];
+            pos += (int) idP[1];
+            long[] lenP = quicReadVarint(buffer, pos);
+            if (lenP == null) break;
+            int length = (int) lenP[0];
+            pos += (int) lenP[1];
+            if (buffer.length - pos < length) break;
+            if (length == 1 || length == 2 || length == 4 || length == 8) {
+                long parsed = 0;
+                for (int i = 0; i < length; i++) parsed = parsed * 256 + (buffer[pos + i] & 0xFF);
+                if (id < out.length) out[id] = parsed;
+            }
+            pos += length;
+        }
+        return out;
+    }
+
+    private static byte[] quicEncodeTransportParameters(java.util.List<Object[]> entries) {
+        // RFC 9000 §16: 整数传输参数按 varint 变长编码 (边缘 quic-go 校验声明长度与
+        // varint 自带长度一致, 实机确认); byte[] 值按字节串原样
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        for (Object[] entry : entries) {
+            int id = ((Integer) entry[0]).intValue();
+            byte[] body;
+            if (entry[1] instanceof byte[]) body = (byte[]) entry[1];
+            else body = quicWriteVarint(((Long) entry[1]).longValue());
+            byte[] idB = quicWriteVarint(id);
+            byte[] lenB = quicWriteVarint(body.length);
+            out.write(idB, 0, idB.length);
+            out.write(lenB, 0, lenB.length);
+            out.write(body, 0, body.length);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] concatBytes(byte[] a, byte[] b) {
+        byte[] out = new byte[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    private static byte[] shortBytes(int v) {
+        return new byte[]{(byte) ((v >> 8) & 0xFF), (byte) (v & 0xFF)};
+    }
+
+    private static int intFrom3Bytes(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 16) | ((b[off + 1] & 0xFF) << 8) | (b[off + 2] & 0xFF);
+    }
+
+    private static byte[] quicHmac(String hash, byte[] key, byte[] data) {
+        org.bouncycastle.crypto.Digest digest;
+        if (hash.equals("sha384")) digest = new org.bouncycastle.crypto.digests.SHA384Digest();
+        else digest = new org.bouncycastle.crypto.digests.SHA256Digest();
+        org.bouncycastle.crypto.macs.HMac hmac = new org.bouncycastle.crypto.macs.HMac(digest);
+        hmac.init(new org.bouncycastle.crypto.params.KeyParameter(key));
+        byte[] out = new byte[hmac.getMacSize()];
+        hmac.update(data, 0, data.length);
+        hmac.doFinal(out, 0);
+        return out;
+    }
+
+    private static byte[] quicEmptyHash(String hash) {
+        org.bouncycastle.crypto.Digest digest;
+        if (hash.equals("sha384")) digest = new org.bouncycastle.crypto.digests.SHA384Digest();
+        else digest = new org.bouncycastle.crypto.digests.SHA256Digest();
+        byte[] out = new byte[digest.getDigestSize()];
+        digest.doFinal(out, 0);
+        return out;
+    }
+
+    private static final class QuicTlsClient {
+        final String serverName;
+        final String alpn;
+        final byte[] parameters;
+        final byte[] privateKey = new byte[32];
+        final byte[] publicKey = new byte[32];
+        // 🚦 P-256 (secp256r1) 第二路密钥交换: 边缘现在按服务端偏好选中 P-256 —— 实机取证 (2026-12-05)
+        // ClientHello 只带 x25519 key share 时边缘回 HelloRetryRequest(selectedGroup=0x0017), supported_groups
+        // 仅宣告 x25519 时直接 handshake_failure (CRYPTO_ERROR 296)。故 ClientHello 同时携带两路 key share,
+        // 服务端在 ServerHello 里选哪一组就用哪一组算 ECDH (同组共享密钥恒为 32 字节)
+        final org.bouncycastle.crypto.params.ECDomainParameters p256Domain;
+        final org.bouncycastle.crypto.params.ECPrivateKeyParameters p256PrivateKey;
+        final byte[] p256PublicKey = new byte[65];
+        String hash = "sha256";
+        int hashLength = 32;
+        String cipher = "aes-128-gcm";
+        final java.util.List<byte[]> messages = new ArrayList<>();
+        String state = "start";
+        long[] remoteParameters = null;
+        String negotiatedAlpn = null;
+        byte[] leafCert = null;
+        byte[] handshakeSecret = null;
+        byte[] clientHandshakeSecret = null;
+        byte[] serverHandshakeSecret = null;
+
+        QuicTlsClient(String serverName, String alpn, byte[] parameters) {
+            this.serverName = serverName;
+            this.alpn = alpn;
+            this.parameters = parameters;
+            java.security.SecureRandom rand = new java.security.SecureRandom();
+            org.bouncycastle.math.ec.rfc7748.X25519.generatePrivateKey(rand, privateKey);
+            org.bouncycastle.math.ec.rfc7748.X25519.generatePublicKey(privateKey, 0, publicKey, 0);
+            org.bouncycastle.asn1.x9.X9ECParameters p256Curve =
+                    org.bouncycastle.crypto.ec.CustomNamedCurves.getByName("secp256r1");
+            this.p256Domain = new org.bouncycastle.crypto.params.ECDomainParameters(
+                    p256Curve.getCurve(), p256Curve.getG(), p256Curve.getN(), p256Curve.getH());
+            org.bouncycastle.crypto.generators.ECKeyPairGenerator p256Generator = new org.bouncycastle.crypto.generators.ECKeyPairGenerator();
+            p256Generator.init(new org.bouncycastle.crypto.params.ECKeyGenerationParameters(p256Domain, rand));
+            org.bouncycastle.crypto.AsymmetricCipherKeyPair p256Pair = p256Generator.generateKeyPair();
+            this.p256PrivateKey = (org.bouncycastle.crypto.params.ECPrivateKeyParameters) p256Pair.getPrivate();
+            // 非压缩点 04||X||Y (65 字节), 即 TLS key_share 的 secp256r1 线上编码
+            byte[] p256Point = ((org.bouncycastle.crypto.params.ECPublicKeyParameters) p256Pair.getPublic()).getQ().getEncoded(false);
+            System.arraycopy(p256Point, 0, p256PublicKey, 0, p256PublicKey.length);
+        }
+
+        /**
+         * 按服务端在 ServerHello 选中的 key share 组计算 ECDH 共享密钥: 0x001D = x25519 (32 字节),
+         * 0x0017 = secp256r1 (65 字节非压缩点 04||X||Y); 其余组或长度不符一律拒绝 (decodePoint 同时校验点在曲线上),
+         * x25519 全零结果 (低阶点) 同样拒绝。两组都输出 32 字节 (P-256 的 x 坐标按域长左补齐)
+         */
+        byte[] computeSharedSecret(int group, byte[] serverKey) {
+            if (group == 0x001D && serverKey.length == 32) {
+                byte[] shared = new byte[32];
+                org.bouncycastle.math.ec.rfc7748.X25519.scalarMult(privateKey, 0, serverKey, 0, shared, 0);
+                // RFC 7748 §6.1: 对端给低阶点时结果恒为全零, 必须中止 —— py/js 由各自库拒绝,
+                // BC scalarMult 不查, 此处显式拒绝以对齐
+                boolean allZero = true;
+                for (byte b : shared) if (b != 0) { allZero = false; break; }
+                if (allZero) throw new IllegalStateException("edge sent a low-order x25519 key share");
+                return shared;
+            }
+            if (group == 0x0017 && serverKey.length == 65 && (serverKey[0] & 0xFF) == 0x04) {
+                org.bouncycastle.crypto.agreement.ECDHBasicAgreement agreement = new org.bouncycastle.crypto.agreement.ECDHBasicAgreement();
+                agreement.init(p256PrivateKey);
+                java.math.BigInteger x = agreement.calculateAgreement(new org.bouncycastle.crypto.params.ECPublicKeyParameters(
+                        p256Domain.getCurve().decodePoint(serverKey), p256Domain));
+                return org.bouncycastle.util.BigIntegers.asUnsignedByteArray(32, x);
+            }
+            throw new IllegalStateException("edge selected unsupported key share group " + group + " (" + serverKey.length + " bytes)");
+        }
+
+        byte[] transcript(int limit) {
+            org.bouncycastle.crypto.Digest digest;
+            if (hash.equals("sha384")) digest = new org.bouncycastle.crypto.digests.SHA384Digest();
+            else digest = new org.bouncycastle.crypto.digests.SHA256Digest();
+            int count = limit >= 0 ? limit : messages.size();
+            for (int i = 0; i < count; i++) {
+                byte[] m = messages.get(i);
+                digest.update(m, 0, m.length);
+            }
+            byte[] out = new byte[digest.getDigestSize()];
+            digest.doFinal(out, 0);
+            return out;
+        }
+
+        byte[] buildClientHello() {
+            byte[] name = serverName.getBytes(StandardCharsets.UTF_8);
+            byte[] sniBody = concatBytes(shortBytes(name.length + 3), concatBytes(new byte[]{0}, concatBytes(shortBytes(name.length), name)));
+            byte[] sni = concatBytes(shortBytes(0x0000), concatBytes(shortBytes(sniBody.length), sniBody));
+            byte[] groups = {(byte) 0x00, 0x0A, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17};
+            // signature_algorithms: 0403 ecdsa_secp256r1+sha256, 0804 rsa_pss_rsae+sha256,
+            // 0401 rsa_pkcs1+sha256, 0807 ecdsa_secp384r1+sha384 — 与 js/py 逐字对齐;
+            // 曾误写 0x80 0x04 / 0x80 0x07 (非法保留值), 边缘 Go TLS 解析到即 internal_error
+            // (CONNECTION_CLOSE code=0x132=alert 50), QUIC 握手必败
+            byte[] sigs = {0x00, 0x0D, 0x00, 0x0A, 0x00, 0x08, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x08, 0x07};
+            byte[] versions = {0x00, 0x2B, 0x00, 0x03, 0x02, 0x03, 0x04};
+            byte[] ksBody = concatBytes(shortBytes((4 + publicKey.length) + (4 + p256PublicKey.length)),
+                    concatBytes(shortBytes(0x001D), concatBytes(shortBytes(publicKey.length),
+                            concatBytes(publicKey, concatBytes(shortBytes(0x0017),
+                                    concatBytes(shortBytes(p256PublicKey.length), p256PublicKey))))));
+            byte[] keyShare = concatBytes(shortBytes(0x0033), concatBytes(shortBytes(ksBody.length), ksBody));
+            byte[] alpnList = concatBytes(new byte[]{(byte) alpn.length()}, alpn.getBytes(StandardCharsets.UTF_8));
+            // ALPN (RFC 7301): extension_data = u16 列表长度 + [u8 名字长度 + 名字] — 列表长度 2 字节、
+            // 名字长度 1 字节, 与 js/py 逐字对齐; 曾漏掉 u16 列表长度前缀, Go TLS 把名字首两字节当
+            // 列表长度读越界 → decode_error (TLS alert 50 = CONNECTION_CLOSE 0x132 = code=306), 握手必败
+            byte[] alpn = concatBytes(shortBytes(0x0010), concatBytes(shortBytes(alpnList.length + 2),
+                    concatBytes(shortBytes(alpnList.length), alpnList)));
+            byte[] pskModes = {0x00, 0x2D, 0x00, 0x02, 0x01, 0x01};
+            byte[] emptyExtensions = {(byte) 0xFF, 0x01, 0x00, 0x01, 0x00};
+            byte[] tp = concatBytes(shortBytes(0x0039), concatBytes(shortBytes(parameters.length), parameters));
+            byte[] extensions = concatBytes(sni, concatBytes(groups, concatBytes(sigs, concatBytes(versions,
+                    concatBytes(keyShare, concatBytes(alpn, concatBytes(pskModes, concatBytes(emptyExtensions, tp))))))));
+            byte[] suites = {0x00, 0x04, 0x13, 0x01, 0x13, 0x02};
+            byte[] random32 = new byte[32];
+            new java.security.SecureRandom().nextBytes(random32);
+            byte[] body = concatBytes(new byte[]{0x03, 0x03}, concatBytes(random32, concatBytes(new byte[]{0},
+                    concatBytes(suites, concatBytes(new byte[]{0x01, 0x00}, concatBytes(shortBytes(extensions.length), extensions))))));
+            byte[] message = concatBytes(new byte[]{1, (byte) ((body.length >> 16) & 0xFF), (byte) ((body.length >> 8) & 0xFF), (byte) (body.length & 0xFF)}, body);
+            messages.add(message);
+            state = "awaiting-server-hello";
+            return message;
+        }
+
+        byte[] serverHelloComplete(byte[] buffer) {
+            if (buffer.length < 4) return null;
+            if ((buffer[0] & 0xFF) != 2) throw new IllegalStateException("expected TLS ServerHello");
+            int length = intFrom3Bytes(buffer, 1);
+            if (buffer.length < 4 + length) return null;
+            return java.util.Arrays.copyOfRange(buffer, 0, 4 + length);
+        }
+
+        Object[] handleServerHello(byte[] message) throws Exception {
+            byte[] body = java.util.Arrays.copyOfRange(message, 4, message.length);
+            int pos = 2;
+            byte[] random = java.util.Arrays.copyOfRange(body, pos, pos + 32);
+            pos += 32;
+            int sessionLen = body[pos] & 0xFF;
+            pos += 1 + sessionLen;
+            int cipherSuite = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
+            pos += 2;
+            pos += 1;
+            int extCount = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
+            pos += 2;
+            byte[] serverKey = null;
+            int serverGroup = 0;
+            int seen = 0;
+            while (seen < extCount && body.length - pos >= 4) {
+                int type = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
+                int len = ((body[pos + 2] & 0xFF) << 8) | (body[pos + 3] & 0xFF);
+                byte[] value = java.util.Arrays.copyOfRange(body, pos + 4, pos + 4 + len);
+                pos += 4 + len;
+                seen++;
+                if (type == 0x0033 && value.length >= 2) {
+                    serverGroup = ((value[0] & 0xFF) << 8) | (value[1] & 0xFF);
+                    // 完整 ServerHello: 组 + 长度 + 密钥; HelloRetryRequest 的 key_share 只有选中的组 (2 字节, 无密钥)
+                    int keyLen = value.length >= 4 ? (((value[2] & 0xFF) << 8) | (value[3] & 0xFF)) : 0;
+                    serverKey = keyLen > 0
+                            ? java.util.Arrays.copyOfRange(value, 4, Math.min(value.length, 4 + keyLen))
+                            : new byte[0];
+                } else if (type == 0x002B && value.length >= 2) {
+                    if (((value[0] & 0xFF) << 8 | (value[1] & 0xFF)) != 0x0304) {
+                        throw new IllegalStateException("edge selected an unsupported TLS version");
+                    }
+                }
+            }
+            if (java.util.Arrays.equals(random, QUIC_HRR_RANDOM)) {
+                // HRR 不做二次握手; 报错带上边缘选中的组, 便于定位服务端偏好变化 (两路 key share 已覆盖时不应再触发)
+                String selected = serverKey == null ? "unknown" : "0x" + Integer.toHexString(serverGroup);
+                throw new IllegalStateException("edge requested a HelloRetryRequest (selected group " + selected + "), which is not supported");
+            }
+            if (serverKey == null) throw new IllegalStateException("ServerHello has no key_share");
+            if (cipherSuite == 0x1301) {
+                hash = "sha256"; hashLength = 32; cipher = "aes-128-gcm";
+            } else if (cipherSuite == 0x1302) {
+                hash = "sha384"; hashLength = 48; cipher = "aes-256-gcm";
+            } else {
+                throw new IllegalStateException("edge selected unsupported cipher suite " + Integer.toHexString(cipherSuite));
+            }
+            messages.add(message);
+            byte[] shared = computeSharedSecret(serverGroup, serverKey);
+            byte[] zeros = new byte[hashLength];
+            byte[] early = quicHkdfExtract(hash, zeros, zeros);
+            byte[] derived = quicHkdfExpandLabel(hash, early, "derived", quicEmptyHash(hash), hashLength);
+            handshakeSecret = quicHkdfExtract(hash, derived, shared);
+            byte[] shHash = transcript(-1);
+            clientHandshakeSecret = quicHkdfExpandLabel(hash, handshakeSecret, "c hs traffic", shHash, hashLength);
+            serverHandshakeSecret = quicHkdfExpandLabel(hash, handshakeSecret, "s hs traffic", shHash, hashLength);
+            state = "awaiting-handshake";
+            return new Object[]{new QuicKeys(hash, cipher, clientHandshakeSecret), new QuicKeys(hash, cipher, serverHandshakeSecret)};
+        }
+
+        Object[] handleHandshakeMessage(byte[] message) throws Exception {
+            messages.add(message);
+            int type = message[0] & 0xFF;
+            if (type == 8) {
+                byte[] body = java.util.Arrays.copyOfRange(message, 4, message.length);
+                int pos = 2;
+                int count = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
+                pos += 2;
+                int seen = 0;
+                while (seen < count && body.length - pos >= 4) {
+                    int ext = ((body[pos] & 0xFF) << 8) | (body[pos + 1] & 0xFF);
+                    int len = ((body[pos + 2] & 0xFF) << 8) | (body[pos + 3] & 0xFF);
+                    byte[] value = java.util.Arrays.copyOfRange(body, pos + 4, pos + 4 + len);
+                    pos += 4 + len;
+                    seen++;
+                    if (ext == 0x0039) {
+                        remoteParameters = quicDecodeTransportParametersFull(value);
+                    } else if (ext == 0x0010 && value.length >= 3) {
+                        negotiatedAlpn = new String(value, 3, value.length - 3, StandardCharsets.UTF_8);
+                    }
+                }
+                return null;
+            }
+            if (type == 11) {
+                byte[] body = java.util.Arrays.copyOfRange(message, 4, message.length);
+                if (body.length >= 4) {
+                    int pos = 1 + (body[0] & 0xFF);
+                    if (pos + 3 <= body.length) {
+                        int listLen = intFrom3Bytes(body, pos);
+                        if (pos + 3 + listLen <= body.length && listLen >= 3) {
+                            int certLen = intFrom3Bytes(body, pos + 3);
+                            if (certLen > 0 && pos + 6 + certLen <= body.length) {
+                                leafCert = java.util.Arrays.copyOfRange(body, pos + 6, pos + 6 + certLen);
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            if (type == 15 || type == 4) return null;
+            if (type != 20) return null;
+            byte[] serverFinished = messages.get(messages.size() - 1);
+            byte[] verifyData = java.util.Arrays.copyOfRange(serverFinished, 4, serverFinished.length);
+            byte[] hashBefore = transcript(messages.size() - 1);
+            byte[] serverFinishedKey = quicHkdfExpandLabel(hash, serverHandshakeSecret, "finished", new byte[0], hashLength);
+            byte[] expected = quicHmac(hash, serverFinishedKey, hashBefore);
+            boolean verified = expected.length == verifyData.length && java.security.MessageDigest.isEqual(expected, verifyData);
+            byte[] clientFinishedKey = quicHkdfExpandLabel(hash, clientHandshakeSecret, "finished", new byte[0], hashLength);
+            byte[] clientVerify = quicHmac(hash, clientFinishedKey, transcript(-1));
+            byte[] finished = concatBytes(new byte[]{20, (byte) ((clientVerify.length >> 16) & 0xFF), (byte) ((clientVerify.length >> 8) & 0xFF), (byte) (clientVerify.length & 0xFF)}, clientVerify);
+            byte[] zeros = new byte[hashLength];
+            byte[] derived = quicHkdfExpandLabel(hash, handshakeSecret, "derived", quicEmptyHash(hash), hashLength);
+            byte[] master = quicHkdfExtract(hash, derived, zeros);
+            byte[] appHash = transcript(-1);
+            messages.add(finished);
+            byte[] clientApp = quicHkdfExpandLabel(hash, master, "c ap traffic", appHash, hashLength);
+            byte[] serverApp = quicHkdfExpandLabel(hash, master, "s ap traffic", appHash, hashLength);
+            state = "complete";
+            return new Object[]{Boolean.valueOf(verified), finished,
+                    new QuicKeys(hash, cipher, clientApp), new QuicKeys(hash, cipher, serverApp)};
+        }
+    }
+
+    private static String verifyEdgeQuicCertificate(byte[] der) {
+        if (der == null || der.length == 0) return "no edge certificate in TLS handshake";
+        try {
+            java.security.cert.CertificateFactory cf = java.security.cert.CertificateFactory.getInstance("X.509");
+            java.security.cert.X509Certificate cert = (java.security.cert.X509Certificate) cf.generateCertificate(new java.io.ByteArrayInputStream(der));
+            String issuerRfc = cert.getIssuerX500Principal().getName(javax.security.auth.x500.X500Principal.RFC2253);
+            String issuerLegacy = cert.getIssuerX500Principal().getName();
+            if (!issuerRfc.contains("CloudFlare") && !issuerLegacy.contains("CloudFlare")) {
+                return "issuer mismatch: " + issuerRfc;
+            }
+            if (!issuerRfc.contains("CloudFlare Origin SSL") && !issuerLegacy.contains("CloudFlare Origin SSL")) {
+                return "issuer OU mismatch: " + issuerRfc;
+            }
+            String subject = cert.getSubjectX500Principal().getName();
+            if (!subject.contains("CloudFlare Origin Certificate")) return "subject CN mismatch: " + subject;
+            boolean covered = false;
+            java.util.Collection<java.util.List<?>> sans = cert.getSubjectAlternativeNames();
+            if (sans != null) {
+                for (java.util.List<?> san : sans) {
+                    if (san.size() >= 2 && Integer.valueOf(2).equals(san.get(0))) {
+                        String dns = String.valueOf(san.get(1)).toLowerCase();
+                        if (dns.equals("quic.cftunnel.com") || dns.equals("cftunnel.com")
+                                || (dns.startsWith("*.") && "quic.cftunnel.com".endsWith(dns.substring(1)))) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!covered) return "SAN does not cover quic.cftunnel.com";
+            return null;
+        } catch (Exception e) {
+            return "unreadable edge certificate: " + e.getMessage();
+        }
+    }
+
+    private static final class QuicStream {
+        final long id;
+        final String initiator;
+        final QuicConnection connection;
+        final QuicByteSender send;
+        long sentEnd = 0;
+        byte[] recv = new byte[0];
+        final QuicOffsetBuffer receiver = new QuicOffsetBuffer();
+        boolean ended = false;
+        boolean reset = false;
+        long peerLimit = 0;
+        long localLimit;
+        Object userData = null;
+
+        QuicStream(QuicConnection connection, long id, String initiator) {
+            this.id = id;
+            this.initiator = initiator;
+            this.connection = connection;
+            this.send = new QuicByteSender(connection);
+            this.localLimit = connection.localStreamData;
+        }
+
+        void write(byte[] payload, boolean end) {
+            send.append(payload, end);
+            connection.markSendReady(this);
+        }
+    }
+
+    private static final class QuicConnection {
+        final String host;
+        final int port;
+        final Object log;
+        final String serverName;
+        final String alpn;
+        java.util.function.Consumer<QuicStream> onStream = c -> {};
+        java.util.function.BiConsumer<QuicStream, byte[]> onStreamData = (c, d) -> {};
+        java.util.function.Consumer<QuicStream> onStreamEnd = c -> {};
+        java.util.function.Consumer<String> onClose = c -> {};
+        final int maxPacket = QUIC_MAX_PACKET;
+        final long idleTimeout;
+        final long keepAlive = 1000;
+        final int maxInflight = 256;
+        long localMaxData = 1L << 22;
+        final long localStreamData = 1L << 20;
+        final boolean verifyCertificate;
+        final byte[] ourCid;
+        byte[] peerCid;
+        final int receiveWindow = 1 << 20;
+        volatile boolean stoppedFlag = false;
+        final byte[] localParameters;
+        final QuicTlsClient tls;
+        java.net.DatagramSocket sock = null;
+        volatile String closed = null;
+        volatile boolean closing = false;
+        String closeReason = null;
+        final java.util.concurrent.CountDownLatch handshakeEvent = new java.util.concurrent.CountDownLatch(1);
+        final QuicKeys[][] keys = new QuicKeys[3][];
+        final java.util.List<Object[]> appRecvGens = new ArrayList<>();
+        final QuicKeys[] appSendKeys = new QuicKeys[2];
+        volatile int appKeyPhase = 0;
+        final long[] pnSend = new long[3];
+        final long[] largestRecv = {-1, -1, -1};
+        final java.util.List<QuicRange>[] recvRanges = new java.util.List[3];
+        final boolean[] ackPending = new boolean[3];
+        final java.util.List<Object[]>[] inFlight = new java.util.List[3];
+        final QuicByteSender[] cryptoSend = new QuicByteSender[3];
+        final QuicOffsetBuffer[] tlsOffsets = new QuicOffsetBuffer[3];
+        byte[] serverHello = new byte[0];
+        byte[] handshakeBytes = new byte[0];
+        final java.util.Map<Long, QuicStream> streams = new java.util.concurrent.ConcurrentHashMap<>();
+        // 会话回调从代理线程触发 markSendReady/creditReady, 读循环线程并发迭代 → 写时复制保证安全
+        final java.util.List<QuicStream> sendReady = new java.util.concurrent.CopyOnWriteArrayList<>();
+        long nextLocalStream = 0;
+        long peerMaxData = 0;
+        long peerStreamRemote = 0;
+        long peerStreamLocal = 0;
+        long connectionSent = 0;
+        long consumedTotal = 0;
+        boolean creditMaxData = false;
+        final java.util.List<QuicStream> creditReady = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.List<Object[]> pendingOneOff = new java.util.concurrent.CopyOnWriteArrayList<>();
+        volatile boolean handshakeComplete = false;
+        volatile boolean finishedSent = false;
+        volatile boolean confirmed = false;
+        volatile boolean registered = false;
+        volatile boolean registrationFailed = false;
+        int txDebugCount = 0;
+        int rxDebugCount = 0;
+        int pto = 250;
+        int retransmits = 0;
+        final long initialWindow;
+        final long minWindow;
+        long congestionWindow;
+        long slowStartThreshold = Long.MAX_VALUE;
+        final long maxWindow;
+        Long srtt = null;
+        Long rttvar = null;
+        long peerMaxAckDelay = 25;
+        int ptoCount = 0;
+        final int kPacketThreshold = 3;
+        volatile long lastReceived = 0;
+        volatile long lastEliciting = 0;
+        volatile boolean pingPending = false;
+        int initialSent = 0;
+        byte[] peerToken = new byte[0];
+        long[] remoteParameters = null;
+        final java.util.Map<String, Long> stats = new java.util.concurrent.ConcurrentHashMap<>();
+        java.net.InetSocketAddress sendAddr = null;
+        Thread loopThread = null;
+
+        QuicConnection(String host, int port, Object log, String serverName, String alpn, long idleTimeout, boolean verifyCertificate) {
+            this.host = host;
+            this.port = port;
+            this.log = log;
+            this.serverName = serverName;
+            this.alpn = alpn;
+            this.idleTimeout = idleTimeout;
+            this.verifyCertificate = verifyCertificate;
+            this.ourCid = new byte[8];
+            new java.security.SecureRandom().nextBytes(ourCid);
+            this.peerCid = new byte[8];
+            new java.security.SecureRandom().nextBytes(peerCid);
+            java.util.List<Object[]> params = new ArrayList<>();
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_MAX_IDLE_TIMEOUT), Long.valueOf(idleTimeout)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_INITIAL_MAX_DATA), Long.valueOf(localMaxData)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL), Long.valueOf(localStreamData)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE), Long.valueOf(localStreamData)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_INITIAL_MAX_STREAM_DATA_UNI), Long.valueOf(localStreamData)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_INITIAL_MAX_STREAMS_BIDI), Long.valueOf(1 << 24)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_INITIAL_MAX_STREAMS_UNI), Long.valueOf(1 << 24)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_MAX_UDP_PAYLOAD_SIZE), Long.valueOf(maxPacket)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_ACTIVE_CONNECTION_ID_LIMIT), Long.valueOf(8)});
+            params.add(new Object[]{Integer.valueOf(QUIC_PARAM_INITIAL_SOURCE_CONNECTION_ID), ourCid});
+            this.localParameters = quicEncodeTransportParameters(params);
+            this.tls = new QuicTlsClient(serverName, alpn, localParameters);
+            this.initialWindow = 10L * maxPacket;
+            this.minWindow = 2L * maxPacket;
+            this.congestionWindow = initialWindow;
+            this.maxWindow = (long) maxInflight * maxPacket;
+            for (int i = 0; i < 3; i++) {
+                recvRanges[i] = new ArrayList<>();
+                inFlight[i] = new ArrayList<>();
+                cryptoSend[i] = new QuicByteSender(this);
+                tlsOffsets[i] = new QuicOffsetBuffer();
+            }
+        }
+
+        // 日志适配: logger 恒为 kisama 实例 (connectEdgeQuic 传入), 直调外层 logAt 系列;
+        // 曾按反射找 debug/info/warning 方法 — kisama 上不存在这些名字, 全部静默 no-op
+        // (QUICDBG 调试钩子因此从未输出过)
+        void logDebug(String msg) {
+            if (log instanceof kisama) ((kisama) log).logDebug(msg);
+        }
+
+        void logInfo(String msg) {
+            if (log instanceof kisama) ((kisama) log).log(msg);
+        }
+
+        void logWarning(String msg) {
+            if (log instanceof kisama) ((kisama) log).logWarn(msg);
+        }
+
+        synchronized void setStopped(boolean value) {
+            stoppedFlag = value;
+            if (value && closed == null && !closing) close("registration failed");
+        }
+
+        java.net.DatagramSocket connect(long timeoutMs) throws Exception {
+            sock = new java.net.DatagramSocket();
+            sock.setSoTimeout(20);
+            java.net.InetAddress addr = java.net.InetAddress.getByName(host);
+            sendAddr = new java.net.InetSocketAddress(addr, port);
+            keys[QUIC_EPOCH_INITIAL] = quicInitialKeys(peerCid, true);
+            cryptoSend[QUIC_EPOCH_INITIAL].append(tls.buildClientHello(), false);
+            long now = System.currentTimeMillis();
+            lastReceived = now;
+            lastEliciting = now;
+            loopThread = new Thread(this::runLoop, "quic-conn");
+            loopThread.setDaemon(true);
+            loopThread.start();
+            if (!handshakeEvent.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (closed == null) _fail("handshake timeout");
+                throw new java.io.IOException("quic handshake failed: " + closed);
+            }
+            if (closed != null) throw new java.io.IOException("quic handshake failed: " + closed);
+            return sock;
+        }
+
+        private void runLoop() {
+            try {
+                byte[] buf = new byte[65536];
+                java.net.DatagramPacket dp = new java.net.DatagramPacket(buf, buf.length);
+                while (closed == null) {
+                    try {
+                        sock.receive(dp);
+                        byte[] data = java.util.Arrays.copyOfRange(dp.getData(), 0, dp.getLength());
+                        _onDatagram(data);
+                    } catch (java.net.SocketTimeoutException ignored) {
+                    } catch (java.io.IOException e) {
+                        break;
+                    }
+                    if (closed == null) _tick();
+                }
+            } catch (Exception e) {
+                _fail("receive failed: " + e.getMessage());
+            } finally {
+                if (sock != null) sock.close();
+            }
+        }
+
+        void onSendProgress() {
+            retransmits = 0;
+            ptoCount = 0;
+        }
+
+        QuicStream openStream() {
+            QuicStream stream = new QuicStream(this, nextLocalStream, "local");
+            nextLocalStream += 4;
+            streams.put(Long.valueOf(stream.id), stream);
+            return stream;
+        }
+
+        void sendData(long streamId, byte[] payload, boolean endStream) {
+            QuicStream stream = streams.get(Long.valueOf(streamId));
+            if (stream == null) throw new IllegalStateException("unknown stream " + streamId);
+            stream.write(payload, endStream);
+        }
+
+        void markSendReady(QuicStream stream) {
+            if (!sendReady.contains(stream)) sendReady.add(stream);
+        }
+
+        void close(String reason) {
+            if (closed != null) return;
+            closing = true;
+            closeReason = reason == null ? "close" : reason;
+            _tick();
+            Thread t = new Thread(() -> {
+                try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+                _finish(null);
+            });
+            t.setDaemon(true);
+            t.start();
+        }
+
+        private void _tick() {
+            if (closed != null) return;
+            long now = System.currentTimeMillis();
+            _checkLoss(now);
+            if (keepAlive > 0 && handshakeComplete && now - lastEliciting >= keepAlive) {
+                pingPending = true;
+            }
+            int sent = 0;
+            while (sent < 16 && totalInFlight() < maxInflight
+                    && (inFlightBytes() < sendWindow() || ackDue() || closing)) {
+                Object[] built = _buildPacket();
+                if (built == null) break;
+                _transmit(built);
+                sent++;
+            }
+            if (now - lastReceived > Math.max(idleTimeout, 15000)) {
+                _fail("peer idle for " + (now - lastReceived) + "ms");
+            }
+        }
+
+        private int totalInFlight() {
+            int n = 0;
+            for (int e = 0; e < 3; e++) n += inFlight[e].size();
+            return n;
+        }
+
+        private long inFlightBytes() {
+            long n = 0;
+            for (int e = 0; e < 3; e++) {
+                for (Object[] entry : inFlight[e]) n += ((Long) entry[2]).longValue();
+            }
+            return n;
+        }
+
+        private boolean ackDue() {
+            for (int e = 0; e < 3; e++) {
+                if (keys[e] != null && ackPending[e] && !recvRanges[e].isEmpty()) return true;
+            }
+            return false;
+        }
+
+        private long sendWindow() {
+            return handshakeComplete ? congestionWindow : Long.MAX_VALUE;
+        }
+
+        private long ptoDuration() {
+            return Math.max(pto * (1L << Math.min(ptoCount, 20)), 20);
+        }
+
+        private void _checkLoss(long now) {
+            for (int epoch = 0; epoch < 3; epoch++) {
+                java.util.List<Object[]> list = inFlight[epoch];
+                if (list.isEmpty()) continue;
+                if (now - ((Long) list.get(0)[1]).longValue() < ptoDuration()) continue;
+                Object[] entry = list.remove(0);
+                returnLost(epoch, entry);
+                retransmits++;
+                ptoCount++;
+                if (retransmits > 24) {
+                    _fail("no response after " + retransmits + " retransmits");
+                    return;
+                }
+            }
+        }
+
+        private void returnLost(int epoch, Object[] entry) {
+            Object[] crypto = (Object[]) entry[3];
+            if (crypto != null) {
+                cryptoSend[epoch].lossRanges(java.util.Collections.singletonList(
+                        new QuicRange(((Long) crypto[0]).longValue(), ((Long) crypto[1]).longValue())));
+            }
+            @SuppressWarnings("unchecked")
+            java.util.List<Object[]> streams = (java.util.List<Object[]>) entry[4];
+            for (Object[] item : streams) {
+                QuicStream stream = (QuicStream) item[0];
+                long start = ((Long) item[1]).longValue();
+                long length = ((Long) item[2]).longValue();
+                boolean fin = ((Boolean) item[3]).booleanValue();
+                stream.send.lossRanges(java.util.Collections.singletonList(new QuicRange(start, length)));
+                if (fin) stream.send.lossRanges(java.util.Collections.singletonList(new QuicRange(start + length, 0)));
+                markSendReady(stream);
+            }
+        }
+
+        private void _discardEpoch(int epoch, String reason) {
+            if (keys[epoch] == null) return;
+            keys[epoch] = null;
+            inFlight[epoch].clear();
+        }
+
+        private void _flushHandshakeAck() {
+            // 丢弃握手密钥前冲刷未确认的 handshake-epoch ACK: 边缘的 ack-eliciting 握手包
+            // (如 Finished 的 CRYPTO 包) 若不获 ACK 会按 RFC 9002 无限重传, 而密钥丢弃后
+            // pickEpoch 因 keys=null 永远跳过 HANDSHAKE, ACK 再也发不出去
+            int epoch = QUIC_EPOCH_HANDSHAKE;
+            QuicKeys[] ks = keys[epoch];
+            if (ks == null || !ackPending[epoch] || recvRanges[epoch].isEmpty()) return;
+            int from = Math.max(0, recvRanges[epoch].size() - 16);
+            byte[] frame = quicEncodeAck(recvRanges[epoch].subList(from, recvRanges[epoch].size()));
+            ackPending[epoch] = false;
+            long packetNumber = pnSend[epoch];
+            pnSend[epoch]++;
+            Object[] h = header(epoch, QUIC_PN_LEN + frame.length + 16, packetNumber);
+            byte[] aad = concatBytes((byte[]) h[0], (byte[]) h[1]);
+            int pnOffset = ((Integer) h[2]).intValue();
+            boolean isLong = ((Boolean) h[3]).booleanValue();
+            try {
+                byte[] sealed = concatBytes(aad, ks[0].seal(packetNumber, aad, frame));
+                byte[] protectedPacket = quicApplyProtection(ks[0], sealed, pnOffset, isLong);
+                if (protectedPacket == null) {
+                    ackPending[epoch] = true;
+                    return;
+                }
+                _transmit(new Object[]{Integer.valueOf(epoch), protectedPacket, Long.valueOf(packetNumber),
+                        null, new ArrayList<Object[]>(), Boolean.valueOf(false)});
+            } catch (Exception e) {
+                ackPending[epoch] = true;
+            }
+        }
+
+        private void _confirmHandshake() {
+            if (confirmed || !handshakeComplete || !finishedSent) return;
+            _flushHandshakeAck();
+            confirmed = true;
+            _discardEpoch(QUIC_EPOCH_HANDSHAKE, "handshake confirmed");
+            _discardEpoch(QUIC_EPOCH_INITIAL, "handshake confirmed");
+        }
+
+        private int headerOverhead(int epoch) {
+            int tag = 16;
+            if (epoch == QUIC_EPOCH_APPLICATION) {
+                return 1 + peerCid.length + QUIC_PN_LEN + tag;
+            }
+            if (epoch == QUIC_EPOCH_HANDSHAKE) {
+                return 1 + 4 + 1 + peerCid.length + 1 + ourCid.length + 2 + QUIC_PN_LEN + tag;
+            }
+            return 1 + 4 + 1 + peerCid.length + 1 + ourCid.length
+                    + quicVarintSize(peerToken.length) + peerToken.length
+                    + 2 + QUIC_PN_LEN + tag;
+        }
+
+        private Object[] header(int epoch, int protectedLength, long packetNumber) {
+            byte[] pnBytes = new byte[QUIC_PN_LEN];
+            for (int i = 0; i < QUIC_PN_LEN; i++) {
+                pnBytes[i] = (byte) ((packetNumber >>> ((QUIC_PN_LEN - 1 - i) * 8)) & 0xFF);
+            }
+            if (epoch == QUIC_EPOCH_APPLICATION) {
+                byte firstByte = (byte) (0x40 | (appKeyPhase << 2) | (QUIC_PN_LEN - 1));
+                byte[] hdr = concatBytes(new byte[]{firstByte}, peerCid);
+                return new Object[]{hdr, pnBytes, Integer.valueOf(1 + peerCid.length), Boolean.FALSE};
+            }
+            int extType = epoch == QUIC_EPOCH_INITIAL ? 0 : 2;
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            out.write(0xC0 | (extType << 4) | (QUIC_PN_LEN - 1));
+            out.write((QUIC_VERSION >>> 24) & 0xFF);
+            out.write((QUIC_VERSION >>> 16) & 0xFF);
+            out.write((QUIC_VERSION >>> 8) & 0xFF);
+            out.write(QUIC_VERSION & 0xFF);
+            out.write(peerCid.length);
+            out.write(peerCid, 0, peerCid.length);
+            if (epoch == QUIC_EPOCH_INITIAL) {
+                out.write(ourCid.length);
+                out.write(ourCid, 0, ourCid.length);
+                byte[] tv = quicWriteVarint(peerToken.length);
+                out.write(tv, 0, tv.length);
+                if (peerToken.length > 0) out.write(peerToken, 0, peerToken.length);
+            } else {
+                out.write(0);
+            }
+            int pl = 0x4000 | protectedLength;
+            out.write((pl >> 8) & 0xFF);
+            out.write(pl & 0xFF);
+            byte[] hdr = out.toByteArray();
+            return new Object[]{hdr, pnBytes, Integer.valueOf(hdr.length), Boolean.TRUE};
+        }
+
+        private int pickEpoch() {
+            int[] order = {QUIC_EPOCH_INITIAL, QUIC_EPOCH_HANDSHAKE, QUIC_EPOCH_APPLICATION};
+            for (int epoch : order) {
+                if (keys[epoch] == null) continue;
+                if (ackPending[epoch] && !recvRanges[epoch].isEmpty()) return epoch;
+                for (Object[] item : pendingOneOff) {
+                    if (((Integer) item[0]).intValue() == epoch) return epoch;
+                }
+                if (!cryptoSend[epoch].pending.isEmpty()) return epoch;
+                if (epoch == QUIC_EPOCH_APPLICATION && (!sendReady.isEmpty() || !creditReady.isEmpty() || pingPending || closing)) return epoch;
+            }
+            return -1;
+        }
+
+        private Object[] _buildPacket() {
+            int epoch = pickEpoch();
+            if (epoch < 0) return null;
+            int budget = maxPacket - headerOverhead(epoch);
+            if (budget < 16) return null;
+            java.util.List<byte[]> frames = new ArrayList<>();
+            Object[] metaCrypto = null;
+            java.util.List<Object[]> metaStreams = new ArrayList<>();
+            boolean metaPing = false;
+            boolean metaClosing = false;
+            boolean metaOneOff = false;
+            if (ackPending[epoch] && !recvRanges[epoch].isEmpty()) {
+                int from = Math.max(0, recvRanges[epoch].size() - 16);
+                byte[] frame = quicEncodeAck(recvRanges[epoch].subList(from, recvRanges[epoch].size()));
+                frames.add(frame);
+                budget -= frame.length;
+                ackPending[epoch] = false;
+            }
+            for (Object[] item : new ArrayList<>(pendingOneOff)) {
+                if (((Integer) item[0]).intValue() != epoch) continue;
+                byte[] f = (byte[]) item[1];
+                if (f.length > budget - 16) break;
+                frames.add(f);
+                budget -= f.length;
+                pendingOneOff.remove(item);
+                metaOneOff = true;
+            }
+            QuicByteSender sender = cryptoSend[epoch];
+            if (!sender.pending.isEmpty() && budget > 16) {
+                QuicRange chunk = sender.take(budget - 12);
+                if (chunk != null) {
+                    byte[] frame = concatBytes(new byte[]{QUIC_FRAME_CRYPTO},
+                            concatBytes(quicWriteVarint(chunk.start), concatBytes(quicWriteVarint(chunk.length), chunk.bytes)));
+                    frames.add(frame);
+                    budget -= frame.length;
+                    metaCrypto = new Object[]{Long.valueOf(chunk.start), Long.valueOf(chunk.length), Boolean.valueOf(chunk.retransmitted)};
+                }
+            }
+            if (epoch == QUIC_EPOCH_APPLICATION) {
+                creditFrames(frames);
+                streamFrames(frames, metaStreams, (int) Math.min((long) budget, Math.max(0, sendWindow() - inFlightBytes())));
+            }
+            if (epoch == QUIC_EPOCH_APPLICATION && closing) {
+                byte[] reason = (closeReason == null ? "close" : closeReason).getBytes(StandardCharsets.UTF_8);
+                if (reason.length > 64) reason = java.util.Arrays.copyOfRange(reason, 0, 64);
+                frames.add(concatBytes(new byte[]{QUIC_FRAME_APPLICATION_CLOSE},
+                        concatBytes(quicWriteVarint(0), concatBytes(quicWriteVarint(0), reason))));
+                metaClosing = true;
+            } else if (epoch == QUIC_EPOCH_APPLICATION && pingPending) {
+                frames.add(new byte[]{QUIC_FRAME_PING});
+                pingPending = false;
+                metaPing = true;
+            }
+            if (frames.isEmpty()) return null;
+            int payloadLen = 0;
+            for (byte[] f : frames) payloadLen += f.length;
+            byte[] payload = new byte[payloadLen];
+            int p = 0;
+            for (byte[] f : frames) {
+                System.arraycopy(f, 0, payload, p, f.length);
+                p += f.length;
+            }
+            if (epoch == QUIC_EPOCH_INITIAL && !handshakeComplete) {
+                // RFC 9000 §14.1: 客户端 Initial 数据报必须填充至 1200 字节
+                int pad = QUIC_MIN_INITIAL - headerOverhead(epoch) - payload.length;
+                if (pad > 0) {
+                    byte[] np = new byte[payload.length + pad];
+                    System.arraycopy(payload, 0, np, 0, payload.length);
+                    payload = np;
+                }
+            }
+            long packetNumber = pnSend[epoch];
+            pnSend[epoch]++;
+            QuicKeys sendKeys = epoch == QUIC_EPOCH_APPLICATION ? appSendKeys[appKeyPhase] : keys[epoch][0];
+            Object[] h = header(epoch, QUIC_PN_LEN + payload.length + 16, packetNumber);
+            byte[] headerBytes = (byte[]) h[0];
+            byte[] pnBytes = (byte[]) h[1];
+            int pnOffset = ((Integer) h[2]).intValue();
+            boolean isLong = ((Boolean) h[3]).booleanValue();
+            byte[] aad = concatBytes(headerBytes, pnBytes);
+            byte[] sealed;
+            try {
+                sealed = concatBytes(aad, sendKeys.seal(packetNumber, aad, payload));
+            } catch (Exception e) {
+                _fail("seal failed: " + e.getMessage());
+                return null;
+            }
+            byte[] protectedPacket = quicApplyProtection(sendKeys, sealed, pnOffset, isLong);
+            if (protectedPacket == null) {
+                _fail("packet too small for header protection sample");
+                return null;
+            }
+            boolean ackEliciting = metaCrypto != null || !metaStreams.isEmpty() || metaPing || metaClosing || metaOneOff;
+            return new Object[]{Integer.valueOf(epoch), protectedPacket, Long.valueOf(packetNumber), metaCrypto, metaStreams,
+                    Boolean.valueOf(ackEliciting)};
+        }
+
+        private void creditFrames(java.util.List<byte[]> frames) {
+            if (creditMaxData) {
+                frames.add(concatBytes(new byte[]{QUIC_FRAME_MAX_DATA}, quicWriteVarint(localMaxData)));
+                creditMaxData = false;
+            }
+            for (QuicStream stream : new ArrayList<>(creditReady)) {
+                frames.add(concatBytes(new byte[]{QUIC_FRAME_MAX_STREAM_DATA},
+                        concatBytes(quicWriteVarint(stream.id), quicWriteVarint(stream.localLimit))));
+                creditReady.remove(stream);
+            }
+        }
+
+        private long peerStreamLimit(QuicStream stream) {
+            if (stream.peerLimit > 0) return stream.peerLimit;
+            return stream.initiator.equals("local") ? peerStreamRemote : peerStreamLocal;
+        }
+
+        private void streamFrames(java.util.List<byte[]> frames, java.util.List<Object[]> metaStreams, int budget) {
+            for (QuicStream stream : new ArrayList<>(sendReady)) {
+                if (budget < 24) break;
+                long credit = Math.min(peerMaxData - connectionSent, peerStreamLimit(stream) - stream.sentEnd);
+                if (credit <= 0) break;
+                QuicRange chunk = stream.send.take(Math.min((long) (budget - 20), credit));
+                if (chunk == null) {
+                    if (stream.send.takeFin()) {
+                        frames.add(concatBytes(new byte[]{QUIC_FRAME_STREAM | 0x04 | 0x02 | 0x01},
+                                concatBytes(quicWriteVarint(stream.id), concatBytes(quicWriteVarint(stream.send.data.length), quicWriteVarint(0)))));
+                        metaStreams.add(new Object[]{stream, Long.valueOf(stream.send.data.length), Long.valueOf(0), Boolean.TRUE, Boolean.FALSE});
+                    } else {
+                        sendReady.remove(stream);
+                    }
+                    continue;
+                }
+                boolean atEnd = chunk.start + chunk.length >= stream.send.data.length;
+                int flags = 0x04 | 0x02 | (atEnd && stream.send.fin ? 0x01 : 0);
+                frames.add(concatBytes(new byte[]{(byte) (QUIC_FRAME_STREAM | flags)},
+                        concatBytes(quicWriteVarint(stream.id), concatBytes(quicWriteVarint(chunk.start),
+                                concatBytes(quicWriteVarint(chunk.length), chunk.bytes)))));
+                metaStreams.add(new Object[]{stream, Long.valueOf(chunk.start), Long.valueOf(chunk.length),
+                        Boolean.valueOf(atEnd && stream.send.fin), Boolean.valueOf(chunk.retransmitted)});
+                long novel = Math.max(0, chunk.start + chunk.length - stream.sentEnd);
+                stream.sentEnd = Math.max(stream.sentEnd, chunk.start + chunk.length);
+                connectionSent += novel;
+                if (stream.send.idle()) sendReady.remove(stream);
+            }
+        }
+
+        private void _transmit(Object[] built) {
+            int epoch = ((Integer) built[0]).intValue();
+            byte[] packet = (byte[]) built[1];
+            long pn = ((Long) built[2]).longValue();
+            Object[] metaCrypto = (Object[]) built[3];
+            @SuppressWarnings("unchecked")
+            java.util.List<Object[]> metaStreams = (java.util.List<Object[]>) built[4];
+            boolean ackEliciting = ((Boolean) built[5]).booleanValue();
+            if (sock == null || closed != null) return;
+            // 调试钩子 (与 js KISAMA_QUIC_DEBUG 同款): dump 前 4 个包的完整字节供协议对表
+            if (System.getenv("KISAMA_QUIC_DEBUG") != null && txDebugCount < 4) {
+                txDebugCount++;
+                logWarning("QUICDBG ep=" + epoch + " pn=" + pn + " hex=" + toHex(packet));
+            }
+            try {
+                sock.send(new java.net.DatagramPacket(packet, packet.length, sendAddr));
+            } catch (java.io.IOException e) {
+                logDebug("quic send failed: " + e.getMessage());
+            }
+            if (epoch == QUIC_EPOCH_INITIAL) initialSent++;
+            if (epoch == QUIC_EPOCH_HANDSHAKE && cryptoSend[QUIC_EPOCH_HANDSHAKE].pending.isEmpty()) {
+                finishedSent = true;
+            }
+            if (ackEliciting) {
+                boolean retransmitted = false;
+                if (metaCrypto != null && ((Boolean) metaCrypto[2]).booleanValue()) retransmitted = true;
+                for (Object[] item : metaStreams) {
+                    if (((Boolean) item[4]).booleanValue()) retransmitted = true;
+                }
+                java.util.List<Object[]> streams = new ArrayList<>();
+                for (Object[] item : metaStreams) {
+                    streams.add(new Object[]{item[0], item[1], item[2], item[3]});
+                }
+                inFlight[epoch].add(new Object[]{Long.valueOf(pn), Long.valueOf(System.currentTimeMillis()),
+                        Long.valueOf(packet.length), metaCrypto, streams, Boolean.valueOf(retransmitted)});
+                lastEliciting = System.currentTimeMillis();
+            }
+        }
+
+        private void _onDatagram(byte[] message) {
+            // 调试钩子: dump 前 8 个收包 (与 TX 侧 QUICDBG 配对, 供协议对表)
+            if (System.getenv("KISAMA_QUIC_DEBUG") != null && rxDebugCount < 8) {
+                rxDebugCount++;
+                logWarning("QUICRX len=" + message.length + " hex=" + toHex(message));
+            }
+            lastReceived = System.currentTimeMillis();
+            int offset = 0;
+            while (offset < message.length) {
+                int first = message[offset] & 0xFF;
+                if ((first & 0x80) == 0) {
+                    _handleShort(java.util.Arrays.copyOfRange(message, offset, message.length));
+                    return;
+                }
+                byte[] view = java.util.Arrays.copyOfRange(message, offset, message.length);
+                Object[] parsed = _parseLong(view);
+                if (parsed == null) return;
+                long version = ((Long) parsed[0]).longValue();
+                int type = ((Integer) parsed[1]).intValue();
+                byte[] dcid = (byte[]) parsed[2];
+                byte[] scid = (byte[]) parsed[3];
+                byte[] token = (byte[]) parsed[4];
+                int pnOffset = ((Integer) parsed[5]).intValue();
+                int length = ((Integer) parsed[6]).intValue();
+                boolean retry = ((Boolean) parsed[7]).booleanValue();
+                if (version != QUIC_VERSION) {
+                    logDebug("rx version negotiation or unknown version");
+                    return;
+                }
+                if (type == 3) {
+                    _handleRetry(scid, token);
+                    return;
+                }
+                int end = (int) Math.min((long) view.length, (long) pnOffset + length);
+                _handleLong(java.util.Arrays.copyOfRange(view, 0, end), type, dcid, scid, pnOffset);
+                offset += end;
+            }
+        }
+
+        private Object[] _parseLong(byte[] packet) {
+            if (packet.length < 7) return null;
+            int first = packet[0] & 0xFF;
+            long version = ((long) (packet[1] & 0xFF) << 24) | ((packet[2] & 0xFF) << 16) | ((packet[3] & 0xFF) << 8) | (packet[4] & 0xFF);
+            int type = (first & 0x30) >> 4;
+            int pos = 5;
+            int dcidLen = packet[pos] & 0xFF;
+            pos += 1;
+            if (packet.length - pos < dcidLen + 1) return null;
+            byte[] dcid = java.util.Arrays.copyOfRange(packet, pos, pos + dcidLen);
+            pos += dcidLen;
+            int scidLen = packet[pos] & 0xFF;
+            pos += 1;
+            if (packet.length - pos < scidLen) return null;
+            byte[] scid = java.util.Arrays.copyOfRange(packet, pos, pos + scidLen);
+            pos += scidLen;
+            byte[] token = new byte[0];
+            if (type == 0) {
+                long[] tp = quicReadVarint(packet, pos);
+                if (tp == null) return null;
+                int tokenLen = (int) tp[0];
+                pos += (int) tp[1];
+                if (packet.length - pos < tokenLen) return null;
+                token = java.util.Arrays.copyOfRange(packet, pos, pos + tokenLen);
+                pos += tokenLen;
+            }
+            if (type == 3) {
+                return new Object[]{Long.valueOf(version), Integer.valueOf(type), dcid, scid, token,
+                        Integer.valueOf(0), Integer.valueOf(0), Boolean.TRUE};
+            }
+            long[] lf = quicReadVarint(packet, pos);
+            if (lf == null) return null;
+            int length = (int) lf[0];
+            pos += (int) lf[1];
+            return new Object[]{Long.valueOf(version), Integer.valueOf(type), dcid, scid, token,
+                    Integer.valueOf(pos), Integer.valueOf(length), Boolean.FALSE};
+        }
+
+        private void _handleRetry(byte[] scid, byte[] token) {
+            peerToken = token.clone();
+            peerCid = scid.clone();
+            pnSend[QUIC_EPOCH_INITIAL] = 0;
+            inFlight[QUIC_EPOCH_INITIAL].clear();
+            cryptoSend[QUIC_EPOCH_INITIAL].lossAll();
+            initialSent = 0;
+        }
+
+        private int epochForType(int type) {
+            if (type == 0 || type == 1) return QUIC_EPOCH_INITIAL;
+            return QUIC_EPOCH_HANDSHAKE;
+        }
+
+        private void _handleLong(byte[] packet, int type, byte[] dcid, byte[] scid, int pnOffset) {
+            int epoch = epochForType(type);
+            QuicKeys[] ks = keys[epoch];
+            if (ks == null || packet.length - pnOffset < QUIC_PN_LEN) {
+                stats.put("dropped", Long.valueOf((stats.get("dropped") == null ? 0 : stats.get("dropped").longValue()) + 1));
+                return;
+            }
+            Object[] removed = quicRemoveProtection(ks[1], packet, pnOffset, true);
+            if (removed == null) {
+                stats.put("dropped", Long.valueOf((stats.get("dropped") == null ? 0 : stats.get("dropped").longValue()) + 1));
+                return;
+            }
+            byte[] plainHeader = (byte[]) removed[0];
+            long truncated = ((Long) removed[1]).longValue();
+            int pnLength = (plainHeader[0] & 0x03) + 1;
+            long packetNumber = quicDecodePacketNumber(Math.max(largestRecv[epoch], 0), pnLength * 8, truncated);
+            byte[] payload;
+            try {
+                payload = ks[1].open(packetNumber, plainHeader, java.util.Arrays.copyOfRange(packet, pnOffset + pnLength, packet.length));
+            } catch (Exception e) {
+                stats.put("dropped", Long.valueOf((stats.get("dropped") == null ? 0 : stats.get("dropped").longValue()) + 1));
+                return;
+            }
+            if (epoch == QUIC_EPOCH_INITIAL && java.util.Arrays.equals(dcid, ourCid)) {
+                if (!handshakeComplete && scid.length > 0 && !java.util.Arrays.equals(peerCid, scid)) {
+                    peerCid = scid.clone();
+                }
+            }
+            recordReceived(epoch, packetNumber);
+            if (epoch == QUIC_EPOCH_HANDSHAKE) {
+                _discardEpoch(QUIC_EPOCH_INITIAL, "handshake packet received");
+            }
+            _handleFrames(payload, epoch);
+        }
+
+        private void _handleShort(byte[] packet) {
+            QuicKeys[] ks = keys[QUIC_EPOCH_APPLICATION];
+            if (ks == null) {
+                stats.put("dropped", Long.valueOf((stats.get("dropped") == null ? 0 : stats.get("dropped").longValue()) + 1));
+                return;
+            }
+            if (appRecvGens.isEmpty()) {
+                appRecvGens.add(new Object[]{ks[1], Integer.valueOf(0)});
+            }
+            int pnOffset = 1 + ourCid.length;
+            java.util.List<QuicKeys> headerKeys = new ArrayList<>();
+            headerKeys.add(ks[1]);
+            for (Object[] gen : appRecvGens) {
+                if (!headerKeys.contains(gen[0])) headerKeys.add((QuicKeys) gen[0]);
+            }
+            Object[] newest = appRecvGens.get(0);
+            java.util.List<Object[]> gens = new ArrayList<>(appRecvGens);
+            gens.add(new Object[]{quicNextKeys((QuicKeys) newest[0], false), Integer.valueOf(1 - ((Integer) newest[1]).intValue()), Boolean.TRUE});
+            for (Object[] gen : gens) {
+                QuicKeys gk = (QuicKeys) gen[0];
+                int phase = ((Integer) gen[1]).intValue();
+                boolean isNext = gen.length > 2 && ((Boolean) gen[2]).booleanValue();
+                java.util.List<QuicKeys> candidates = new ArrayList<>(headerKeys);
+                if (isNext) candidates.add(gk);
+                for (QuicKeys hk : candidates) {
+                    Object[] removed = quicRemoveProtection(hk, packet, pnOffset, false);
+                    if (removed == null) continue;
+                    byte[] plainHeader = (byte[]) removed[0];
+                    long truncated = ((Long) removed[1]).longValue();
+                    int pnLength = (plainHeader[0] & 0x03) + 1;
+                    long packetNumber = quicDecodePacketNumber(Math.max(largestRecv[QUIC_EPOCH_APPLICATION], 0), pnLength * 8, truncated);
+                    byte[] payload;
+                    try {
+                        payload = gk.open(packetNumber, plainHeader, java.util.Arrays.copyOfRange(packet, pnOffset + pnLength, packet.length));
+                    } catch (Exception e) {
+                        continue;
+                    }
+                    if (isNext) {
+                        appRecvGens.add(0, new Object[]{gk, Integer.valueOf(phase)});
+                        if (appRecvGens.size() > 2) appRecvGens.remove(appRecvGens.size() - 1);
+                        appKeyPhase = phase;
+                        appSendKeys[phase] = quicNextKeys(appSendKeys[1 - phase], true);
+                    }
+                    recordReceived(QUIC_EPOCH_APPLICATION, packetNumber);
+                    // RFC 9000 §4.1.2: 客户端确认握手只基于 HANDSHAKE_DONE 或 1-RTT 包被 ACK;
+                    // 解密 1-RTT 包本身不确认 — 过急确认会在边缘 coalesce 的 hs+1RTT 数据报里
+                    // 先于待发 handshake-epoch ACK 丢弃握手密钥, 令边缘 ack-eliciting 握手包
+                    // (Finished CRYPTO 包) 永远等不到 ACK 而无限重传 (py 端实机取证)
+                    _handleFrames(payload, QUIC_EPOCH_APPLICATION);
+                    return;
+                }
+            }
+            stats.put("dropped", Long.valueOf((stats.get("dropped") == null ? 0 : stats.get("dropped").longValue()) + 1));
+        }
+
+        private void recordReceived(int epoch, long packetNumber) {
+            recvRanges[epoch] = quicRangesUnion(recvRanges[epoch], java.util.Collections.singletonList(new QuicRange(packetNumber, 1)));
+            if (packetNumber > largestRecv[epoch]) largestRecv[epoch] = packetNumber;
+            ackPending[epoch] = true;
+        }
+
+        private void applyAck(int epoch, List<QuicRange> ranges, long ackDelay) {
+            long now = System.currentTimeMillis();
+            java.util.List<Object[]> sent = new ArrayList<>(inFlight[epoch]);
+            long largestAcked = -1;
+            for (QuicRange r : ranges) largestAcked = Math.max(largestAcked, r.start + r.length - 1);
+            java.util.List<Object[]> keep = new ArrayList<>();
+            long ackedBytes = 0;
+            Long sample = null;
+            for (Object[] entry : sent) {
+                long epn = ((Long) entry[0]).longValue();
+                boolean acked = false;
+                for (QuicRange r : ranges) {
+                    if (epn >= r.start && epn < r.start + r.length) {
+                        acked = true;
+                        break;
+                    }
+                }
+                if (!acked) {
+                    keep.add(entry);
+                    continue;
+                }
+                ackedBytes += ((Long) entry[2]).longValue();
+                if (epn == largestAcked && !((Boolean) entry[5]).booleanValue()) {
+                    sample = Long.valueOf(now - ((Long) entry[1]).longValue() - Math.min(ackDelay, peerMaxAckDelay));
+                }
+                if (entry[3] != null) {
+                    Object[] c = (Object[]) entry[3];
+                    cryptoSend[epoch].ack(((Long) c[0]).longValue(), ((Long) c[1]).longValue(), false);
+                }
+                @SuppressWarnings("unchecked")
+                java.util.List<Object[]> items = (java.util.List<Object[]>) entry[4];
+                for (Object[] item : items) {
+                    ((QuicStream) item[0]).send.ack(((Long) item[1]).longValue(), ((Long) item[2]).longValue(), ((Boolean) item[3]).booleanValue());
+                }
+            }
+            java.util.List<Object[]> survivors = new ArrayList<>();
+            java.util.List<Object[]> lost = new ArrayList<>();
+            for (Object[] entry : keep) {
+                if (largestAcked - ((Long) entry[0]).longValue() >= kPacketThreshold) lost.add(entry);
+                else survivors.add(entry);
+            }
+            inFlight[epoch] = survivors;
+            if (ackedBytes > 0) {
+                if (sample != null && sample.longValue() > 0) recordRttSample(sample.longValue());
+                onSendProgress();
+                growWindow(ackedBytes);
+            }
+            for (Object[] entry : lost) returnLost(epoch, entry);
+            if (!lost.isEmpty()) onLoss(epoch);
+            if (epoch == QUIC_EPOCH_APPLICATION && survivors.size() < sent.size()) _confirmHandshake();
+        }
+
+        private void recordRttSample(long sample) {
+            if (srtt == null) {
+                srtt = Long.valueOf(sample);
+                rttvar = Long.valueOf(sample / 2);
+            } else {
+                rttvar = Long.valueOf((rttvar.longValue() * 3 + Math.abs(srtt.longValue() - sample)) / 4);
+                srtt = Long.valueOf((srtt.longValue() * 7 + sample) / 8);
+            }
+            pto = (int) Math.max(20, Math.round(srtt.longValue() + 4 * rttvar.longValue() + peerMaxAckDelay));
+        }
+
+        private void growWindow(long ackedBytes) {
+            if (congestionWindow < slowStartThreshold) {
+                congestionWindow += ackedBytes;
+            } else {
+                congestionWindow += Math.max(1, maxPacket * ackedBytes / congestionWindow);
+            }
+            congestionWindow = Math.min(congestionWindow, maxWindow);
+        }
+
+        private void onLoss(int epoch) {
+            slowStartThreshold = Math.max(congestionWindow / 2, 2 * minWindow);
+            congestionWindow = minWindow;
+        }
+
+        private void _handleFrames(byte[] payload, int epoch) {
+            int pos = 0;
+            while (pos < payload.length) {
+                int type = payload[pos] & 0xFF;
+                pos++;
+                // PADDING(0x00)/PING(0x01) 无内容, 接收方忽略即可 (RFC 9000 §19.1/§19.2; PING 的确认由
+                // 包级 recordReceived → ACK 完成), 与 py/js 同源。曾落到末尾 "unhandled QUIC frame type"
+                // 直接断连: 边缘的保活 PING 会让隧道每次都掉线重连 (实机 2026-12-05: 注册约 40 秒后即被 0x1 打断)
+                if (type == 0x00 || type == QUIC_FRAME_PING) continue;
+                if (type == QUIC_FRAME_ACK || type == QUIC_FRAME_ACK_ECN) {
+                    Object[] rd = readAckRanges(payload, pos);
+                    @SuppressWarnings("unchecked")
+                    java.util.List<QuicRange> ranges = (java.util.List<QuicRange>) rd[0];
+                    long ackDelay = ((Long) rd[1]).longValue();
+                    pos = ((Integer) rd[2]).intValue();
+                    if (type == QUIC_FRAME_ACK_ECN) {
+                        for (int i = 0; i < 3; i++) {
+                            long[] vp = quicReadVarint(payload, pos);
+                            if (vp == null) return;
+                            pos += (int) vp[1];
+                        }
+                    }
+                    applyAck(epoch, ranges, ackDelay / 1000);
+                    continue;
+                }
+                if (type == QUIC_FRAME_CRYPTO) {
+                    long[] sp = quicReadVarint(payload, pos);
+                    if (sp == null) return;
+                    long start = sp[0];
+                    pos += (int) sp[1];
+                    long[] lp = quicReadVarint(payload, pos);
+                    if (lp == null) return;
+                    int length = (int) lp[0];
+                    pos += (int) lp[1];
+                    if (payload.length - pos < length) return;
+                    byte[] fresh = tlsOffsets[epoch].accept(start, java.util.Arrays.copyOfRange(payload, pos, pos + length));
+                    pos += length;
+                    if (fresh.length > 0) consumeTls(epoch, fresh);
+                    continue;
+                }
+                if ((type & 0xF8) == QUIC_FRAME_STREAM) {
+                    int flags = type & 0x07;
+                    long[] ip = quicReadVarint(payload, pos);
+                    if (ip == null) return;
+                    long streamId = ip[0];
+                    pos += (int) ip[1];
+                    boolean hasLength = (flags & 0x02) != 0;
+                    boolean hasOffset = (flags & 0x04) != 0;
+                    boolean fin = (flags & 0x01) != 0;
+                    long offset = 0;
+                    if (hasOffset) {
+                        long[] op = quicReadVarint(payload, pos);
+                        if (op == null) return;
+                        offset = op[0];
+                        pos += (int) op[1];
+                    }
+                    int length = payload.length - pos;
+                    if (hasLength) {
+                        long[] lp = quicReadVarint(payload, pos);
+                        if (lp == null) return;
+                        length = (int) lp[0];
+                        pos += (int) lp[1];
+                    }
+                    if (payload.length - pos < length) return;
+                    deliverStream(streamId, offset, java.util.Arrays.copyOfRange(payload, pos, pos + length), fin);
+                    pos += length;
+                    continue;
+                }
+                if (type == QUIC_FRAME_MAX_DATA) {
+                    long[] vp = quicReadVarint(payload, pos);
+                    if (vp == null) return;
+                    peerMaxData = Math.max(peerMaxData, vp[0]);
+                    pos += (int) vp[1];
+                    continue;
+                }
+                if (type == QUIC_FRAME_MAX_STREAM_DATA) {
+                    long[] ip = quicReadVarint(payload, pos);
+                    if (ip == null) return;
+                    long id = ip[0];
+                    pos += (int) ip[1];
+                    QuicStream stream = streams.get(Long.valueOf(id));
+                    if (stream != null) {
+                        long[] vp = quicReadVarint(payload, pos);
+                        if (vp == null) return;
+                        stream.peerLimit = Math.max(stream.peerLimit, vp[0]);
+                        pos += (int) vp[1];
+                    } else {
+                        long[] vp = quicReadVarint(payload, pos);
+                        if (vp == null) return;
+                        pos += (int) vp[1];
+                    }
+                    continue;
+                }
+                if (type == QUIC_FRAME_MAX_STREAMS_BIDI || type == QUIC_FRAME_MAX_STREAMS_UNI) {
+                    long[] vp = quicReadVarint(payload, pos);
+                    if (vp == null) return;
+                    pos += (int) vp[1];
+                    continue;
+                }
+                if (type == QUIC_FRAME_NEW_CONNECTION_ID) {
+                    long[] p1 = quicReadVarint(payload, pos);
+                    if (p1 == null) return;
+                    pos += (int) p1[1];
+                    long[] p2 = quicReadVarint(payload, pos);
+                    if (p2 == null) return;
+                    pos += (int) p2[1];
+                    if (pos >= payload.length) return;
+                    int cidLen = payload[pos] & 0xFF;
+                    pos += 1;
+                    if (payload.length - pos < cidLen + 16) return;
+                    pos += cidLen + 16;
+                    continue;
+                }
+                if (type == QUIC_FRAME_RETIRE_CONNECTION_ID) {
+                    long[] vp = quicReadVarint(payload, pos);
+                    if (vp == null) return;
+                    pos += (int) vp[1];
+                    continue;
+                }
+                if (type == QUIC_FRAME_PATH_CHALLENGE) {
+                    if (payload.length - pos < 8) return;
+                    byte[] data = java.util.Arrays.copyOfRange(payload, pos, pos + 8);
+                    pos += 8;
+                    pendingOneOff.add(new Object[]{Integer.valueOf(epoch), concatBytes(new byte[]{QUIC_FRAME_PATH_RESPONSE}, data)});
+                    continue;
+                }
+                if (type == QUIC_FRAME_PATH_RESPONSE) continue;
+                if (type == QUIC_FRAME_HANDSHAKE_DONE) {
+                    _confirmHandshake();
+                    continue;
+                }
+                if (type == QUIC_FRAME_RESET_STREAM) {
+                    long[] ip = quicReadVarint(payload, pos);
+                    if (ip == null) return;
+                    pos += (int) ip[1];
+                    for (int i = 0; i < 2; i++) {
+                        long[] vp = quicReadVarint(payload, pos);
+                        if (vp == null) return;
+                        pos += (int) vp[1];
+                    }
+                    QuicStream stream = streams.get(Long.valueOf(ip[0]));
+                    if (stream != null) {
+                        stream.reset = true;
+                        onStreamEnd.accept(stream);
+                    }
+                    continue;
+                }
+                if (type == QUIC_FRAME_STOP_SENDING) {
+                    for (int i = 0; i < 2; i++) {
+                        long[] vp = quicReadVarint(payload, pos);
+                        if (vp == null) return;
+                        pos += (int) vp[1];
+                    }
+                    continue;
+                }
+                if (type == QUIC_FRAME_NEW_TOKEN) {
+                    long[] lp = quicReadVarint(payload, pos);
+                    if (lp == null) return;
+                    int length = (int) lp[0];
+                    pos += (int) lp[1];
+                    if (payload.length - pos < length) return;
+                    peerToken = java.util.Arrays.copyOfRange(payload, pos, pos + length);
+                    pos += length;
+                    continue;
+                }
+                if (type == QUIC_FRAME_TRANSPORT_CLOSE || type == QUIC_FRAME_APPLICATION_CLOSE) {
+                    long[] cp = quicReadVarint(payload, pos);
+                    if (cp == null) return;
+                    long code = cp[0];
+                    pos += (int) cp[1];
+                    if (type == QUIC_FRAME_TRANSPORT_CLOSE) {
+                        long[] fp = quicReadVarint(payload, pos);
+                        if (fp == null) return;
+                        pos += (int) fp[1];
+                    }
+                    String reason = pos < payload.length ? new String(payload, pos, payload.length - pos, StandardCharsets.UTF_8) : "";
+                    _fail("peer closed code=" + code + " reason=" + reason);
+                    return;
+                }
+                if (type == QUIC_FRAME_DATAGRAM || type == QUIC_FRAME_DATAGRAM_LEN) {
+                    int length = payload.length - pos;
+                    if (type == QUIC_FRAME_DATAGRAM_LEN) {
+                        long[] lp = quicReadVarint(payload, pos);
+                        if (lp == null) return;
+                        length = (int) lp[0];
+                        pos += (int) lp[1];
+                    }
+                    if (payload.length - pos < length) return;
+                    pos += length;
+                    continue;
+                }
+                _fail("unhandled QUIC frame type 0x" + Integer.toHexString(type));
+                return;
+            }
+        }
+
+        private Object[] readAckRanges(byte[] payload, int pos) {
+            java.util.List<QuicRange> out = new ArrayList<>();
+            long[] p1 = quicReadVarint(payload, pos);
+            if (p1 == null) return new Object[]{out, Long.valueOf(0), Integer.valueOf(pos)};
+            long largest = p1[0];
+            pos += (int) p1[1];
+            long[] p2 = quicReadVarint(payload, pos);
+            if (p2 == null) return new Object[]{out, Long.valueOf(0), Integer.valueOf(pos)};
+            long ackDelay = p2[0];
+            pos += (int) p2[1];
+            long[] p3 = quicReadVarint(payload, pos);
+            if (p3 == null) return new Object[]{out, Long.valueOf(0), Integer.valueOf(pos)};
+            long rangeCount = p3[0];
+            pos += (int) p3[1];
+            long[] p4 = quicReadVarint(payload, pos);
+            if (p4 == null) return new Object[]{out, Long.valueOf(0), Integer.valueOf(pos)};
+            long first = p4[0];
+            pos += (int) p4[1];
+            out.add(new QuicRange(largest - first, first + 1));
+            long smallest = largest - first;
+            for (int i = 0; i < rangeCount; i++) {
+                long[] g = quicReadVarint(payload, pos);
+                if (g == null) break;
+                long gap = g[0];
+                pos += (int) g[1];
+                long[] l = quicReadVarint(payload, pos);
+                if (l == null) break;
+                long length = l[0];
+                pos += (int) l[1];
+                long end = smallest - gap - 2;
+                out.add(new QuicRange(end - length, length + 1));
+                smallest = end - length;
+            }
+            return new Object[]{out, Long.valueOf(ackDelay), Integer.valueOf(pos)};
+        }
+
+        private void deliverStream(long streamId, long offset, byte[] bytes, boolean fin) {
+            QuicStream stream = streams.get(Long.valueOf(streamId));
+            if (stream == null) {
+                stream = new QuicStream(this, streamId, (streamId & 1) == 1 ? "remote" : "local");
+                streams.put(Long.valueOf(streamId), stream);
+                onStream.accept(stream);
+            }
+            byte[] fresh = stream.receiver.accept(offset, bytes);
+            if (fresh.length > 0) {
+                byte[] old = stream.recv;
+                stream.recv = new byte[old.length + fresh.length];
+                System.arraycopy(old, 0, stream.recv, 0, old.length);
+                System.arraycopy(fresh, 0, stream.recv, old.length, fresh.length);
+                consumedTotal += fresh.length;
+                if (localMaxData - consumedTotal < receiveWindow / 2) {
+                    localMaxData = consumedTotal + receiveWindow;
+                    creditMaxData = true;
+                }
+                if (stream.localLimit - stream.recv.length < receiveWindow / 2) {
+                    stream.localLimit = stream.recv.length + receiveWindow;
+                    if (!creditReady.contains(stream)) creditReady.add(stream);
+                }
+                onStreamData.accept(stream, fresh);
+                _tick();
+            }
+            if (fin && !stream.ended && stream.receiver.contiguous == stream.recv.length) {
+                stream.ended = true;
+                onStreamEnd.accept(stream);
+            }
+        }
+
+        private void consumeTls(int epoch, byte[] payload) {
+            if (epoch == QUIC_EPOCH_APPLICATION) return;
+            if (epoch == QUIC_EPOCH_INITIAL && tls.state.equals("awaiting-server-hello")) {
+                serverHello = concatBytes(serverHello, payload);
+                byte[] message;
+                try {
+                    message = tls.serverHelloComplete(serverHello);
+                    if (message == null) return;
+                    serverHello = new byte[0];
+                    Object[] ks = tls.handleServerHello(message);
+                    keys[QUIC_EPOCH_HANDSHAKE] = new QuicKeys[]{(QuicKeys) ks[0], (QuicKeys) ks[1]};
+                } catch (Exception e) {
+                    _fail("server hello: " + e.getMessage());
+                    return;
+                }
+                logDebug("quic server hello received, handshake keys installed");
+                return;
+            }
+            // RFC 9001: ServerHello 之后的 flight 应为 Handshake epoch; 但边缘实机行为
+            // 是把整个 flight 继续用 Initial epoch 发送 — 两处来源统一汇入同一条 TLS 流
+            handshakeBytes = concatBytes(handshakeBytes, payload);
+            pumpHandshakeMessages();
+        }
+
+        private void pumpHandshakeMessages() {
+            while (handshakeBytes.length >= 4) {
+                int total = 4 + intFrom3Bytes(handshakeBytes, 1);
+                if (handshakeBytes.length < total) return;
+                byte[] message = java.util.Arrays.copyOfRange(handshakeBytes, 0, total);
+                handshakeBytes = java.util.Arrays.copyOfRange(handshakeBytes, total, handshakeBytes.length);
+                Object[] result;
+                try {
+                    result = tls.handleHandshakeMessage(message);
+                } catch (Exception e) {
+                    _fail("handshake message: " + e.getMessage());
+                    return;
+                }
+                if (tls.remoteParameters != null && remoteParameters == null) {
+                    remoteParameters = tls.remoteParameters;
+                    peerMaxData = remoteParameters[QUIC_PARAM_INITIAL_MAX_DATA];
+                    peerStreamRemote = remoteParameters[QUIC_PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE];
+                    peerStreamLocal = remoteParameters[QUIC_PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL];
+                    long mad = remoteParameters[QUIC_PARAM_MAX_ACK_DELAY];
+                    peerMaxAckDelay = Math.min(mad == 0 ? 25 : mad, 100);
+                }
+                if (result != null) {
+                    if (verifyCertificate) {
+                        String verifyError = verifyEdgeQuicCertificate(tls.leafCert);
+                        if (verifyError != null) {
+                            _fail("edge certificate verification failed: " + verifyError);
+                            return;
+                        }
+                    }
+                    keys[QUIC_EPOCH_APPLICATION] = new QuicKeys[]{(QuicKeys) result[2], (QuicKeys) result[3]};
+                    appRecvGens.clear();
+                    appRecvGens.add(new Object[]{result[3], Integer.valueOf(0)});
+                    appSendKeys[0] = (QuicKeys) result[2];
+                    cryptoSend[QUIC_EPOCH_HANDSHAKE].append((byte[]) result[1], false);
+                    handshakeComplete = true;
+                    if (!((Boolean) result[0]).booleanValue()) logWarning("server Finished verify_data mismatch");
+                    logDebug("quic handshake complete alpn=" + (tls.negotiatedAlpn == null ? "?" : tls.negotiatedAlpn));
+                    handshakeEvent.countDown();
+                    return;
+                }
+            }
+        }
+
+        private void _fail(String message) {
+            if (closed != null) return;
+            logDebug("quic closed: " + message);
+            _finish(message);
+        }
+
+        private void _finish(String err) {
+            if (closed != null) return;
+            closed = err == null ? "closed" : err;
+            if (sock != null) {
+                try { sock.close(); } catch (Exception ignored) {}
+                sock = null;
+            }
+            if (!handshakeComplete) {
+                handshakeEvent.countDown();
+            } else {
+                onClose.accept(err);
+            }
+        }
+    }
+
+    private static Object connectEdgeQuic(Object logger, long idleTimeoutMs, boolean verifyCertificate) throws Exception {
+        java.util.List<String> candidates = new ArrayList<>();
+        for (String h : EDGE_HOSTS) candidates.add(h);
+        java.util.Collections.shuffle(candidates);
+        String lastError = null;
+        for (String host : candidates) {
+            QuicConnection connection = new QuicConnection(host, EDGE_PORT, logger,
+                    QUIC_SERVER_NAME, QUIC_ALPN, idleTimeoutMs > 0 ? idleTimeoutMs : 30000, verifyCertificate);
+            try {
+                connection.connect(20000);
+                try { logger.getClass().getMethod("info", String.class).invoke(logger, "connected to " + host + ":" + EDGE_PORT + " over QUIC"); } catch (Exception ignored) {}
+                return connection;
+            } catch (Exception e) {
+                lastError = e.getMessage();
+                try { logger.getClass().getMethod("warning", String.class).invoke(logger, "edge " + host + " failed: " + e.getMessage()); } catch (Exception ignored) {}
+                try { connection.close("edge connect failed"); } catch (Exception ignored) {}
+            }
+        }
+        throw new java.io.IOException("all Cloudflare edges failed: " + lastError);
+    }
+
+    // ==================== 🌟 Argo 临时隧道管理器 (与 js/agent.js 语义一致) ====================
+    // ==================== QUIC 隧道数据面 (对齐 py/js QuicSession) ====================
+    // 控制流注册语义与 h2 ControlStream 一致 (bootstrap → register → Return 应答);
+    // 边缘发起双向流 (id&3==1) 携带 7B 前导 + ConnectRequest, HTTP 经 proxyToOrigin 代理,
+    // websocket 类型 101 状态经 ConnectResponse metadata 字面转发 (实机取证), 裸字节双向转发。
+    private static final int QUIC_CONNECTION_TYPE_HTTP = 0;
+    private static final int QUIC_CONNECTION_TYPE_WEBSOCKET = 1;
+    private static final int QUIC_CONNECTION_TYPE_TCP = 2;
+
+    private static long[] capnpWords(byte[] data) {
+        long[] words = new long[data.length / 8];
+        for (int i = 0; i < words.length; i++) {
+            long w = 0;
+            for (int j = 0; j < 8; j++) {
+                w |= (data[i * 8 + j] & 0xFFL) << (j * 8);
+            }
+            words[i] = w;
+        }
+        return words;
+    }
+
+    // composite struct list (list type 7) of two Text fields — ConnectRequest.metadata (key, value)
+    private static List<String[]> capnpStructList(long[] words, int pointerWord) {
+        if (pointerWord >= words.length) return null;
+        long pointer = words[pointerWord];
+        if ((pointer & 3L) != 1L || ((pointer >>> 32) & 7L) != 7L) return null;
+        long offset = (pointer >>> 2) & 0x3FFFFFFFL;
+        if ((offset & 0x20000000L) != 0) offset -= 0x40000000L;
+        int target = (int) (pointerWord + 1 + offset);
+        long elementWords = pointer >>> 35;
+        if (target < 0 || target >= words.length) return null;
+        long tag = words[target];
+        if ((tag & 3L) != 0L) return null;
+        int dataWords = (int) ((tag >>> 32) & 0xFFFFL);
+        int pointerWords = (int) ((tag >>> 48) & 0xFFFFL);
+        int count = (int) ((tag >>> 2) & 0x3FFFFFFFL);
+        int stride = dataWords + pointerWords;
+        if (pointerWords < 2 || stride == 0 || (long) stride * count != elementWords) return null;
+        if (target + 1 + stride * count > words.length) return null;
+        List<String[]> elements = new ArrayList<>();
+        for (int index = 0; index < count; index++) {
+            int base = target + 1 + index * stride;
+            elements.add(new String[]{capnpText(words, base + dataWords), capnpText(words, base + dataWords + 1)});
+        }
+        return elements;
+    }
+
+    private static QuicConnectRequest capnpConnectRequest(byte[] data) {
+        long[] words = capnpWords(data);
+        if (words.length == 0) throw new IllegalStateException("empty Cap'n Proto ConnectRequest");
+        int[] struct = capnpStruct(words, 0);
+        int target = struct[0], dataWords = struct[1], pointerWords = struct[2];
+        if (dataWords < 1 || pointerWords < 2) throw new IllegalStateException("unexpected ConnectRequest layout");
+        QuicConnectRequest out = new QuicConnectRequest();
+        out.dest = capnpText(words, target + dataWords);
+        out.type = (int) (words[target] & 0xFFFFL);
+        List<String[]> metadata = capnpStructList(words, target + dataWords + 1);
+        out.metadata = metadata != null ? metadata : new ArrayList<>();
+        return out;
+    }
+
+    // ConnectResponse: errorText 非空表示该流被拒绝; metadata 携带 (HttpStatus, HttpHeader:name)
+    // 响应头, 之后同流继续写原始响应体 (websocket 类型随后进入裸字节双向转发)。
+    private static byte[] capnpConnectResponse(String errorText, List<String[]> metadata) {
+        CapnpBuilder msg = new CapnpBuilder();
+        int root = msg.alloc(1), body = msg.alloc(2);
+        msg.structPtr(root, body, 0, 2);
+        msg.writeBytes(body, (errorText == null ? "" : errorText).getBytes(StandardCharsets.UTF_8), true);
+        msg.writeStructList(body + 1, metadata);
+        return msg.finish();
+    }
+
+    private static final class QuicConnectRequest {
+        String dest;
+        int type;
+        List<String[]> metadata = new ArrayList<>();
+    }
+
+    private static final class QuicRequest {
+        int type;
+        String method = "GET";
+        String host = "";
+        String path = "/";
+        List<String[]> headers = new ArrayList<>();
+        Long contentLength = null;
+        boolean bodyless;
+    }
+
+    private static QuicRequest buildQuicRequest(QuicConnectRequest connect) {
+        QuicRequest out = new QuicRequest();
+        out.type = connect.type;
+        List<String[]> headers = new ArrayList<>();
+        Map<String, String> metadata = new LinkedHashMap<>();
+        for (String[] pair : connect.metadata) {
+            if (pair[0] != null && pair[0].contains(":")) {
+                String[] parts = pair[0].split(":");
+                if (parts.length != 2) throw new IllegalStateException("header Key: " + pair[0] + " malformed");
+                headers.add(new String[]{parts[1], pair[1]});
+            } else {
+                metadata.put(pair[0], pair[1]);
+            }
+        }
+        String requestPath = connect.dest;
+        try {
+            java.net.URI parsed = java.net.URI.create(connect.dest);
+            requestPath = parsed.getRawPath() == null || parsed.getRawPath().isEmpty() ? "/" : parsed.getRawPath();
+            if (parsed.getRawQuery() != null && !parsed.getRawQuery().isEmpty()) {
+                requestPath += "?" + parsed.getRawQuery();
+            }
+        } catch (Exception ignored) {
+        }
+        String method = metadata.get(QUIC_META_METHOD);
+        out.method = method != null && !method.isEmpty() ? method : "GET";
+        String host = metadata.get(QUIC_META_HOST);
+        out.host = host != null ? host : "";
+        out.path = requestPath.startsWith("/") ? requestPath : "/" + requestPath;
+        out.headers = headers;
+        boolean chunked = false;
+        for (String[] pair : headers) {
+            String lower = pair[0].toLowerCase(Locale.ROOT);
+            if ("content-length".equals(lower) && out.contentLength == null && pair[1].matches("\\d+")) {
+                out.contentLength = Long.parseLong(pair[1]);
+            } else if ("transfer-encoding".equals(lower) && pair[1].toLowerCase(Locale.ROOT).contains("chunked")) {
+                chunked = true;
+            }
+        }
+        out.bodyless = !chunked && out.contentLength == null;
+        return out;
+    }
+
+    private static final class QuicRequestState {
+        final QuicStream stream;
+        final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        QuicRequest request = null;
+        QuicWebsocketRelay relay = null;
+        boolean websocket = false;
+        boolean ended = false;
+        boolean served = false;
+        boolean failed = false;
+
+        QuicRequestState(QuicStream stream) {
+            this.stream = stream;
+        }
+    }
+
+    private final class QuicArgoSession {
+        final QuicConnection conn;
+        final String origin;
+        final String accountTag;
+        final byte[] tunnelSecret;
+        final byte[] tunnelId;
+        final int connIndex;
+        QuicControlStream control = null;
+        final Map<Long, QuicRequestState> requests = new ConcurrentHashMap<>();
+        final java.util.Set<QuicWebsocketRelay> relays = ConcurrentHashMap.newKeySet();
+        volatile boolean stopped = false;
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        volatile String error = null;
+
+        QuicArgoSession(QuicConnection conn, String origin, String accountTag, byte[] tunnelSecret, byte[] tunnelId,
+                        int connIndex) {
+            this.conn = conn;
+            this.origin = origin;
+            this.accountTag = accountTag;
+            this.tunnelSecret = tunnelSecret;
+            this.tunnelId = tunnelId;
+            this.connIndex = connIndex;
+            conn.onStream = this::acceptStream;
+            conn.onStreamData = this::receiveStream;
+            conn.onStreamEnd = this::endStream;
+            conn.onClose = this::stop;
+        }
+
+        // 边缘约定首个客户端发起流为控制面; 阻塞直至连接关闭 (关闭异常向上抛)
+        void run() throws Exception {
+            QuicStream stream = conn.openStream();
+            control = new QuicControlStream(conn, stream.id);
+            control.start(accountTag, tunnelSecret, tunnelId, connIndex);
+            done.await();
+            if (error != null) throw new java.io.IOException(error);
+        }
+
+        void stop(String err) {
+            if (stopped) return;
+            stopped = true;
+            requests.clear();
+            for (QuicWebsocketRelay relay : relays.toArray(new QuicWebsocketRelay[0])) {
+                relay.stop();
+            }
+            relays.clear();
+            error = err;
+            done.countDown();
+        }
+
+        void acceptStream(QuicStream stream) {
+            // 边缘发起的双向流承载请求 (id&3==1); 偶数 id 是我方发起
+            if ((stream.id & 3L) != 1L) return;
+            requests.put(Long.valueOf(stream.id), new QuicRequestState(stream));
+        }
+
+        void receiveStream(QuicStream stream, byte[] data) {
+            if (control != null && stream.id == control.streamId) {
+                control.feed(data);
+                return;
+            }
+            QuicRequestState state = requests.get(Long.valueOf(stream.id));
+            if (state == null || state.failed) return;
+            if (state.request == null) {
+                state.buffer.write(data, 0, data.length);
+                parseRequest(state);
+            } else if (data.length > 0) {
+                if (state.websocket && state.relay != null) {
+                    state.relay.feed(data);
+                } else {
+                    state.body.write(data, 0, data.length);
+                }
+            }
+            maybeServe(state);
+        }
+
+        void endStream(QuicStream stream) {
+            if (control != null && stream.id == control.streamId) {
+                control.finished = true;
+                return;
+            }
+            QuicRequestState state = requests.get(Long.valueOf(stream.id));
+            if (state == null) return;
+            state.ended = true;
+            if (state.websocket && state.relay != null) {
+                state.relay.feedEnd();
+                return;
+            }
+            if (state.request != null) maybeServe(state);
+            else requests.remove(Long.valueOf(stream.id));
+        }
+
+        void parseRequest(QuicRequestState state) {
+            byte[] buffer = state.buffer.toByteArray();
+            if (buffer.length < QUIC_DATA_STREAM_PREAMBLE.length) return;
+            for (int i = 0; i < QUIC_DATA_STREAM_PREAMBLE.length; i++) {
+                if (buffer[i] != QUIC_DATA_STREAM_PREAMBLE[i]) {
+                    logWarn("[TRACE-ARGO] ⚠️ QUIC 流 " + state.stream.id + " 不是 v1 tunnel data stream");
+                    state.failed = true;
+                    return;
+                }
+            }
+            if (buffer[6] != '0' || buffer[7] != '1') {
+                logWarn("[TRACE-ARGO] ⚠️ QUIC 流 " + state.stream.id + " 使用隧道协议版本 "
+                        + new String(buffer, 6, 2, StandardCharsets.US_ASCII));
+                state.failed = true;
+                return;
+            }
+            CapnpMessagesResult parsed = capnpMessages(
+                    Arrays.copyOfRange(buffer, QUIC_DATA_STREAM_PREAMBLE.length, buffer.length));
+            if (parsed.messages.isEmpty()) return;
+            QuicConnectRequest connect;
+            try {
+                connect = capnpConnectRequest(parsed.messages.get(0));
+            } catch (Exception exc) {
+                logWarn("[TRACE-ARGO] ⚠️ QUIC 流 " + state.stream.id + " ConnectRequest 不可解析: " + exc.getMessage());
+                state.failed = true;
+                return;
+            }
+            state.buffer.reset();
+            state.body.write(parsed.rest, 0, parsed.rest.length);
+            try {
+                state.request = buildQuicRequest(connect);
+                state.websocket = state.request.type == QUIC_CONNECTION_TYPE_WEBSOCKET;
+            } catch (Exception exc) {
+                logWarn("[TRACE-ARGO] ⚠️ QUIC 流 " + state.stream.id + ": " + exc.getMessage());
+                state.failed = true;
+                respond(state, String.valueOf(exc.getMessage()), 502);
+            }
+        }
+
+        void maybeServe(QuicRequestState state) {
+            if (state.served || state.request == null || state.failed || !quicRequestComplete(state)) return;
+            state.served = true;
+            serveRequest(state);
+        }
+
+        boolean quicRequestComplete(QuicRequestState state) {
+            QuicRequest request = state.request;
+            if (request.bodyless) return true;
+            if (state.ended) return true;
+            return request.contentLength != null && state.body.size() >= request.contentLength;
+        }
+
+        void serveRequest(QuicRequestState state) {
+            QuicRequest request = state.request;
+            if (request.type == QUIC_CONNECTION_TYPE_WEBSOCKET) {
+                serveWebsocket(state);
+                return;
+            }
+            if (request.type != QUIC_CONNECTION_TYPE_HTTP) {
+                Thread t = new Thread(() -> respond(state,
+                        "tunnel connection type " + request.type + " is not proxied over QUIC yet", 502));
+                t.setDaemon(true);
+                t.start();
+                return;
+            }
+            // 与 h2 路径一致: 代理在独立线程执行, 不阻塞读循环 (ACK/重传照常推进)
+            Thread t = new Thread(() -> proxyHttp(state), "argo-quic-" + state.stream.id);
+            t.setDaemon(true);
+            t.start();
+        }
+
+        void proxyHttp(QuicRequestState state) {
+            QuicStream stream = state.stream;
+            QuicRequest request = state.request;
+            try {
+                HttpProxyResponse response = proxyToOrigin(origin, request.method, request.path, request.headers,
+                        state.body.toByteArray());
+                List<String[]> metadata = new ArrayList<>();
+                metadata.add(new String[]{QUIC_META_STATUS,
+                        String.valueOf(response.status == 101 ? 200 : response.status)});
+                boolean hasContentType = false;
+                for (String[] pair : response.headers) {
+                    String lower = pair[0].toLowerCase(Locale.ROOT);
+                    if ("transfer-encoding".equals(lower)) continue;
+                    if ("content-type".equals(lower)) hasContentType = true;
+                    metadata.add(new String[]{QUIC_META_HEADER + ":" + pair[0], pair[1]});
+                }
+                if (!hasContentType) {
+                    String inferred = inferContentType(request.path);
+                    if (!inferred.isEmpty()) {
+                        metadata.add(new String[]{QUIC_META_HEADER + ":Content-Type", inferred});
+                    }
+                }
+                writeResponse(stream, "", metadata, false);
+                InputStream in = response.body;
+                byte[] chunk = new byte[65536];
+                int n;
+                while ((n = in.read(chunk)) != -1) {
+                    stream.write(Arrays.copyOf(chunk, n), false);
+                }
+                stream.write(new byte[0], true);
+            } catch (Exception exc) {
+                logWarn("[TRACE-ARGO] ⚠️ QUIC 流 " + stream.id + " 代理失败: " + exc.getMessage());
+                respond(state, String.valueOf(exc.getMessage()), 502);
+            } finally {
+                if (!state.websocket) requests.remove(Long.valueOf(stream.id));
+            }
+        }
+
+        void serveWebsocket(QuicRequestState state) {
+            QuicWebsocketRelay relay = new QuicWebsocketRelay(this, state);
+            state.relay = relay;
+            relays.add(relay);
+            Thread t = new Thread(relay::run, "argo-quic-ws-" + state.stream.id);
+            t.setDaemon(true);
+            t.start();
+        }
+
+        void respond(QuicRequestState state, String errorText, int status) {
+            List<String[]> metadata = new ArrayList<>();
+            metadata.add(new String[]{QUIC_META_STATUS, String.valueOf(status)});
+            writeResponse(state.stream, errorText, metadata, true);
+        }
+
+        void writeResponse(QuicStream stream, String errorText, List<String[]> metadata, boolean endStream) {
+            if (stopped || stream.send.fin) return;
+            stream.write(concatBytes(QUIC_DATA_STREAM_PREAMBLE, capnpConnectResponse(errorText, metadata)), endStream);
+        }
+
+        // QUIC 控制流: 注册语义与 h2 ControlStream.feed 逐字对齐 (bootstrap 应答由
+        // capnpReturnResult 抛出、按忽略计数), registered/registrationFailed 供守护线程判定
+        private final class QuicControlStream {
+            final QuicConnection connection;
+            final long streamId;
+            final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            volatile boolean finished = false;
+
+            QuicControlStream(QuicConnection connection, long streamId) {
+                this.connection = connection;
+                this.streamId = streamId;
+            }
+
+            void start(String accountTag, byte[] secret, byte[] tunnelId, int connIndex) {
+                connection.sendData(streamId, capnpBootstrap(0), false);
+                connection.sendData(streamId, capnpRegister(1, 0, accountTag, secret, tunnelId, connIndex), false);
+            }
+
+            void feed(byte[] payload) {
+                buffer.write(payload, 0, payload.length);
+                CapnpMessagesResult parsed = capnpMessages(buffer.toByteArray());
+                byte[] rest = parsed.rest;
+                buffer.reset();
+                buffer.write(rest, 0, rest.length);
+                for (byte[] message : parsed.messages) {
+                try {
+                    CapnpReturnResult result = capnpReturnResult(message);
+                    if (!result.ok && "bootstrap".equals(result.error)) {
+                        // bootstrap 应答 (Payload.content = capability): 非注册结果, 静默跳过
+                        // (py/js 同语义) — 误判为注册失败会停掉连接, 永远等不到 register 应答
+                        continue;
+                    }
+                    if (result.ok) {
+                        log("[TRACE-ARGO] ✅ 隧道连接已在边缘注册: "
+                                + (result.location != null ? result.location : "unknown"));
+                        connection.registered = true;
+                        } else {
+                            logWarn("[TRACE-ARGO] ⚠️ 隧道注册失败: "
+                                    + (result.error != null ? result.error : "unknown error"));
+                            // 🛡️ 注册失败: 结束本轮连接, 由守护线程计数, 连续失败达阈值后自动重新注册换新域名
+                            connection.registrationFailed = true;
+                            connection.setStopped(true);
+                        }
+                    } catch (Exception e) {
+                        log("[TRACE-ARGO] 忽略控制 RPC 消息: " + e.getMessage());
+                    }
+                }
+            }
+        }
+    }
+
+    // QUIC websocket 中继: ConnectRequest(type=1) 的响应头经 ConnectResponse metadata 交付
+    // (状态字面转发 101, 实机确认; 响应体/WS 帧走裸字节双向转发)
+    private final class QuicWebsocketRelay {
+        final QuicArgoSession session;
+        final QuicRequestState state;
+        final java.util.concurrent.LinkedBlockingQueue<byte[]> queue = new java.util.concurrent.LinkedBlockingQueue<>();
+        volatile boolean stopped = false;
+        java.net.Socket sock = null;
+
+        QuicWebsocketRelay(QuicArgoSession session, QuicRequestState state) {
+            this.session = session;
+            this.state = state;
+        }
+
+        void feed(byte[] payload) {
+            if (payload.length > 0) queue.offer(payload);
+        }
+
+        void feedEnd() {
+            queue.offer(new byte[0]);   // 边缘侧 FIN
+        }
+
+        void stop() {
+            if (stopped) return;
+            stopped = true;
+            queue.offer(new byte[0]);
+            if (sock != null) {
+                try {
+                    sock.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        void run() {
+            Thread writer = null;
+            try {
+                sock = openOriginSocket(session.origin);
+                sendHandshake();
+                Http1Response response = readHttp1Response(sock);
+                if (response.status != 101) {
+                    List<String[]> meta = new ArrayList<>();
+                    meta.add(new String[]{QUIC_META_STATUS, String.valueOf(response.status)});
+                    session.writeResponse(state.stream, "origin websocket upgrade rejected: " + response.status,
+                            meta, true);
+                    return;
+                }
+                // websocket 类型: 上报真实 101 (边缘把 metadata 状态字面转发给 WS 客户端)
+                List<String[]> metadata = new ArrayList<>();
+                metadata.add(new String[]{QUIC_META_STATUS, String.valueOf(response.status)});
+                for (String[] pair : response.headers) {
+                    String lower = pair[0].toLowerCase(Locale.ROOT);
+                    if ("transfer-encoding".equals(lower) || "content-length".equals(lower)) continue;
+                    if (lower.startsWith("cf-int-") || lower.startsWith("cf-cloudflared-")
+                            || lower.startsWith("cf-proxy-")) continue;
+                    metadata.add(new String[]{QUIC_META_HEADER + ":" + pair[0], pair[1]});
+                }
+                session.writeResponse(state.stream, "", metadata, false);
+                writer = new Thread(this::writeToOrigin, "argo-quic-ws-w-" + state.stream.id);
+                writer.setDaemon(true);
+                writer.start();
+                pumpOrigin();
+            } catch (Exception exc) {
+                logWarn("[TRACE-ARGO] ⚠️ QUIC websocket 流 " + state.stream.id + " 失败: " + exc.getMessage());
+                session.respond(state, String.valueOf(exc.getMessage()), 502);
+            } finally {
+                stop();
+                if (writer != null) {
+                    try {
+                        writer.join(1000);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            }
+        }
+
+        // origin → 边缘流 (裸字节)
+        private void pumpOrigin() throws java.io.IOException {
+            InputStream in = sock.getInputStream();
+            byte[] chunk = new byte[65536];
+            int n;
+            while (!stopped && (n = in.read(chunk)) != -1) {
+                state.stream.write(Arrays.copyOf(chunk, n), false);
+            }
+            if (!stopped) state.stream.write(new byte[0], true);
+        }
+
+        // 边缘流 → origin (队列消费; EOF = 边缘 FIN → 关 origin 写端)
+        private void writeToOrigin() {
+            try {
+                OutputStream out = sock.getOutputStream();
+                while (!stopped) {
+                    byte[] payload = queue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    if (payload == null) continue;
+                    if (payload.length == 0) {
+                        try {
+                            sock.shutdownOutput();
+                        } catch (Exception ignored) {
+                        }
+                        return;
+                    }
+                    out.write(payload);
+                    out.flush();
+                }
+            } catch (Exception ignored) {
+                stopped = true;
+            }
+        }
+
+        private void sendHandshake() throws java.io.IOException {
+            java.net.URI parsed = java.net.URI.create(session.origin);
+            String target = state.request.path.startsWith("/") ? state.request.path : "/" + state.request.path;
+            StringBuilder sb = new StringBuilder("GET ").append(target).append(" HTTP/1.1\r\n");
+            boolean hasKey = false;
+            boolean hasVersion = false;
+            boolean hasOrigin = false;
+            for (String[] pair : state.request.headers) {
+                String lower = pair[0].toLowerCase(Locale.ROOT);
+                if ("host".equals(lower) || "connection".equals(lower) || "upgrade".equals(lower)
+                        || "content-length".equals(lower) || "transfer-encoding".equals(lower)) {
+                    continue;
+                }
+                if ("sec-websocket-key".equals(lower)) {
+                    hasKey = true;
+                } else if ("sec-websocket-version".equals(lower)) {
+                    hasVersion = true;
+                } else if ("origin".equals(lower)) {
+                    hasOrigin = true;
+                }
+                sb.append(pair[0]).append(": ").append(pair[1]).append("\r\n");
+            }
+            sb.append("Host: ").append(parsed.getHost());
+            if (parsed.getPort() > 0) {
+                sb.append(":").append(parsed.getPort());
+            }
+            sb.append("\r\n");
+            if (!hasOrigin && !state.request.host.isEmpty()) {
+                sb.append("Origin: https://").append(state.request.host).append("\r\n");
+            }
+            if (!hasKey) {
+                byte[] key = new byte[16];
+                new SecureRandom().nextBytes(key);
+                sb.append("Sec-WebSocket-Key: ").append(Base64.getEncoder().encodeToString(key)).append("\r\n");
+            }
+            if (!hasVersion) {
+                sb.append("Sec-WebSocket-Version: 13\r\n");
+            }
+            sb.append("Connection: Upgrade\r\n");
+            sb.append("Upgrade: websocket\r\n");
+            sb.append("\r\n");
+            sock.getOutputStream().write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
+            sock.getOutputStream().flush();
+        }
+    }
     // ==================== 🌟 Argo 临时隧道管理器 (与 js/agent.js 语义一致) ====================
     // Java 11 下非静态内部类不允许声明 static 嵌套类型, 因此改为静态嵌套类并显式持有外部实例
     private static final class ArgoTunnelManager {
@@ -9687,14 +12396,23 @@ public class kisama {
         private final Map<Integer, List<TunnelEntry>> tunnels = new ConcurrentHashMap<>();
         // 🛡️ 守护重建换新域名时的回调 (oldDomain, newDomain); KMODE 接线后自动再上报/重写域名文件
         volatile java.util.function.BiConsumer<String, String> onDomainChange = null;
+        // 🧪 测试注入缝 (生产恒为 null → requestQuickTunnel), 对齐 py/js 的 _requester: 供离线自检 mock 注册请求
+        volatile java.util.function.Supplier<QuickTunnelInfo> requesterOverride = null;
+
+        // 注册请求统一入口: create / reregister 共用 (两处调用方均已 catch Exception)
+        private QuickTunnelInfo registerTunnel() throws Exception {
+            java.util.function.Supplier<QuickTunnelInfo> override = requesterOverride;
+            return override != null ? override.get() : requestQuickTunnel(QUICK_SERVICE);
+        }
 
         TunnelEntry create(int port, boolean duplicate) throws TunnelException {
-            return create(port, duplicate, "api", false, null, null);
+            return create(port, duplicate, false, "api", false, null, null);
         }
 
         // 0.6.8: source 隧道来源 (kmode|api|restore); shz=true 或 shzName/shzKey 任一非空即创建后绑定
         // shz.al 上报 (docs/API.MD 十); 校验失败 400 / 端口已有绑定 409 均在注册前拦截, 不产生孤儿隧道
-        TunnelEntry create(int port, boolean duplicate, String source,
+        // 🚦 quic=true 该隧道云边长连接走 QUIC (UDP/7844, 0.7.1 起 java11 移植激活; 注册协议与传输无关)
+        TunnelEntry create(int port, boolean duplicate, boolean quic, String source,
                            boolean shz, String shzName, String shzKey) throws TunnelException {
             boolean wantBind = shz || shzName != null || shzKey != null;
             if (wantBind) {
@@ -9720,31 +12438,61 @@ public class kisama {
                             "tunnel already exists on port " + port + ", set duplicate=true to force creation");
                 }
             }
-            QuickTunnelInfo info;
+            QuickTunnelInfo info = null;
+            Exception registerError = null;
             try {
-                info = requestQuickTunnel(QUICK_SERVICE);
+                info = registerTunnel();
             } catch (Exception e) {
-                throw new TunnelException(500, port, "failed to create tunnel: " + e.getMessage());
+                if (!"kmode".equals(source)) {
+                    throw new TunnelException(500, port, "failed to create tunnel: " + e.getMessage());
+                }
+                // 🛡️ KMODE 启动注册失败也纳入守护 (2026-12-05): 不抛出, 以"尚无凭据"条目进入同一条守护循环,
+                // 由既有的重新注册路径按同一指数退避重试 (不设终态); 注册成功后经 onDomainChange(oldDomain=null,
+                // newDomain) 交付域名 (KMODE=1 重写域名文件 / KMODE=2 重报)。仅 kmode 来源: /api/argo 创建保持
+                // 同步失败语义 (不产生"无域名的已创建条目")。注册成功前 tunnelDomain 为 null (不出现在 GET /api/argo),
+                // 重试过程只在日志可见。
+                registerError = e;
             }
-            String tunnelDomain = info.hostname.startsWith("https://") ? info.hostname : "https://" + info.hostname;
-            TunnelEntry entry = new TunnelEntry(tunnelDomain, port,
-                    java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString());
+            final boolean registered = info != null;
+            final QuickTunnelInfo credentials = info;
+            String tunnelDomain = registered
+                    ? (info.hostname.startsWith("https://") ? info.hostname : "https://" + info.hostname) : null;
+            TunnelEntry entry = new TunnelEntry(tunnelDomain, port, registered
+                    ? java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString() : null);
+            entry.transport = quic ? "quic" : "h2";
             entry.source = source;
-            entry.runThread = new Thread(() -> runLoop(entry, info.accountTag, info.secret, info.tunnelId),
+            if (!registered) {
+                // 待注册: 已失败一轮, 守护循环先按退避等待再试
+                entry.status = "failed";
+                entry.consecutiveFailures = 1;
+                entry.lastError = argoTruncateError(registerError.getMessage() != null
+                        ? registerError.getMessage() : registerError.getClass().getSimpleName());
+                entry.lastErrorAt = argoNowIso();
+            }
+            entry.runThread = new Thread(() -> runLoop(entry,
+                            registered ? credentials.accountTag : null,
+                            registered ? credentials.secret : null,
+                            registered ? credentials.tunnelId : null),
                     "argo-tunnel-" + port);
             entry.runThread.setDaemon(true);
             entry.runThread.start();
             synchronized (tunnels) {
                 tunnels.computeIfAbsent(port, k -> new ArrayList<>()).add(entry);
             }
-            if (wantBind) {
+            // 待注册条目 (尚无域名) 不绑定: 防御性拦截 —— 现有调用方里 kmode 来源不申请绑定, 此处仅防后续误用
+            if (wantBind && registered) {
                 String finalName = shzName != null ? shzName : agent.argoBindName(port);
                 String finalKey = shzKey != null ? shzKey : argoBindKey(finalName);
                 applyBind(entry, finalName, finalKey, shzKey != null);
                 persistArgobinds();
                 reportBoundAsync(entry);
             }
-            agent.log("[TRACE-ARGO] 🚀 临时隧道创建成功: " + tunnelDomain + " -> 127.0.0.1:" + port);
+            if (registered) {
+                agent.log("[TRACE-ARGO] 🚀 临时隧道创建成功: " + tunnelDomain + " -> 127.0.0.1:" + port);
+            } else {
+                agent.logWarn("[TRACE-ARGO] ⚠️ 端口 " + port + " 临时隧道注册失败, 已转入守护按退避重试: "
+                        + (registerError.getMessage() != null ? registerError.getMessage() : registerError.getClass().getSimpleName()));
+            }
             return entry;
         }
 
@@ -9899,10 +12647,14 @@ public class kisama {
             Collections.sort(ports);
             for (int port : ports) {
                 for (TunnelEntry entry : tunnels.get(port)) {
+                    // 待注册条目 (KMODE 启动注册失败转入守护): 尚无域名可展示, 注册成功后才出现 (对齐 py/js)
+                    if (entry.tunnelDomain == null) continue;
                     Map<String, Object> m = new LinkedHashMap<>();
                     m.put("tunnel_domain", entry.tunnelDomain);
                     m.put("port", entry.port);
                     m.put("created_at", entry.createdAt);
+                    // 🚦 边缘传输 ('h2'|'quic'), 0.7.1 起 java11 与其他端同构暴露
+                    m.put("transport", entry.transport);
                     // 🛡️ 状态透明: 三态 + 失败原因 + 连续失败计数, 供 Panel 灰显区分 (last_* 为 null 时 Gson 省略)
                     m.put("status", entry.status);
                     m.put("last_error", entry.lastError);
@@ -9974,6 +12726,8 @@ public class kisama {
                 m.put("tunnel_domain", entry.tunnelDomain);
                 m.put("port", entry.port);
                 m.put("created_at", entry.createdAt);
+                // 🚦 边缘传输 ('h2'|'quic'), 0.7.1 起 java11 与其他端同构暴露
+                m.put("transport", entry.transport);
                 // 🛡️ 状态透明: 与 GET /api/argo 同构 (last_* 为 null 时 Gson 省略)
                 m.put("status", entry.status);
                 m.put("last_error", entry.lastError);
@@ -10034,25 +12788,85 @@ public class kisama {
 
         private void runLoop(TunnelEntry entry, String accountTag, byte[] tunnelSecret, byte[] tunnelId) {
             String origin = "http://127.0.0.1:" + entry.port;
+            boolean pendingRegister = accountTag == null;   // 尚无凭据: KMODE 启动注册失败后转入守护
             // 🛡️ 连续失败计数提升为条目字段 entry.consecutiveFailures: 供 GET /api/argo 暴露给 Panel
-            entry.consecutiveFailures = 0;
+            // (待注册条目保留启动失败那一轮的计数, 守护循环先退避再试)
+            if (!pendingRegister) entry.consecutiveFailures = 0;
             int connIndex = 0;  // 注册索引轮换, 降低 edge 侧旧连接残留导致的注册拒绝
             while (!entry.stopped) {
+                if (pendingRegister) {
+                    // 🛡️ 尚无凭据: 复用重新注册路径, 注册成功才建连; 上一轮注册失败过则先按同一指数退避等待,
+                    // 失败标 failed 但不设终态
+                    if (entry.consecutiveFailures > 0) {
+                        try {
+                            Thread.sleep(argoBackoffSeconds(entry.consecutiveFailures) * 1000L);
+                        } catch (InterruptedException e) {
+                            break;
+                        }
+                    }
+                    if (entry.stopped) break;
+                    QuickTunnelInfo re = reregister(entry);
+                    if (re != null) {
+                        accountTag = re.accountTag;
+                        tunnelSecret = re.secret;
+                        tunnelId = re.tunnelId;
+                        pendingRegister = false;
+                        entry.consecutiveFailures = 0;
+                        entry.quicFailures = 0;   // 注册失败不计入传输回退, 避免误降级
+                        entry.status = "alive";
+                        entry.lastError = null;
+                        entry.lastErrorAt = null;
+                        entry.lastRegisteredAt = argoNowIso();
+                    } else {
+                        entry.consecutiveFailures += 1;
+                        if (!"failed".equals(entry.status)) {
+                            entry.status = "failed";
+                            if (entry.lastError == null) {
+                                entry.lastError = "tunnel register failed";
+                                entry.lastErrorAt = argoNowIso();
+                            }
+                        }
+                        continue;
+                    }
+                }
                 javax.net.ssl.SSLSocket sock = null;
                 H2Connection conn = null;
+                QuicConnection quicConn = null;
                 try {
-                    sock = connectEdge(agent);
-                    if (entry.stopped) {
-                        try {
-                            sock.close();
-                        } catch (Exception ignored) {
+                    // 🔐 A-2: 默认校验 Cloudflare edge 证书; 自定义链路确需豁免时 KISAMA_EDGE_INSECURE=true
+                    String edgeInsecure = DOTENV.get("KISAMA_EDGE_INSECURE");
+                    boolean edgeVerifyCert = edgeInsecure == null || !edgeInsecure.equalsIgnoreCase("true");
+                    if ("quic".equals(entry.transport)) {
+                        // 🚦 QUIC 传输: UDP/7844, SNI quic.cftunnel.com, ALPN argotunnel (0.7.1 java11 移植激活);
+                        // 空闲超时与 h2 共用 KISAMA_ARGO_IDLE_TIMEOUT (0=禁用时回落 QUIC 默认 30s)
+                        long idleMs = ARGO_IDLE_TIMEOUT > 0 ? ARGO_IDLE_TIMEOUT * 1000L : 30000L;
+                        quicConn = (QuicConnection) connectEdgeQuic(agent, idleMs, edgeVerifyCert);
+                        if (entry.stopped) {
+                            try {
+                                quicConn.close("tunnel removed");
+                            } catch (Exception ignored) {
+                            }
+                            break;
                         }
-                        break;
+                        entry.quicConn = quicConn;
+                        connIndex = (connIndex + 1) % 4;
+                        // QuicArgoSession 是外层 kisama 的内部类 (需外层实例调 proxyToOrigin/log 等),
+                        // java11 的 manager 是 static 嵌套类: 经持有的 agent 实例限定创建 (java 端直接 kisama.this)
+                        agent.new QuicArgoSession(quicConn, origin, accountTag, tunnelSecret, tunnelId, connIndex).run();
+                    } else {
+                        sock = connectEdge(agent);
+                        if (entry.stopped) {
+                            try {
+                                sock.close();
+                            } catch (Exception ignored) {
+                            }
+                            break;
+                        }
+                        entry.sock = sock;
+                        connIndex = (connIndex + 1) % 4;
+                        conn = new H2Connection(agent, sock, origin, accountTag, tunnelSecret, tunnelId, connIndex);
+                        conn.run();
                     }
-                    entry.sock = sock;
-                    connIndex = (connIndex + 1) % 4;
-                    conn = new H2Connection(agent, sock, origin, accountTag, tunnelSecret, tunnelId, connIndex);
-                    conn.run();
                 } catch (Exception e) {
                     if (!entry.stopped) {
                         agent.logWarn("[TRACE-ARGO] ⚠️ 临时隧道连接中断: " + entry.tunnelDomain + " -> " + e.getMessage());
@@ -10071,14 +12885,23 @@ public class kisama {
                         } catch (Exception ignored) {
                         }
                     }
+                    if (quicConn != null) {
+                        try {
+                            quicConn.close("tunnel closed");
+                        } catch (Exception ignored) {
+                        }
+                    }
                     entry.sock = null;
+                    entry.quicConn = null;
                 }
                 if (entry.stopped) {
                     break;
                 }
                 // 🛡️ 守护计数: 本轮注册过=旧凭据仍有效; 未注册=凭据可能已被 Cloudflare 回收
-                if (conn != null && conn.registered) {
+                boolean registered = (conn != null && conn.registered) || (quicConn != null && quicConn.registered);
+                if (registered) {
                     entry.consecutiveFailures = 0;
+                    entry.quicFailures = 0;
                     entry.status = "alive";
                     entry.lastError = null;
                     entry.lastErrorAt = null;
@@ -10088,6 +12911,17 @@ public class kisama {
                     if (!"failed".equals(entry.status)) {
                         entry.status = "reconnecting";
                     }
+                    // 🚦 QUIC 连续失败达阈值: 自动回退 h2 (同一注册凭据无需重注册, UDP 被墙环境兜底;
+                    // 回退只影响本条隧道, 重启进程恢复 QUIC)
+                    if ("quic".equals(entry.transport)) {
+                        entry.quicFailures += 1;
+                        if (entry.quicFailures >= ARGO_REREGISTER_AFTER) {
+                            entry.transport = "h2";
+                            agent.logWarn("[TRACE-ARGO] 🚦 " + entry.tunnelDomain + ": QUIC 连续 " + entry.quicFailures
+                                    + " 轮建连失败, 已自动回退 h2 传输 (重启进程恢复 QUIC)");
+                            entry.quicFailures = 0;
+                        }
+                    }
                     if (entry.consecutiveFailures >= ARGO_REREGISTER_AFTER) {
                         // 🛡️ 旧凭据已被 Cloudflare 回收: 重新注册换取新域名, 回调通知后继续新域名下的重连
                         QuickTunnelInfo re = reregister(entry);
@@ -10096,6 +12930,7 @@ public class kisama {
                             tunnelSecret = re.secret;
                             tunnelId = re.tunnelId;
                             entry.consecutiveFailures = 0;
+                            entry.quicFailures = 0;   // 凭据类失败不计入传输回退, 避免误降级
                             entry.status = "alive";
                             entry.lastError = null;
                             entry.lastErrorAt = null;
@@ -10135,15 +12970,26 @@ public class kisama {
         private QuickTunnelInfo reregister(TunnelEntry entry) {
             QuickTunnelInfo info;
             try {
-                info = requestQuickTunnel(QUICK_SERVICE);
+                info = registerTunnel();
             } catch (Exception e) {
-                agent.logWarn("[TRACE-ARGO] ⚠️ 重新注册失败: " + e.getMessage());
+                // 尚无域名 = 启动注册失败后的守护重试 (而非凭据失效后的重新注册), 日志措辞区分
+                agent.logWarn(entry.tunnelDomain == null
+                        ? "[TRACE-ARGO] ⚠️ 注册失败 (守护将按退避重试): " + e.getMessage()
+                        : "[TRACE-ARGO] ⚠️ 重新注册失败: " + e.getMessage());
                 return null;
             }
             String oldDomain = entry.tunnelDomain;
             String newDomain = info.hostname.startsWith("https://") ? info.hostname : "https://" + info.hostname;
             entry.tunnelDomain = newDomain;
-            agent.log("[TRACE-ARGO] 🔁 临时隧道域名已更换: " + oldDomain + " -> " + newDomain);
+            if (oldDomain == null) {
+                // 首次注册补上 (启动时失败): 尚无 created_at, 取注册成功时间 (对齐 py 的 created_at 语义)
+                if (entry.createdAt == null) {
+                    entry.createdAt = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
+                }
+                agent.log("[TRACE-ARGO] 🚀 临时隧道注册成功 (守护重试): " + newDomain);
+            } else {
+                agent.log("[TRACE-ARGO] 🔁 临时隧道域名已更换: " + oldDomain + " -> " + newDomain);
+            }
             // 0.6.8: 绑定隧道用逐条目回调 (按绑定名重报), 未绑定回落 manager 级回调 (KMODE 接线)
             java.util.function.BiConsumer<String, String> callback = entry.onDomainChange != null
                     ? entry.onDomainChange : onDomainChange;
@@ -10162,16 +13008,20 @@ public class kisama {
         }
 
         static final class TunnelEntry {
+            // 🚦 本条隧道的边缘传输 ('h2'|'quic'); 0.7.1 起 java11 QUIC 栈移植后与 java/py/js 同构激活
+            volatile String transport = "h2";
+            volatile int quicFailures = 0;
             // 🛡️ 状态透明: status 三态 + 失败原因, 供 GET /api/argo 暴露给 Panel 灰显区分
             volatile String status = "alive";
             volatile String lastError = null;
             volatile String lastErrorAt = null;
             volatile int consecutiveFailures = 0;
             volatile String lastRegisteredAt = null;
-            // 🛡️ 非 final: 守护重新注册后域名会变化, list/remove 接口始终呈现最新域名
+            // 🛡️ 非 final: 守护重新注册后域名会变化, list/remove 接口始终呈现最新域名;
+            // KMODE 启动注册失败转入守护的条目创建时为 null, 注册成功后补写 (created_at = 注册成功时间, 对齐 py)
             volatile String tunnelDomain;
             final int port;
-            final String createdAt;
+            volatile String createdAt;
             // 0.6.8 隧道来源: kmode=KMODE=1/2 启动自建 | api=/api/argo 动态创建 | restore=KSTORE 绑定恢复;
             // kmode 来源不进动态绑定体系 (不可 bind、不持久化, 防止两个位置管理同一隧道)
             volatile String source = "api";
@@ -10183,6 +13033,7 @@ public class kisama {
             volatile java.util.function.BiConsumer<String, String> onDomainChange = null;
             volatile boolean stopped = false;
             volatile javax.net.ssl.SSLSocket sock = null;
+            volatile QuicConnection quicConn = null;
             volatile Thread runThread = null;
 
             TunnelEntry(String tunnelDomain, int port, String createdAt) {

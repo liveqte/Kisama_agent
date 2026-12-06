@@ -201,7 +201,8 @@ function testConfigMarks() {
     'enabled store hits kstore');
   assert.strictEqual(withConfigState({ storeEnabled: false }, () => c._markKstore()), false,
     'disabled store misses kstore');
-  // kmode: 按归一化后的 Config.KMODE 配置值判定 (2q/2quic → '2' 发生在 Config 定义处);
+  // kmode: 按归一化后的 Config.KMODE 配置值判定 (1q/1quic → '1'、2q/2quic → '2' 发生在 Config 定义处,
+  // env 取值矩阵见 test_argo_quic.js);
   // 不校验 KNAME 生效条件 (docs/API.MD 4.3.9/4.3.10)
   // 0.6.6 新增 kmode3 (KMODE=3 kisama-hub 出站隧道, docs/API.MD 4.3.11)
   const cases = { '0': [false, false, false], '1': [true, false, false], '2': [false, true, false], '3': [false, false, true], 'abc': [false, false, false] };

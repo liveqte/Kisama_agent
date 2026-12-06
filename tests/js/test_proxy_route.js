@@ -268,7 +268,7 @@ async function main() {
     }
   });
 
-  await test('relayLoopbackPrepare: 白名单拒绝不发起连接 + 请求体超限', () => {
+  await test('relayLoopbackPrepare: 白名单拒绝不发起连接 + 请求体超限 + content-length 实长声明', () => {
     assert.throws(
       () => relayLoopbackPrepare({ port: 7788, whitelist: [], method: 'GET', path: '/',
                                    query: '', headers: {}, body: Buffer.alloc(0), maxBody: 99 }),
@@ -283,6 +283,22 @@ async function main() {
     assert.strictEqual(ok.url, 'http://127.0.0.1:7788/x?a=1');
     assert.strictEqual(ok.headers['x-forwarded-for'], '1.2.3.4'); // 过滤后注入
     assert.strictEqual(ok.headers.host, undefined);
+    // 0.7.1 修复: DELETE/OPTIONS 默认不走 chunked 分帧, 必须按实际 body 显式声明长度;
+    // 上游残余 content-length 一律覆盖, 无体声明 0。
+    const delBody = Buffer.from('{"path":"a"}');
+    const del = relayLoopbackPrepare({ port: 7788, whitelist: [7788], method: 'DELETE', path: '/api/file',
+                                       query: '', headers: { 'content-length': '999' },
+                                       body: delBody, maxBody: 99 });
+    assert.strictEqual(del.headers['content-length'], String(delBody.length));
+    const empty = relayLoopbackPrepare({ port: 7788, whitelist: [7788], method: 'GET', path: '/x',
+                                         query: '', headers: { 'content-length': '7' },
+                                         body: undefined, maxBody: 99 });
+    assert.strictEqual(empty.headers['content-length'], '0');
+    const strBody = '{"path":"文件"}';
+    const strPrep = relayLoopbackPrepare({ port: 7788, whitelist: [7788], method: 'DELETE', path: '/api/file',
+                                           query: '', headers: {},
+                                           body: strBody, maxBody: 99 });
+    assert.strictEqual(strPrep.headers['content-length'], String(Buffer.byteLength(strBody)));
   });
 
   console.log('== WS 透传 proxyWsRelayHandler (0.6.7) ==');

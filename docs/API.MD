@@ -24,7 +24,7 @@
 | 临时密钥（端点 25，含 format=short） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | KisamaProxy 转发器（端点 26） | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ |
 | Argo 临时隧道（端点 27~32） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
-| KMODE 启动模式（3.3，1/2/2q/3） | ✅ | ✅ | ❌（KMODE 全系未实现） | ✅ | ✅ | ❌ |
+| KMODE 启动模式（3.3，0/1/2/3 + 1q/2q） | ✅ | ✅ | ❌（KMODE 全系未实现） | ✅ | ✅ | ❌ |
 | kisama-hub 中继（十二，KMODE=3 + 动态注册） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
 | 本地端口反代（11.2，/api/proxy 家族） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
 | 内置加密 DNS KISAMA_DNS（3.5） | ✅ | ✅ | ✅ | ✅ | ❌（无 DoH 子系统） | —（不在本仓） |
@@ -225,7 +225,7 @@ PHP 版本专属的特殊模式：代理端配置 `PLAIN_MODE=true` 后，请求
 | 环境变量 | 缺省 | 作用域 | 详见 |
 | :--- | :--- | :--- | :--- |
 | `KPORT` / `PORT` / `SERVER_PORT` | `8000` | 监听端口 | 1.3 |
-| `KMODE` | `0` | 启动模式（0/1/2/2q/2quic/3） | 3.3 |
+| `KMODE` | `0` | 启动模式（0/1/2/3；`1`、`2` 可带 `q`/`quic` 后缀走 QUIC 边缘传输） | 3.3 |
 | `KPATH` | `$HOME/domain.txt` | KMODE=1 域名文件路径 | 3.3.3 |
 | `KNAME` | （无） | KMODE=2 shz.al 上报名 / KMODE=3 hub 注册名 | 3.3.4 / 十二 |
 | `KNAME_KEY` | `$KNAME` | KMODE=2 上报管理密钥 | 3.3.4 |
@@ -248,7 +248,7 @@ PHP 版本专属的特殊模式：代理端配置 `PLAIN_MODE=true` 后，请求
 | `SHZAL_DEBUG` | `false` | shz.al 上报过程日志开关 | 3.3.4 / 十（动态绑定） |
 | `PLAIN_MODE` | `false` | 生产明文认证模式（**仅 PHP**） | 2.5 |
 
-> 🏷️ **java/java11 宿主烘焙构造实参**：KPORT/KMODE 家族、KSTORE 家族（0.6.5 起）、KHUB 家族与 `KISAMA_HUB_*`（0.6.8 起，烘焙设置 Map `bakedSettings`）支持在 Bukkit 插件等宿主构建期把配置烘焙进产物；运行期优先级恒为 真实环境变量 > `.env` > 烘焙值 > 内置缺省（`resolveSetting`）。烘焙入口清单与宿主仓适配见各小节标注。
+> 🏷️ **java/java11 宿主烘焙构造实参**：KPORT/KMODE 家族（0.7.1 起 `q`/`quic` 后缀 `1q`/`1quic`/`2q`/`2quic` 一并纳入宿主构建期白名单，`setup.sh` 整体小写归一并对旧上游 parseKmode 不识别 `1q` 的情况构建期响亮拒绝）、KSTORE 家族（0.6.5 起）、KHUB 家族与 `KISAMA_HUB_*`（0.6.8 起，烘焙设置 Map `bakedSettings`）支持在 Bukkit 插件等宿主构建期把配置烘焙进产物；运行期优先级恒为 真实环境变量 > `.env` > 烘焙值 > 内置缺省（`resolveSetting`）。烘焙入口清单与宿主仓适配见各小节标注。
 
 ### 3.2 `.env` 自举文件（五语言统一；py/js/java/java11 既有，0.6.2 起 Go 补齐）
 
@@ -258,13 +258,13 @@ agent 启动时自动读取**可执行文件同目录**（py/js 为脚本同目�
 
 KMODE 是代理端的一个启动模式开关，通过环境变量取值，用于控制代理启动时是否自动创建临时隧道（trycloudflare），以及以何种方式交付隧道域名（文件 + stdin 监听 / 匿名文本平台静默上报）。`KMODE=3` 为 kisama-hub 公网中继，协议与配置独立成章（见十二）。
 
-> 🏷️ **0.6.4 起 KMODE 配置值经 baseinfo `marks` 暴露**：`KMODE=1` → `kmode1`、`KMODE=2`（含 `2q`/`2quic`）→ `kmode2`（按配置值判定，`KNAME` 缺失退化场景仍报，见 4.3.9/4.3.10）；**0.6.6 起 `KMODE=3` → `kmode3`（kisama-hub 中继，Py/Js/Java/Java11，见 4.3.16 与十二）**。go 端未实现 KMODE，不输出这些标记。
+> 🏷️ **0.6.4 起 KMODE 配置值经 baseinfo `marks` 暴露**：`KMODE=1`（含 `1q`/`1quic`）→ `kmode1`、`KMODE=2`（含 `2q`/`2quic`）→ `kmode2`（按配置值判定，`KNAME` 缺失退化场景仍报，见 4.3.9/4.3.10）；**0.6.6 起 `KMODE=3` → `kmode3`（kisama-hub 中继，Py/Js/Java/Java11，见 4.3.16 与十二）**。go 端未实现 KMODE，不输出这些标记。
 
 #### 3.3.1 环境变量说明
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| KMODE | `0` | 启动模式开关：`0`=普通启动；`1`=自动创建临时隧道 + 写域名文件 + stdin 指令监听；`2`=自动创建临时隧道 + 上报域名至 shz.al（全程静默）；`2q`/`2quic`=2 且启动隧道走 QUIC 边缘传输（UDP/7844；js 端已实机验证，py 端回退兜底，java 端后续批次激活） |
+| KMODE | `0` | 启动模式开关：`0`=普通启动；`1`=自动创建临时隧道 + 写域名文件 + stdin 指令监听；`2`=自动创建临时隧道 + 上报域名至 shz.al（全程静默）；`3`=kisama-hub 公网中继（十二）；`1`、`2` 可加 `q`/`quic` 后缀（`1q`/`1quic`/`2q`/`2quic`，大小写不敏感）= 对应模式且启动隧道走 QUIC 边缘传输（UDP/7844，见 3.3.5；四端全量支持——java11 自 0.7.1 移植激活） |
 | KPATH | `$HOME/domain.txt` | 仅 KMODE=1 有效：隧道域名文件的写入路径，支持相对 HOME 的子目录写法（如 `$HOME/.cache/domain.txt`） |
 | KNAME | 无 | 仅 KMODE=2 有效：shz.al 自定义名（≥3 字符，限字母、数字及 `+_-[]*$=@,;/`），同时是可预测访问 URL 的组成部分；未设置时 KMODE=2 退化为普通启动（等同 KMODE=0），不报错 |
 | KNAME_KEY | `$KNAME` | 仅 KMODE=2 有效：上报的管理/修改密钥（即 shz.al 的密码）；缺省复用 KNAME 本身。**注意：shz.al 平台要求密码 ≥8 字符，若最终生效的密钥（KNAME_KEY 或复用的 KNAME）短于 8 字符，上报会被平台以 `400 Password too short` 拒绝，粘贴不会创建（KMODE=2 可视为未生效）** |
@@ -279,6 +279,7 @@ KMODE 是代理端的一个启动模式开关，通过环境变量取值，用�
 2. **写入域名文件**：隧道创建成功后，将临时隧道的域名写入 KPATH 指定的文件（默认为 `$HOME/domain.txt`）。若 KPATH 设置为 `$HOME/.cache/domain.txt`，则会在 `$HOME/.cache` 目录下生成 `domain.txt`（目录不存在时自动创建）。
 3. **域名文件自动删除**：当代理收到**第一次** `/api/baseinfo` 请求并成功响应后，该域名文件即被删除。此机制可用于判断控制端已成功通过隧道连上代理（外部程序可轮询该文件是否存在来确认隧道是否已被使用）。
 4. **标准流输入监听**：开启 stdin 监听，识别到指令 `/domain` 时，向标准输出打印当前临时隧道的域名。该指令用于在无法读取文件的环境（如交互式终端）中获取隧道域名。
+5. **启动注册失败自动重试（2026-12-05 起）**：启动时隧道注册若失败，代理不放弃——按守护自愈的同一指数退避持续重试（3.3.6 第 7 条），注册成功后自动补写域名文件（此时 `created_at` = 注册成功时间）；等待期间域名文件不存在，stdout 打印一条"隧道域名待定"提示。
 
 使用示例：
 
@@ -288,13 +289,16 @@ KMODE=1 python agent.py
 
 # 以 KMODE=1 启动，域名写入 $HOME/.cache/domain.txt
 KMODE=1 KPATH=$HOME/.cache/domain.txt python agent.py
+
+# 以 KMODE=1q 启动：行为与 KMODE=1 完全一致，仅启动隧道的云边连接改走 QUIC（UDP/7844，见 3.3.5）
+KMODE=1q KPATH=$HOME/.cache/domain.txt python agent.py
 ```
 
 #### 3.3.4 KMODE=2 行为说明（shz.al 静默上报）
 
 设计目标：控制端预先约定 KNAME（每环境唯一），即可通过固定的预测 URL 拿到该环境的隧道域名，无需读文件、无需 stdin、控制台不泄露任何域名信息。
 
-1. **自动创建临时隧道**：与 KMODE=1 相同，代理启动时自动创建 trycloudflare 临时隧道，转发 agent 自身监听端口。
+1. **自动创建临时隧道**：与 KMODE=1 相同，代理启动时自动创建 trycloudflare 临时隧道，转发 agent 自身监听端口。启动注册失败同样转入守护退避重试（3.3.6 第 7 条），注册成功后自动上报（无需干预）。
 2. **上报域名至 shz.al**：隧道创建成功后，代理端向 `POST https://shz.al/`（multipart/form-data）发起一次上报：
    - `c` = 临时隧道完整域名（如 `https://xxx.trycloudflare.com`）
    - `n` = `$KNAME`（自定义名）
@@ -342,17 +346,19 @@ curl -X PUT "https://shz.al/~env01a:s3cret-key" -F "c=new-value"
 | 持久化 | 不落盘（KNAME 为启动配置，重启自然重报同一 URL） | `KSTORE data.argobinds`（KSTORE_KEY 启用时），重启自动重建隧道并按持久化名称上报 |
 | 互斥 | KMODE=1/2 自建隧道不可被动态绑定（source=kmode 标记，防两个位置管理同一隧道） | 同左 |
 
-#### 3.3.5 KMODE=2q / 2quic：QUIC 边缘传输（0.6.1，三端移植）
+#### 3.3.5 KMODE=1q / 2q（及 quic 长形）：QUIC 边缘传输
 
-KMODE=2q（或 2quic，大小写不敏感）在 KMODE=2 的基础上将启动隧道的**云边长连接**从 h2 over TCP/7844 切换为 QUIC v1 over UDP/7844。KMODE 数字的交付语义（shz.al 静默上报 / 域名文件 / stdin）完全不变；QUIC 只影响 agent ↔ Cloudflare edge 之间的传输协议。
+在模式数字 `1` 或 `2` 后加 `q`（或长形 `quic`，大小写不敏感）即把**启动隧道**的**云边长连接**从 h2 over TCP/7844 切换为 QUIC v1 over UDP/7844：`KMODE=1q`（`1quic`）= KMODE=1 + QUIC，`KMODE=2q`（`2quic`）= KMODE=2 + QUIC。模式数字的交付语义（`1`：域名文件 + stdin `/domain`；`2`：shz.al 静默上报）与守护自愈行为（3.3.6，含换域名后的重写文件 / 重新上报）完全不变；QUIC 只影响 agent ↔ Cloudflare edge 之间的传输协议。`0q`、`3q` 不是合法取值，按非法值处理（py/js 保留原字符串、消费点等值比较落空即等同 `KMODE=0`；java/java11 归一为 0；js `Config.merge` 入参回退 `'0' 并告警）。
 
 **与 /api/argo quic 字段的关系**：KMODE 只影响启动隧道的传输；`POST /api/argo` 请求体的 `quic` 字段按隧道独立选择传输。两者互不依赖，可自由组合。
 
-**协议要点**（实机取证 2026-10-31，js 端参考实现已通过 trycloudflare 全链路验证）：
+**协议要点**（实机取证 2026-10-31 / 2026-12-05；js / py 已通过 `KMODE=1q` 真实边缘全链路验证，java 已通过真实边缘 QUIC 握手验证）：
 - SNI 固定 `quic.cftunnel.com`（切勿用 region 主机名做 SNI，边缘走另一套入口）
-- ALPN `argotunnel`；0-RTT 不支持；HRR 不支持；Retry 包/key update/RFC 9002 丢包恢复均支持
+- ALPN `argotunnel`；0-RTT 不支持；HRR 不支持（两路 key share 已覆盖当前边缘偏好，正常不应触发；若边缘再要求 HRR，握手报错带 `selected group 0x…` 便于定位）；Retry 包/key update/RFC 9002 丢包恢复均支持
+- **密钥交换按边缘选组（2026-12-05 修复，js / py / java 同源）**：边缘现按服务端偏好选中 **secp256r1（P-256，0x0017）**。旧 ClientHello 只带 x25519 一路 key share 时边缘回 HelloRetryRequest(selectedGroup=0x0017)，仅宣告 x25519 时直接 handshake_failure（CRYPTO_ERROR 296）——`2q` 与 `POST /api/argo quic=true` 同样受影响，并非 `1q` 特有。现 ClientHello 同时携带 x25519（32 字节）与 secp256r1（65 字节非压缩点 `04||X||Y`）两路 key share，按 ServerHello 选中的组计算 ECDH（两组共享密钥恒为 32 字节）；未知组、长度不符、不在曲线上的点、x25519 低阶点（全零结果，RFC 7748 §6.1）一律中止握手。实机（2026-12-05，干净网络）：py / java 握手时直接观测到边缘选中 0x0017（65 字节）、无 HRR；js 握手成功（ClientHello 结构与两者逐字对齐）
 - 边缘把 TLS 1.3 flight 放在 Handshake epoch（标准行为），但 ServerHello 可能仍在 Initial epoch（需统一汇入 TLS 流处理）
 - 传输参数整数值按 varint 变长编码（RFC 9000 §16）
+- 接收侧忽略 PADDING / PING（RFC 9000 §19.1/§19.2，PING 在包级 ACK）：java 旧版缺这两个分支，QUIC 隧道会被边缘保活帧持续打断重连（2026-12-05 修复，py / js 本就忽略）
 - 客户端所有 Initial 包填充至 1200 字节（RFC 9000 §14.1），否则 ServerHello 被 PTO 无限重传
 - 客户端所有 Handshake 包需 ACK 后边缘才下发后续 flight（ACK-only Initial 包也须填充 1200）
 - 控制流（流 0）直接承载 capnp RPC（bootstrap/register），不写 rpcStreamProtocolSignature 前导
@@ -363,9 +369,10 @@ KMODE=2q（或 2quic，大小写不敏感）在 KMODE=2 的基础上将启动隧
 
 | 端 | QUIC 数据面 | 说明 |
 | :--- | :--- | :--- |
-| js | ✅ 实机验证 | 注册/HTTP/WebSocket 经 QUIC 隧道全链路通过 |
-| py | ⚠️ 回退兜底 | 握手/密钥/帧层单测全绿；控制流数据面 1-RTT 遗留，建连连续失败自动回退 h2 |
-| java/java11 | ⚠️ 后续批次 | 协议栈原语已移植（QuicConnection/QuicTlsClient/capnp 修复），数据面未接线暂走 h2 |
+| js | ✅ 实机验证 | 注册/HTTP/WebSocket 经 QUIC 隧道全链路通过；`1q`/`2q` 均生效 |
+| py | ✅ 实机验证 | js 的同构实现，注册 + 经 QUIC 隧道取页全链路通过；`1q`/`2q` 均生效 |
+| java | ✅ 实机验证 | 注册 + HTTP + WebSocket 经 QUIC 隧道全链路通过；`1q`/`2q` 均生效 |
+| java11 | ✅ 实机验证（0.7.1 移植激活） | QUIC 栈自 java 同源移植（含 P-256 双 key share、PING/PADDING 忽略、SHA-384 extract、注册错误路径），离线自检 62 项 + 远程干净网络 `KMODE=1q` 端到端验收（QUIC 隧道建成、域名文件交付、over-tunnel HTTP 全 200、≥19 分钟 0 中断 0 换域名）；`1q`/`2q` 均生效 |
 
 **自动回退**：QUIC 建连/注册连续失败达 `KISAMA_ARGO_REREGISTER_AFTER`（默认 5）阈值后，该隧道自动切回 h2 并输出 WARN 日志（同一注册凭据无需重新注册，重启进程恢复 QUIC）。回退只影响触发回退的隧道实例，不影响其他隧道。
 
@@ -374,7 +381,7 @@ KMODE=2q（或 2quic，大小写不敏感）在 KMODE=2 的基础上将启动隧
 trycloudflare Quick Tunnel 是临时资源：与 Cloudflare edge 的连接全部断开一段时间后，Cloudflare 侧的隧道记录与域名路由会被回收。0.5.2 之前守护线程只用**首次注册的旧凭据**每 2 秒重连，回收后注册永远失败，表现为日志反复出现 `connection closed: read ECONNRESET` 且隧道永久失联。0.5.2 起引入三层自愈（py / js / java / java11 同步）：
 
 1. **断线自动重连（原有）**：与 edge 断开后自动重连；只要旧凭据仍有效（注册成功），**域名保持不变**——短暂网络抖动不会导致换域名、不影响 KMODE 已上报的值。0.6.4 起连续失败时的重连等待改为**指数退避封顶**（见下方环境变量），无失败时保持固定 2 秒快速重连。
-2. **凭据失效自动重新注册（新增）**：连续重连失败达到阈值（默认 5 次）后，自动向 `api.trycloudflare.com` 重新注册并**更换新随机域名**（trycloudflare 平台限制，无法保留旧域名），日志输出 `domain changed: <旧域名> -> <新域名>`；重新注册自身失败按**同一指数退避公式**等待后重试（封顶后等价于长期低频巡检，0.5.2~0.6.3 为固定 30 秒），避免持续失败时高频请求注册 API 触发 429/1015 限流。注册索引（connIndex）随重连轮换（0~3），降低 edge 侧旧连接残留导致的注册拒绝。
+2. **凭据失效自动重新注册（新增）**：连续重连失败达到阈值（默认 5 次）后，自动向 `api.trycloudflare.com` 重新注册并**更换新随机域名**（trycloudflare 平台限制，无法保留旧域名），日志输出 `domain changed: <旧域名> -> <新域名>`；重新注册自身失败按**同一指数退避公式**等待后重试（封顶后等价于长期低频巡检，0.5.2~0.6.3 为固定 30 秒），避免持续失败时高频请求注册 API 触发 429/1015 限流（实测 2026-12-05：限流响应为 HTTP 429，响应体 `success:false` + `errors[0].code=10000 "Tunnelstore request failed"` + `result:null`——日志里出现 `code 10000` 首先按撞限流处理，而非服务端瞬时故障；同一 IP 持续探测会不断刷新封禁窗口）。注册索引（connIndex）随重连轮换（0~3），降低 edge 侧旧连接残留导致的注册拒绝。
 3. **域名变更自动通知（新增）**：重新注册成功后触发 `onDomainChange(旧域名, 新域名)` 回调：
    - **KMODE=2**：自动把新域名重新上报 shz.al（409 冲突走 PUT 覆盖，指数退避重试 3 次），控制端照常轮询同一预测 URL 即可拿到新域名，无需任何干预；
    - **KMODE=1**：自动重写 KPATH 域名文件（原文件即使已被 baseinfo 钩子删除也会重写），stdin `/domain` 指令输出最新域名；
@@ -382,6 +389,7 @@ trycloudflare Quick Tunnel 是临时资源：与 Cloudflare edge 的连接全部
 4. **半开假死防护（新增）**：edge 连接开启读空闲超时（默认 300 秒无任何入站数据即主动断开重连；edge 本有周期 PING，正常连接不会触发），根治 NAT/防火墙静默断流导致的"连接看似活着但永远收不到数据"的假死。
 5. **守护线程永不静默死亡（py 版修复）**：重连循环改为全量捕获异常（此前仅捕获 `OSError/EOFError/ValueError`，其他异常会让守护线程无声退出、隧道永久失联）。
 6. **状态透明（0.6.4 新增，四版本统一）**：每条隧道维护 `status`（`alive` 存活 / `reconnecting` 中断重连中 / `failed` 连续失败达阈值且重注册亦失败）与 `last_error`（最近失败原因，截断 ≤300 字符）、`last_error_at`、`consecutive_failures`、`last_registered_at` 五个状态字段，随 GET /api/argo 暴露给控制端——失效条目**保留在列表中不丢弃**，由面板灰显区分。标记 `failed` 后守护循环仍按封顶退避低频巡检，成功即自动转回 `alive`，**不存在"到达上限永久停掉"的终态**——DELETE /api/argo 与进程退出仍是唯一移除路径。
+7. **KMODE 启动注册失败转入守护（2026-12-05 新增，四版本统一；仅 source=kmode）**：KMODE=1/2 启动时向 api.trycloudflare.com 注册若失败（网络不通 / 429 限流等），不再放弃启动隧道，而是以"待注册"条目（无凭据、`tunnel_domain=null`、`status="failed"`、`consecutive_failures=1`）进入**同一条守护循环**，按第 2 条的同一指数退避公式持续重试注册，不设终态；注册成功后经 `onDomainChange(null, 新域名)` 回调交付域名（KMODE=1 重写域名文件 / KMODE=2 上报 shz.al），`created_at` 取注册成功时间，状态转回 `alive`。待注册条目**不出现在 GET /api/argo 列表**（无域名可展示，与"失效条目保留在列表"不冲突——后者已有域名）；待注册条目可直接 DELETE /api/argo（按端口）删除并立即停止重试。注册失败**不计入** QUIC 传输回退计数（传输与注册协议无关，不因限流误降级）。`/api/argo` 创建（source=api）与 KSTORE 绑定恢复（source=restore）保持同步失败语义不变（500 + 不留条目 + 不重试）。启动注册失败期间重试过程只在日志可见（`注册失败 (守护将按退避重试)`），KMODE=1 另向 stdout 打印一条"隧道域名待定"提示（java/java11 走 consoleOut，不受 LOG_LEVEL 阈值限制）。
 
 指数退避公式（0.6.4 起，四版本统一）：`delay = min(BASE × 2^(连续失败-1), MAX)`，指数钳制在 10 防溢出。`BASE=2`、`MAX=300`（缺省）时序列为 2s → 4s → 8s → 16s → 32s（达阈值 5 触发重注册）→ 64s → 128s → 256s → 300s 封顶低频巡检；任何一轮注册成功即清零回 2 秒。
 
@@ -717,9 +725,9 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
 
 实测（2026-11-07，Windows 10 实机 py agent）：`KSTORE=<路径> KSTORE_KEY=<64 位 hex>` 启动，未认证 `GET /api/baseinfo` → `marks == ["kstore"]`（非 Linux 无主机探测标记，仅配置类标记）；清空两变量对照 → `marks == []`。启停矩阵（off 取值大小写、合法 hex/base64、密钥缺失/非法/31 字节 hex）由离线单测覆盖（`tests/py/test_marks.py`、`tests/js/test_marks.js`、`go/handlers/baseinfo_cache_test.go`）。
 
-#### 4.3.9 `kmode1` —— KMODE 配置为 1（配置类，全平台）
+#### 4.3.9 `kmode1` —— KMODE 配置为 1，含 1q/1quic（配置类，全平台）
 
-判据：`KMODE` 环境变量经各端既有归一化解析后等于 1（py/js `Config.KMODE == '1'`，java/java11 `parseKmode()` 返回 1）。`KMODE=1` 无生效前置条件（不依赖 `KNAME`/`KNAME_KEY`，见 3.3.3），配置即生效。
+判据：`KMODE` 环境变量经各端既有归一化解析后等于 1（`1` / `1q` / `1quic`，大小写不敏感；py/js 归一化为 `'1'`，java/java11 `parseKmode()` 返回 1）。`KMODE=1` 无生效前置条件（不依赖 `KNAME`/`KNAME_KEY`，见 3.3.3），配置即生效。
 
 实现：marks 探测直读各端已归一化的 KMODE 配置值（py/js 类属性、java/java11 final 实例字段），不重读环境变量、不触发任何隧道相关逻辑。
 
@@ -727,6 +735,7 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
 
 - `KMODE=0`、未设置或非法值（py/js 保留原字符串、等值比较落空；java 归一为 0）→ 不报；
 - **go 端未实现 KMODE**（见 3.3），go 永不输出 `kmode1`；
+- `1q` / `1quic` 归一化为 1 → 报 `kmode1`（标记只表达模式数字，不区分 h2 / QUIC 传输，与 `2q` → `kmode2` 同口径）；
 - `2q` / `2quic` 归一化为 2 → 报 `kmode2`，不报 `kmode1`。
 
 性能：O(1) 常量比较。
@@ -817,13 +826,13 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
 
 #### 4.3.16 `kmode3` —— KMODE 配置为 3，kisama-hub 中继（配置类，0.6.6 起，Py/Js/Java/Java11）
 
-判据：`KMODE` 环境变量经各端既有归一化解析后等于 `3`（py/js `Config.KMODE == '3'`；java/java11 `parseKmode()` 对字面值 `"3"` 返回 3；归一化仅处理 `2q`/`2quic`）。按配置值判定，不校验 `KHUB`/`KNAME` 生效条件——`KHUB` 缺失时十二规定隧道不建立，此时本标记**仍报**（语义与 4.3.10 一致：报告"配置了 KMODE=3 启动模式"这一配置事实）。控制端不得把 `kmode3` 当作"hub 中继已就绪"的承诺；判断隧道可用性应调 `GET /api/hub`（12.8）。
+判据：`KMODE` 环境变量经各端既有归一化解析后等于 `3`（py/js `Config.KMODE == '3'`；java/java11 `parseKmode()` 对字面值 `"3"` 返回 3；归一化仅处理 `1q`/`2q` 及其 `quic` 长形）。按配置值判定，不校验 `KHUB`/`KNAME` 生效条件——`KHUB` 缺失时十二规定隧道不建立，此时本标记**仍报**（语义与 4.3.10 一致：报告"配置了 KMODE=3 启动模式"这一配置事实）。控制端不得把 `kmode3` 当作"hub 中继已就绪"的承诺；判断隧道可用性应调 `GET /api/hub`（12.8）。
 
 实现：marks 探测直读归一化后的 KMODE 配置值，O(1) 常量比较（py/js 类属性比较、java/java11 `markKmode3()` 判 final 实例字段）。
 
 排除条件：
 
-- `KMODE` 为 `0`/`1`/`2`（含 `2q`/`2quic` 归一化）/ 未设置或非法值 → 不报；
+- `KMODE` 为 `0`/`1`/`2`（含 `1q`/`2q` 及 `quic` 长形归一化）/ 未设置或非法值 → 不报；
 - **go 端未实现 KMODE**，go 永不输出 `kmode3`。
 
 实测（2026-11-16，Windows 10 实机）：py agent `KMODE=3 KHUB=http://127.0.0.1:18080 KNAME=demo1 KHUB_PORTS=7788` 启动并注册成功 → 未认证 `GET /api/baseinfo` → `marks` 含 `kmode3`；0.6.6 续批 java/java11 实机同拓扑（KHUB=http://127.0.0.1:18080，注册经 hub 成功）→ 经 hub 中继的 `GET /api/baseinfo` 响应 `marks` 含 `kmode3`（java 版本号 `0.6.5-java`、java11 `0.6.5-java11`）。取值矩阵（0/1/2/3/非法值）由离线单测覆盖（tests/py/test_marks.py / tests/js/test_marks.js）。
@@ -1604,7 +1613,7 @@ incognito：本次会话原生无痕是否实际生效（面板请求 incognito=
 > **模块定位**：创建 Cloudflare 临时公网隧道（Quick Tunnel / trycloudflare），将本代理监听端口或内网任意 TCP 端口暴露为一个随机的 `https://<随机域名>.trycloudflare.com` 临时公网域名，无需自有域名与 DNS/证书配置，隧道随进程退出而失效。
 > ✅ **实现状态**：py（py/agent.py，Python 标准库手写 HTTP/2 + Cap'n Proto 协议，与 cloudflared 相同的 Quick Tunnel 协议，无需安装任何外部二进制）与 js / java / java11（同构移植）已实现；GO 版不提供该路由。QUIC 边缘传输可用性按端不对称（见 3.3.5）。
 
-启动期自动建隧道的配置形态（KMODE=1/2/2q）见 3.3；本节为接口动态创建/管理形态。
+启动期自动建隧道的配置形态（KMODE=1/2，含 `1q`/`2q` QUIC 后缀）见 3.3；本节为接口动态创建/管理形态。
 
 ### 端点 27 · 查询临时隧道列表
 
@@ -2345,7 +2354,7 @@ hub 环境变量：`HUB_PORT`(8080)、`HUB_MAX_AGENTS`(256)、`HUB_RELAY_TIMEOUT
 | 六、KisamaProxy 转发器模块（端点 26） | 11.1 |
 | 七、Argo 临时隧道模块（端点 27~32） | 十 |
 | 八、FastAPI 自动帮助页面说明 | 附录 A |
-| 九、KMODE 启动模式（环境变量详述） | 3.3（3.3.1 变量表 / 3.3.2 KMODE=0 / 3.3.3 KMODE=1 / 3.3.4 KMODE=2 / 3.3.5 2q·2quic / 3.3.6 守护自愈） |
+| 九、KMODE 启动模式（环境变量详述） | 3.3（3.3.1 变量表 / 3.3.2 KMODE=0 / 3.3.3 KMODE=1 / 3.3.4 KMODE=2 / 3.3.5 1q·2q QUIC 边缘传输 / 3.3.6 守护自愈） |
 | 十、x-encrypted 响应模式头规范 | 2.3（取值规则/判定表/违规即缺陷）；生产明文认证模式 → 2.5；调试模式密钥下发 → 2.6 |
 | 速查表（含通用请求头要求、自动化文档地址） | 1.4 速查表；通用请求头与签名消息 → 2.2；自动化文档地址 → 附录 A |
 | 十一、日志级别（LOG_LEVEL） | 3.4 |
