@@ -137,7 +137,7 @@ class McpTempKeyTests(unittest.TestCase):
         self.assertEqual(opt.headers.get("access-control-allow-origin"), "*")
         self.assertEqual(opt.headers.get("access-control-allow-methods"), "POST, OPTIONS")
         self.assertEqual(opt.headers.get("access-control-allow-headers"),
-                         "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name")
+                         "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host")
         self.assertEqual(opt.headers.get("access-control-max-age"), "600")
         self.assertNotIn("access-control-allow-credentials", opt.headers)
         self.assertNotIn("access-control-expose-headers", opt.headers)

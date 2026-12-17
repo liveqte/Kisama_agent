@@ -136,6 +136,9 @@ func TestMCPBearerOnlyValidOnMCPRoutes(t *testing.T) {
 		if rec.Header().Get("Access-Control-Allow-Credentials") != "" {
 			t.Fatalf("OPTIONS /mcp must not set credentials")
 		}
+		if allowHeaders := rec.Header().Get("Access-Control-Allow-Headers"); allowHeaders != "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host" {
+			t.Fatalf("OPTIONS /mcp Allow-Headers = %q", allowHeaders)
+		}
 	}
 }
 

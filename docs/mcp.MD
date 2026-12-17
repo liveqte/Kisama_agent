@@ -61,7 +61,7 @@ Authorization: Bearer <mcp_token>
 Content-Type: application/json
 ```
 
-浏览器客户端跨域时会自动触发 `OPTIONS` 预检；服务端对 `/mcp`、`/api/mcp` 返回 204 与专用 CORS 头（允许 `Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name`，允许方法 `POST, OPTIONS`，不使用 Cookie / 凭证语义）。
+浏览器客户端跨域时会自动触发 `OPTIONS` 预检；服务端对 `/mcp`、`/api/mcp` 返回 204 与专用 CORS 头（允许 `Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host`，允许方法 `POST, OPTIONS`，不使用 Cookie / 凭证语义）。PHP 反代节点（面板节点域 `host#target[/path]`）经前置反代网关访问时，网关的预检响应需同样放行 `x-target-host` 与上述 MCP 请求头，面板生成的 MCP 配置会自动附带 `x-target-host`。
 
 多数 MCP 客户端以 JSON 配置远程 Streamable HTTP 服务器（不同客户端字段名可能略有差异，核心是 URL + Authorization 头）：
 
@@ -317,6 +317,7 @@ PHP 端不在本仓（独立仓库 `kisamaphp`），四个权威副本均已同�
 - **状态文件**：`mcp_token` 与临时密钥一起保存在 `.kisama_tempkey_state.php`（带 `die` guard 前缀）。该文件是高敏感文件，请确保 Web 不可直接访问并限制文件系统权限；迁移/备份该文件等同于迁移/备份控制凭证。旧状态记录在首次 `/api/tempkey` 响应时懒生成 token 并写回（不改变已有密钥对）；未调用前旧记录没有 token，MCP 请求返回 401。
 - **端能力差异**：PHP 仅暴露 baseinfo / status / exec / 12 个文件工具共 15 个工具，与 `kisama-agent://baseinfo`、`kisama-agent://status` 2 个资源；无任务、Argo、Hub、反代配置与终端能力。两个 emulator 副本按既定契约不探测并省略 `marks`；PHP 的 `kisama_file_list` 与 `kisama_file_authority_set` 没有 `recursive` 参数；`kisama_file_download` 的 1 MiB 读取上限与 `size` 语义见第 4 节。
 - **DEBUG / PLAIN_MODE**：两者均不豁免 MCP 认证，`/mcp` 与 `/api/mcp` 仍要求有效 Bearer；响应恒为明文 JSON，不带 `x-encrypted` / `x-agent-version`。
+- **反代节点（`host#target[/path]`）**：浏览器直连 PHP 反代节点时，请求经反代网关按 `x-target-host` 回源，网关负责先应答 `OPTIONS` 预检。网关的 `Access-Control-Allow-Headers` 必须放行 `Authorization`、`Content-Type`、`x-target-host` 与 `MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name`；PHP 端 MCP 预检头也已包含 `X-Target-Host`，两者一致后浏览器即可直连。
 
 ---
 

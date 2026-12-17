@@ -6345,7 +6345,7 @@ public class kisama {
     private void applyMcpCorsHeaders(spark.Response res) {
         res.raw().setHeader("Access-Control-Allow-Origin", "*");
         res.raw().setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-        res.raw().setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name");
+        res.raw().setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host");
         res.raw().setHeader("Access-Control-Max-Age", "600");
     }
 

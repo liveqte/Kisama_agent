@@ -2363,9 +2363,10 @@ hub 环境变量：`HUB_PORT`(8080)、`HUB_MAX_AGENTS`(256)、`HUB_RELAY_TIMEOUT
 - **CORS / 预检**：`OPTIONS /mcp` 与 `OPTIONS /api/mcp` 无需认证，六端统一返回 **204** 与精确的 MCP 专用 CORS 头（不复用全局宽松 CORS 配置，不使用 Cookie/凭证语义）：
   - `Access-Control-Allow-Origin: *`
   - `Access-Control-Allow-Methods: POST, OPTIONS`
-  - `Access-Control-Allow-Headers: Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name`
+  - `Access-Control-Allow-Headers: Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host`
   - `Access-Control-Max-Age: 600`
   - 不发送 `Access-Control-Allow-Credentials`，不发送 `Access-Control-Expose-Headers`（PHP 显式 `header_remove('Access-Control-Expose-Headers')` 清除全局头）。
+  - **PHP 反代节点**（面板节点域写成 `host#target[/path]` 形式时请求经反代网关并附带 `x-target-host` 头）：`X-Target-Host` 纳入 MCP 预检白名单，避免浏览器预检因该自定义头失败；前置反代网关（如 `E:\projects\infast` 的 `index.js`）同样须在自身的 CORS 允许头中放行 `x-target-host` 与 `MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name`。KMODE=3 hub 中继的跨域头见第十二节（hub 侧同步允许这些请求头）。
 - **agent 不限制传输层与中继**：不强制 HTTPS、不禁止 `http://`、不禁止 KMODE=3 hub 中继；安全风险由部署方与文档提示承担（见 14.7 与 `docs/mcp.MD`）。
 
 ### 14.2 传输、JSON-RPC 语义与错误矩阵

@@ -11066,7 +11066,7 @@ async function main(options = {}) {
       if (req.path === '/mcp' || req.path === '/api/mcp') {
         res.header('Access-Control-Allow-Origin', '*');
         res.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name');
+        res.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host');
         res.header('Access-Control-Max-Age', '600');
         if (req.method === 'OPTIONS') {
           return res.status(204).end();

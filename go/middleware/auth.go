@@ -335,7 +335,7 @@ func CORSMiddleware() gin.HandlerFunc {
 		if c.Request.URL.Path == "/mcp" || c.Request.URL.Path == "/api/mcp" {
 			c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
 			c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-			c.Writer.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name")
+			c.Writer.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host")
 			c.Writer.Header().Set("Access-Control-Max-Age", "600")
 			if c.Request.Method == "OPTIONS" {
 				c.AbortWithStatus(http.StatusNoContent)

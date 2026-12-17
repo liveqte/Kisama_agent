@@ -185,7 +185,7 @@ async function run() {
   assert.strictEqual(opt.headers['access-control-allow-origin'], '*');
   assert.strictEqual(opt.headers['access-control-allow-methods'], 'POST, OPTIONS');
   assert.strictEqual(opt.headers['access-control-allow-headers'],
-    'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name');
+    'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Target-Host');
   assert.strictEqual(opt.headers['access-control-max-age'], '600');
   assert.strictEqual(opt.headers['x-encrypted'], undefined);
   console.log('PASS MCP alias / 405 / OPTIONS');
