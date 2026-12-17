@@ -1,6 +1,6 @@
 // TaskStore 任务持久化单测 (0.5.7, 不启动 agent, docs/API.MD 7.1)
 // 运行: node tests/js/test_task_store.js
-const { TaskStore, TaskManager, Config } = require('../../js/agent.js');
+const { TaskStore, TaskManager, Config, CommandExecutor } = require('../../js/agent.js');
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -41,7 +41,9 @@ function resetState() {
   TaskStore.state.hubregs = [];
   Config.onetasks = [];
   Config.crontasks = {};
-  Config.InitTask = true;
+  TaskManager._onetimeLockBusy = false;
+  TaskManager._onetimeLockQueue = [];
+  TaskManager._onetimeLaunching = false;
 }
 
 async function testKeyParsing() {
@@ -226,23 +228,98 @@ async function testTaskManagerGate() {
   assert.deepStrictEqual(Config.onetasks, ['echo restored']);
   assert.deepStrictEqual(Config.crontasks, { '0 5 * * *': 'echo cron' });
 
-  // 单次执行语义: InitTask 已消费时 POST 只更新+落盘, executed 为空
-  Config.InitTask = false;
-  Config.onetasks = [];
-  const skipped = await TaskManager.setOnetimeTasks(['echo new']);
-  assert.deepStrictEqual(skipped.executed, [], '标记已消费时不得再次执行');
-  assert.strictEqual(skipped.persisted, true, '更新后应落盘');
-  assert.strictEqual(Config.InitTask = false, false);
-
-  // 标记未消费时 POST 正常执行并消费
+  // 首次非空 POST: 新身份 → 执行整表
   resetState();
   makeStore(dir);
-  const executed = await TaskManager.setOnetimeTasks(['echo gate-on']);
-  assert.strictEqual(executed.executed.length, 1, '首次 POST 应执行');
-  assert.strictEqual(Config.InitTask, false, '执行后标记应被消费');
-  assert.strictEqual(executed.persisted, true);
+  const r1 = await TaskManager.setOnetimeTasks(['echo first']);
+  assert.strictEqual(r1.executed.length, 1, '首次非空 POST 应执行');
+  assert.strictEqual(r1.persisted, true);
+  const first = [...Config.onetasks];
+  assert.ok(TaskManager.parseTaskMeta(first[0]), '应规范化盖章元数据行');
 
-  console.log('✅ TaskManager 恢复与 onetime 单次执行门控');
+  // 同表重推: 幂等不执行, executed 恒为数组 []
+  const r2 = await TaskManager.setOnetimeTasks(first);
+  assert.deepStrictEqual(r2.executed, []);
+  assert.deepStrictEqual(Config.onetasks, first);
+
+  // 仅 updated 元数据变化: 保留原 id/updated, 不触发
+  const tampered = [first[0].replace(/updated=\d+/, 'updated=9999999999999')];
+  const r3 = await TaskManager.setOnetimeTasks(tampered);
+  assert.deepStrictEqual(r3.executed, []);
+  assert.deepStrictEqual(Config.onetasks, first);
+
+  // 重排/仅删除: 不触发 (分两次创建使两条任务元数据 id 不同)
+  await TaskManager.setOnetimeTasks(['echo second']);
+  await new Promise(r => setTimeout(r, 3));
+  await TaskManager.setOnetimeTasks(['echo second', 'echo third']);
+  const two = [...Config.onetasks];
+  assert.strictEqual(two.length, 2);
+  assert.notStrictEqual(TaskManager.parseTaskMeta(two[0]).id, TaskManager.parseTaskMeta(two[1]).id);
+  const reordered = await TaskManager.setOnetimeTasks([two[1], two[0]]);
+  assert.deepStrictEqual(reordered.executed, [], '仅重排不触发');
+  assert.deepStrictEqual(Config.onetasks, [two[1], two[0]]);
+  const deleted = await TaskManager.setOnetimeTasks([Config.onetasks[0]]);
+  assert.deepStrictEqual(deleted.executed, [], '仅删除不触发');
+
+  // 内容变化 (保留原 id): 触发执行整张新表
+  await TaskManager.setOnetimeTasks(['echo c']);
+  await new Promise(r => setTimeout(r, 3));
+  await TaskManager.setOnetimeTasks(['echo c', 'echo d']);
+  const cd = [...Config.onetasks];
+  const oldId = TaskManager.parseTaskMeta(cd[0]).id;
+  const changed = cd[0].replace(/echo c$/, 'echo c-changed');
+  const changedRes = await TaskManager.setOnetimeTasks([changed, cd[1]]);
+  assert.strictEqual(changedRes.executed.length, 2, '触发时必须执行整张新表');
+  assert.strictEqual(TaskManager.parseTaskMeta(Config.onetasks[0]).id, oldId, '内容变化保留原 id');
+  assert.strictEqual(TaskManager.stripTaskMetaLine(Config.onetasks[0]).trim(), 'echo c-changed');
+
+  // POST []: 清空落盘不执行, executed=[]
+  const cleared = await TaskManager.setOnetimeTasks([]);
+  assert.strictEqual(cleared.status, 'ok');
+  assert.strictEqual(cleared.count, 0);
+  assert.deepStrictEqual(cleared.tasks, []);
+  assert.deepStrictEqual(cleared.executed, []);
+  assert.strictEqual(cleared.persisted, true);
+  assert.deepStrictEqual(Config.onetasks, []);
+  assert.deepStrictEqual(TaskStore.load().onetasks, []);
+
+  // 手动 execute: 无条件整表重跑
+  await TaskManager.setOnetimeTasks(['echo gate-on']);
+  const manual1 = await TaskManager.executeOnetimeTasks();
+  const manual2 = await TaskManager.executeOnetimeTasks();
+  assert.strictEqual(manual1.executed, 1);
+  assert.strictEqual(manual2.executed, 1);
+
+  // pending 标志: 执行进行中为 true, 完成后 false
+  const origExecute = CommandExecutor.execute;
+  let release;
+  let startedResolve;
+  const gate = new Promise(r => { release = r; });
+  const started = new Promise(r => { startedResolve = r; });
+  CommandExecutor.execute = async (cmd) => {
+    startedResolve();
+    await gate;
+    return { result: 'ok', exitcode: 0, timeout: false, cmd };
+  };
+  try {
+    assert.strictEqual(TaskManager.getTaskStatus().onetime.pending, false);
+    const running = TaskManager.executeOnetimeTasks();
+    await started;
+    assert.strictEqual(TaskManager.getTaskStatus().onetime.pending, true);
+    // 串行锁: 执行中再调用的 setOnetimeTasks 需排队等待
+    const queued = TaskManager.setOnetimeTasks(['echo queued']);
+    await new Promise(r => setImmediate(r));
+    assert.notStrictEqual(TaskManager.parseTaskMeta(Config.onetasks[0]).id && TaskManager.stripTaskMetaLine(Config.onetasks[0]).trim(), 'echo queued',
+      '执行中排队请求不得越序改写任务表');
+    release();
+    await running;
+    await queued;
+    assert.strictEqual(TaskManager.getTaskStatus().onetime.pending, false);
+  } finally {
+    CommandExecutor.execute = origExecute;
+  }
+
+  console.log('✅ TaskManager 恢复与 onetime 变更触发执行语义');
 }
 
 (async () => {

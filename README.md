@@ -67,7 +67,8 @@ sh go/kisama_service.sh start --dir /opt/kisama --port 8000
 | 定时任务 | `/api/task/cron*` | cron 任务的下发、查询、日志、清空 |
 | 任务日志 | `/api/task/log/*` | 任务状态、执行日志与统计摘要 |
 | 超级终端 | `/api/ws/*`（WebSocket） | 完整双向 PTY 终端，见下文 |
-| 临时密钥 | `GET /api/tempkey` | 第三方临时授权，见下文 |
+| 临时密钥 | `GET /api/tempkey` | 第三方临时授权（含扁平 `mcp_token` / `mcp_expires_at`），见下文 |
+| MCP | `POST /mcp`、`/api/mcp` | MCP Streamable HTTP JSON-RPC 端点（工具按端过滤），见下文与 `docs/mcp.MD` |
 
 任务由 agent 本地调度执行，控制端不必在线；核心能力五端（py / js / go / java / java11）行为一致。
 
@@ -75,6 +76,7 @@ sh go/kisama_service.sh start --dir /opt/kisama --port 8000
 
 - 除 `/api/baseinfo`、`/api/status` 与 Go 版 `/kisamaproxy`（纯转发）外，所有接口受认证加密中间件保护：请求必须携带 `X-Nonce` / `X-Timestamp` / `X-Auth-Token` 三个签名头（ECDSA P-256）。
 - 响应体默认加密：`/api/baseinfo` 走 ECIES，其余端点走会话密钥对称加密（0.5.6 起）；响应头 `x-encrypted` 标示当前模式，控制端按判定表处理。
+- **MCP 例外**：`/mcp` 与 `/api/mcp` 仅接受 `Authorization: Bearer <mcp_token>`（`mcp_token` 来自 `/api/tempkey`，仅这两个路径有效，对普通 `/api/*` 无效；`DEBUG` 与 PHP `PLAIN_MODE` 下仍强制校验）；响应恒为明文 JSON，不发送 `x-encrypted` / `x-agent-version`。
 - WebSocket 终端不经过 HTTP 认证中间件，加密与认证方式由控制端按目标 scheme 绑定（见下文「超级终端」）。
 
 ### 超级终端（WebSocket）
@@ -87,7 +89,17 @@ sh go/kisama_service.sh start --dir /opt/kisama --port 8000
 
 - ttl 1~8760 小时（0.6.9 起默认 8760 = 365 天）；有效期内重复请求幂等返回同一对；请求不同 ttl 即轮换（旧密钥立即作废）；
 - `format=short` 输出面向 AI 消费者的短格式（0.5.8 起六端统一）；
+- 0.7.x 起响应顶层新增扁平字段 `mcp_token`（base64url 无填充 43 字符）与 `mcp_expires_at`（与顶层 `expires_at` 同值），用于 MCP 的 Bearer 认证，与临时密钥共用 TTL 与生命周期（ttl 变更、过期、重签时一并作废），全格式与 `format=short` 值一致；
 - 第三方持临时私钥按与静态密钥完全一致的签名流程调用，agent 自动识别签名来源并按对应公钥加密响应。
+
+### MCP 接入（Streamable HTTP）
+
+支持 MCP 的 AI 客户端可通过 `POST /mcp`（别名 `POST /api/mcp`；KMODE=3 hub 形态为 `https://<hub>/<KNAME>/api/mcp`）调用主机能力：
+
+- 请求头 `Authorization: Bearer <mcp_token>` + `Content-Type: application/json`；Bearer 仅对这两个路径有效，不改变原有 `/api/*` 认证与加密协议，也不新增环境变量；
+- 无状态单次 JSON-RPC 2.0 请求/响应（`application/json`，无 SSE、无会话 ID、拒批处理），兼容现代协议 `2026-07-28` 与旧版 `2025-11-25`；请求体上限 8 MiB、工具输出上限 1 MiB；
+- 工具对齐 `kisama-skill`（exec、文件、任务、Argo、Hub、反代配置，按端过滤），**不暴露 `/api/tempkey`**、终端与反代数据面；`baseinfo` 恒剥离 `session_key` / `noise_key`；
+- **安全提示**：MCP 响应与 token 均为明文（不同于 `/api/*` 的端到端响应加密），agent 不强制 HTTPS、也不禁止局域网 `http://` 或 hub 中继；公网或不可信网络请使用 HTTPS，并使用较短 TTL，详见 [`docs/mcp.MD`](docs/mcp.MD)。
 
 ### 任务持久化（KSTORE，默认关闭）
 
@@ -256,12 +268,14 @@ KHUB_PUBLIC_URL=https://实际公网基址
 | KisamaProxy 转发器 `/kisamaproxy` | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ |
 | KISAMA_DNS 加密 DNS | ✅ | ✅ | ✅ | ✅ | ❌（无 DoH） | ❌ |
 | baseinfo marks（主机探测） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| MCP Streamable HTTP（工具 / 资源） | ✅（35 / 6） | ✅（35 / 6） | ✅（24 / 3） | ✅（35 / 6） | ✅（35 / 6） | ✅（15 / 2） |
 
-> PHP 端不在本仓库（独立分发），提供核心 API 与 tempkey（含 short 格式）的兼容实现，主机探测 marks 同步实现；无 KMODE / KSTORE / hub / 隧道能力。
+> PHP 端不在本仓库（独立分发），提供核心 API 与 tempkey（含 short 格式）的兼容实现，主机探测 marks 同步实现；MCP 提供 15 工具 / 2 资源（baseinfo / status / exec / 12 个文件工具，无任务 / Argo / Hub / 反代配置能力，emulator 副本按既有契约省略 `marks`）；无 KMODE / KSTORE / hub / 隧道能力。
 
 ## 相关仓库与文档
 
-- `docs/API.MD` — API 契约权威文档：全部端点定义、签名与加密协议、KMODE 与 hub 中继协议全量细节；
+- `docs/API.MD` — API 契约权威文档：全部端点定义、签名与加密协议、KMODE 与 hub 中继协议全量细节、MCP 契约（十四）；
+- `docs/mcp.MD` — MCP 接入手册：凭证获取、客户端配置与 curl 示例、工具/资源目录、限制、错误速查、安全警告、PHP 部署补充；
 - `UPDATE.MD` — 变更台账：每批次落地的可对账记录（路径、行号、命令、哈希）；
 - [kisama-panel](https://github.com/liveqte/kisama-panel) — 控制面板（本 agent 的主要控制端）；
 - [kisama-hub](https://github.com/liveqte/kisama-panel)  — KMODE=3 公网中继服务（独立 Go 仓）；

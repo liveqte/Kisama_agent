@@ -48,7 +48,6 @@ type Config struct {
 	DownloadEncryptMax int64
 
 	// Tasks
-	InitTask          bool
 	TaskTimeout       int
 	CronCheckInterval int
 	MaxTaskLogSize    int
@@ -302,7 +301,7 @@ func New() (*Config, error) {
 
 	agentVersion := os.Getenv("AGENT_VERSION")
 	if agentVersion == "" {
-		agentVersion = "0.7.1-go"
+		agentVersion = "0.7.2-go"
 	}
 
 	// 0.6.9: 默认/上限 24→8760 小时 (365 天, docs/API.MD 端点 25); 幂等/ttl 变更轮换语义不变
@@ -323,31 +322,30 @@ func New() (*Config, error) {
 	fileRoot := resolveFileRoot()
 
 	cfg := &Config{
-		ExecTimeout:       execTimeout,
-		ExecShellMode:     execShellMode,
-		Debug:             debug,
-		TimestampWindow:   timestampWindow,
-		LogLevel:          logLevel,
-		ECDSAPublicKey:    getConfigValue("ECDSA_PUBKEY", "keys/agent_ecdsa_pub.pem"),
-		ECIESPublicKeyB64: getConfigValue("ECIES_PUBKEY", "keys/agent_ecies_pub.b64"),
-		FileRoot:          fileRoot,
-		MaxUploadSize:     maxUploadSize,
-		FollowSymlinks:    followSymlinks,
-		FileAuditLog:      fileAuditLog,
+		ExecTimeout:        execTimeout,
+		ExecShellMode:      execShellMode,
+		Debug:              debug,
+		TimestampWindow:    timestampWindow,
+		LogLevel:           logLevel,
+		ECDSAPublicKey:     getConfigValue("ECDSA_PUBKEY", "keys/agent_ecdsa_pub.pem"),
+		ECIESPublicKeyB64:  getConfigValue("ECIES_PUBKEY", "keys/agent_ecies_pub.b64"),
+		FileRoot:           fileRoot,
+		MaxUploadSize:      maxUploadSize,
+		FollowSymlinks:     followSymlinks,
+		FileAuditLog:       fileAuditLog,
 		DownloadEncryptMax: downloadEncryptMax,
-		InitTask:          true,
-		TaskTimeout:       taskTimeout,
-		CronCheckInterval: cronCheckInterval,
-		MaxTaskLogSize:    maxTaskLogSize,
-		Host:              host,
-		Port:              port,
-		AgentVersion:      agentVersion,
-		SessionKey:        sessionKey,
-		NoiseKeys:         noiseKeys,
-		TempKeyDefaultTTL: tempKeyDefaultTTL,
-		TempKeyMaxTTL:     tempKeyMaxTTL,
-		OneTimeTasks:      []string{},
-		CronTasks:         make(map[string]string),
+		TaskTimeout:        taskTimeout,
+		CronCheckInterval:  cronCheckInterval,
+		MaxTaskLogSize:     maxTaskLogSize,
+		Host:               host,
+		Port:               port,
+		AgentVersion:       agentVersion,
+		SessionKey:         sessionKey,
+		NoiseKeys:          noiseKeys,
+		TempKeyDefaultTTL:  tempKeyDefaultTTL,
+		TempKeyMaxTTL:      tempKeyMaxTTL,
+		OneTimeTasks:       []string{},
+		CronTasks:          make(map[string]string),
 	}
 
 	globalConfig = cfg

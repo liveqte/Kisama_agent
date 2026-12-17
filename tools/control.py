@@ -1385,7 +1385,7 @@ def _ensure_session_key() -> bool:
 
 
 def task_persist_set() -> bool:
-    """场景 7a: 在全新生命周期 (onetime 标记未消费) 写入持久化标记任务"""
+    """场景 7a: 在干净生命周期 (空表) 写入持久化标记任务"""
     print("\n🔹 [persist-set] 写入持久化标记任务")
     if not _ensure_session_key():
         _test_result("persist: baseinfo 握手同步 session_key", False)
@@ -1896,7 +1896,7 @@ def tempkey_short_check() -> bool:
 
 
 def task_persist_verify() -> bool:
-    """场景 7b: 重启后校验任务恢复、boot 本地执行证据与 onetime 单次执行语义"""
+    """场景 7b: 重启后校验任务恢复、boot 本地执行证据与 onetime 变更触发执行语义"""
     print("\n🔹 [persist-verify] 重启后持久化校验")
     if not _ensure_session_key():
         _test_result("persist: baseinfo 握手同步 session_key", False)
@@ -1930,24 +1930,48 @@ def task_persist_verify() -> bool:
                  "" if ok else "日志未捕获标记命令")
     tests_passed &= ok
 
-    # 4. 单次执行语义: 再次 POST 不得二次执行
-    #    (py/js/go: 200 但无 executed; java: 400 already executed —— 均视为未重复执行)
+    # 4. 同表重复 POST: 0.7.2 起变更触发执行语义 —— 无新任务身份, 返回 200 且 executed 恒为 [] 数组
     r = task_set_onetime([TASK_PERSIST_ONETIME_MARKER], skip_print=True)
-    reexecuted = bool(r) and bool(r.get("executed"))
-    ok = (not reexecuted) and (r.get("status") == "ok" or r.get("_http_error") == 400)
-    _test_result("persist: 标记已消费, 再次 POST 不重复执行", ok, f"result={r}")
+    ok = (bool(r) and r.get("status") == "ok"
+          and isinstance(r.get("executed"), list) and r.get("executed") == [])
+    _test_result("persist: 同表重复 POST 幂等不重跑 (executed=[])", ok, f"result={r}")
     tests_passed &= ok
 
-    # 5. /execute 显式强制重跑仍然可用
+    # 4.5 新身份触发执行整张新表: 新增一条 → executed 含两条, 且日志出现新命令
+    changed_marker = TASK_PERSIST_ONETIME_MARKER + "_v2"
+    r = task_set_onetime([TASK_PERSIST_ONETIME_MARKER, changed_marker], skip_print=True)
+    executed = r.get("executed") if isinstance(r, dict) else None
+    ok = (bool(r) and r.get("status") == "ok"
+          and isinstance(executed, list) and len(executed) == 2
+          and r.get("count") == 2)
+    _test_result("persist: 新增任务身份触发执行整张新表", ok, f"result={r}")
+    tests_passed &= ok
+    logs = (task_get_onetime_log(limit=100, skip_print=True) or {}).get("logs") or []
+    ok = any(changed_marker in str(log.get("cmd", "")) for log in logs)
+    _test_result("persist: 变更触发的执行结果写入启动任务日志环", ok,
+                 "" if ok else "日志未捕获新命令")
+    tests_passed &= ok
+
+    # 4.6 仅删除不触发: 提交只含原标记的表 (删除新增项) → executed=[] 且任务表缩回 1 条
+    r = task_set_onetime([TASK_PERSIST_ONETIME_MARKER], skip_print=True)
+    ok = (bool(r) and r.get("status") == "ok" and r.get("count") == 1
+          and isinstance(r.get("executed"), list) and r.get("executed") == [])
+    _test_result("persist: 仅删除任务不触发执行 (executed=[])", ok, f"result={r}")
+    tests_passed &= ok
+
+    # 5. /execute 显式强制重跑仍然可用 (无条件整表重跑, 不依赖变更触发)
     r = task_execute_onetime(skip_print=True)
-    ok = bool(r) and r.get("status") == "ok"
-    _test_result("persist: /execute 强制重跑可用", ok, f"result={r}")
+    ok = (bool(r) and r.get("status") == "ok"
+          and r.get("executed") == 1 and isinstance(r.get("results"), list)
+          and len(r.get("results")) == 1)
+    _test_result("persist: /execute 无条件整表重跑可用", ok, f"result={r}")
     tests_passed &= ok
 
-    # 6. 清空收尾 (java 生命周期单次语义 400 放行, 残留由 verify_all 删除 store 文件兜底)
+    # 6. 清空收尾: POST [] 必须 200 清空落盘且不执行 (0.7.2 起五端统一, 无 400 分支)
     r = task_set_onetime([], skip_print=True)
-    ok = (bool(r) and r.get("status") == "ok") or r.get("_http_error") == 400
-    _test_result("persist: 清空启动任务", ok, f"result={r}")
+    ok = (bool(r) and r.get("status") == "ok" and r.get("count") == 0
+          and isinstance(r.get("executed"), list) and r.get("executed") == [])
+    _test_result("persist: 清空启动任务 (POST [] -> 200, executed=[])", ok, f"result={r}")
     tests_passed &= ok
     r = task_set_cron({}, skip_print=True)
     ok = bool(r) and r.get("status") == "ok"
@@ -2059,23 +2083,16 @@ def test_task_onetime():
         # 查询失败宽松处理
         _test_result("task: onetime 执行验证", True, "日志查询宽松通过")
     
-    # 4. 设置空列表清空任务 (Java 系版本生命周期内仅允许设置一次, 400 属语义差异放行)
-    lifecycle_locked = False
+    # 4. 设置空列表清空任务 (0.7.2 起五端统一: 200 清空落盘不执行, executed=[])
     result = task_set_onetime([], skip_print=True)
-    if result and result.get("status") == "ok" and result.get("count") == 0:
-        _test_result("task: onetime POST 清空任务", True)
-    elif result and result.get("_http_error") == 400 and "lifecycle" in str(result.get("_body", "")).lower():
-        lifecycle_locked = True
-        _test_result("task: onetime POST 清空任务", True, "Java 生命周期单次语义, 拒绝重设 (符合 API.MD 14)")
-    else:
-        _test_result("task: onetime POST 清空任务", False, f"result={result}")
-        tests_passed = False
+    ok = (bool(result) and result.get("status") == "ok" and result.get("count") == 0
+          and isinstance(result.get("executed"), list) and result.get("executed") == [])
+    _test_result("task: onetime POST 清空任务", ok, "" if ok else f"result={result}")
+    tests_passed &= ok
 
     # 5. 验证已清空
     result = task_get_onetime(skip_print=True)
-    if lifecycle_locked:
-        _test_result("task: onetime GET 验证清空", True, "生命周期锁定期任务保留供审计 (Java 语义)")
-    elif result and result.get("count") == 0:
+    if result and result.get("count") == 0:
         _test_result("task: onetime GET 验证清空", True)
     else:
         _test_result("task: onetime GET 验证清空", False, f"result={result}")
@@ -2767,7 +2784,7 @@ def main():
             print("TASK_PERSIST_SET_OK" if ok else "TASK_PERSIST_SET_FAILED")
             sys.exit(0 if ok else 1)
         elif sys.argv[1] == "--task-persist-verify":
-            # 💾 场景 7b (0.5.7): 重启后校验持久化恢复与单次执行语义 (verify_all.py 调用)
+            # 💾 场景 7b (0.5.7): 重启后校验持久化恢复与变更触发执行语义 (verify_all.py 调用)
             ok = task_persist_verify()
             print("TASK_PERSIST_VERIFY_OK" if ok else "TASK_PERSIST_VERIFY_FAILED")
             sys.exit(0 if ok else 1)

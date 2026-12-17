@@ -3,6 +3,10 @@ package kisama;
 import static spark.Spark.*;
 import spark.Route;
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.reflect.TypeToken;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -11,6 +15,12 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.*;
 import java.lang.management.ManagementFactory;
 import java.math.BigInteger;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
@@ -53,6 +63,8 @@ public class kisama {
     // ==================== 实例配置与状态 (原 static 变量改造) ====================
     private final Gson gson = new Gson();
     private final Gson hubGson = new com.google.gson.GsonBuilder().serializeNulls().create();
+    // MCP JSON-RPC 响应需要保留 id:null 等显式 null 字段 (与 py/js 输出一致)
+    private final Gson mcpGson = new com.google.gson.GsonBuilder().serializeNulls().create();
     private final boolean DEBUG;
     private final String HOST;
     private final int PORT;
@@ -98,7 +110,6 @@ public class kisama {
     // 输出阈值: LOG_LEVEL 环境变量控制 (0~3), 缺省 3=只输出错误日志; DEBUG=true 接管为 0 (调试全量输出)
     private final int logLevel;
 
-    private final java.util.concurrent.atomic.AtomicBoolean ONETIME_EXECUTED = new java.util.concurrent.atomic.AtomicBoolean(false);
     // KMODE 运行时状态: 域名文件只删一次 / 内存中最后已知域名 (文件删除后 /domain 仍可用)
     private final java.util.concurrent.atomic.AtomicBoolean KMODE_BASEINFO_HOOKED = new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile String kmodeDomain = null;
@@ -149,6 +160,11 @@ public class kisama {
     }
 
     private final TempKeyManager tempKeyManager = new TempKeyManager();
+    // MCP 工具调用经本机回环复用既有 /api/* 路由 (docs/mcp.MD); 强制 HTTP/1.1 避免 h2c 升级问题
+    private final HttpClient mcpHttpClient = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
     private final ArgoTunnelManager argoTunnelManager = new ArgoTunnelManager(this);
     // KMODE=3 hub 注册表 (0.6.6 续批, docs/API.MD 端点 12.10): KMODE=3 静态项 (source=startup) 与
     // POST /api/hub 动态项 (source=dynamic, 持久化 kstore data.hubregs) 共存, kname 唯一键
@@ -158,6 +174,9 @@ public class kisama {
 
     private final List<String> onetime = Collections.synchronizedList(new ArrayList<>());
     private final List<Map<String, Object>> onetime_log = Collections.synchronizedList(new ArrayList<>());
+    // 启动任务执行串行锁与"执行进行中"标志 (docs/API.MD 7.1.5)
+    private final Object onetimeLaunchLock = new Object();
+    private volatile boolean onetimeLaunching = false;
     private final Map<String, String> crons = new ConcurrentHashMap<>();
     private final List<Map<String, Object>> cron_log = Collections.synchronizedList(new ArrayList<>());
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(4);
@@ -252,7 +271,7 @@ public class kisama {
     // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与
     // 整读内存的代价。0 = 关闭加密 (恒明文)。
     private static final long DOWNLOAD_ENCRYPT_MAX = Long.parseLong(DOTENV.getOrDefault("DOWNLOAD_ENCRYPT_MAX", "4194304"));
-    private static final String AGENT_VERSION = "0.7.1-java11";
+    private static final String AGENT_VERSION = "0.7.2-java11";
 
     // baseinfo 三组快照 (docs/API.MD 4.4): P 级进程内只建一次; T-local 30s; T-net 3600s.
     // 快照只含系统字段, 凭证在路由层按请求装配, 轮换不再清空
@@ -502,8 +521,8 @@ public class kisama {
         initCrypto();
 
         // 💾 任务持久化恢复 (0.5.7, docs/API.MD 7.1): 离线自治
-        // - 恢复启动任务: 后台执行一次 (不阻塞 HTTP 就绪), 执行前置位 ONETIME_EXECUTED,
-        //   远端再 POST /api/task/onetime 不会二次触发 (单次执行语义)
+        // - 恢复启动任务: 后台执行一次 (不阻塞 HTTP 就绪); 后续 POST 按
+        //   "新表出现新身份才执行整表" 语义决定是否触发 (docs/API.MD 7.1.5)
         // - 恢复定时任务: 直接写入 crons, 既有 30s tick 调度循环按表达式执行
         initTaskStore();
         Map<String, Object> restoredTasks = loadTaskStore();
@@ -519,22 +538,18 @@ public class kisama {
                 this.crons.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
             }
         }
-        if (!this.onetime.isEmpty() && this.ONETIME_EXECUTED.compareAndSet(false, true)) {
+        if (!this.onetime.isEmpty()) {
             this.scheduler.submit(() -> {
-                try {
-                    for (int i = 0; i < this.onetime.size(); i++) {
-                        String cmd = this.onetime.get(i);
-                        Map<String, Object> r = executeCommandSync(cmd, null);
-                        Map<String, Object> logEntry = new LinkedHashMap<>();
-                        logEntry.put("ts", java.time.Instant.now().toString());
-                        logEntry.put("cmd", cmd);
-                        logEntry.put("output", r.get("result"));
-                        logEntry.put("exitcode", r.get("exitcode"));
-                        logEntry.put("type", "onetime");
-                        appendLogWithCap(this.onetime_log, logEntry);
+                synchronized (this.onetimeLaunchLock) {
+                    try {
+                        List<String> snapshot;
+                        synchronized (this.onetime) {
+                            snapshot = new ArrayList<>(this.onetime);
+                        }
+                        executeOnetimeTableLocked(snapshot);
+                    } catch (Exception e) {
+                        logError("[TaskStore] ❌ 启动任务恢复执行异常 (不影响服务): " + e.getMessage());
                     }
-                } catch (Exception e) {
-                    logError("[TaskStore] ❌ 启动任务恢复执行异常 (不影响服务): " + e.getMessage());
                 }
             });
         }
@@ -588,7 +603,13 @@ public class kisama {
         }
 
         before((req, res) -> {
-            applyCorsHeaders(res);
+            // 🔌 MCP 预检: 仅 POST + Bearer, 不使用 Cookie/凭证语义; 不复用全局宽松 CORS 头 (docs/mcp.MD)
+            String corsEndpoint = req.pathInfo();
+            if ("/mcp".equals(corsEndpoint) || "/api/mcp".equals(corsEndpoint)) {
+                applyMcpCorsHeaders(res);
+            } else {
+                applyCorsHeaders(res);
+            }
         });
 
         // 📡 /api/proxy 前缀的 OPTIONS 路由注册在 options("/*") 之前 (Spark 按注册顺序匹配)——
@@ -596,6 +617,14 @@ public class kisama {
         // handleProxyRelay 本地应答 (agent 统一裁定 CORS) —— 0.6.7 续批, 四端语义统一
         options("/api/proxy/:port", this::handleProxyRelay);
         options("/api/proxy/:port/*", this::handleProxyRelay);
+
+        // 🔌 MCP 预检路由 (注册在 options("/*") 之前): 204 + MCP 专用 CORS 头
+        Route mcpOptions = (req, res) -> {
+            res.status(204);
+            return "";
+        };
+        options("/mcp", mcpOptions);
+        options("/api/mcp", mcpOptions);
 
         options("/*", (req, res) -> {
             res.status(200);
@@ -621,6 +650,38 @@ public class kisama {
             // 直达 handler。携带即拒绝, 合法控制端 (control.py / kisama-skill) 永远不发该头。
             if (req.headers("X-HTTP-Method-Override") != null) {
                 halt(400, this.gson.toJson(Map.of("error", "X-HTTP-Method-Override header is not allowed")));
+            }
+
+            // 🔌 MCP Streamable HTTP (docs/mcp.MD): Bearer 仅对 /mcp 与 /api/mcp 有效,
+            // 不进入原有 ECDSA 验签/AES 解密/响应加密链路; DEBUG 模式下同样要求有效 token。
+            if ("/mcp".equals(endpoint) || "/api/mcp".equals(endpoint)) {
+                if ("OPTIONS".equalsIgnoreCase(req.requestMethod())) {
+                    return;
+                }
+                if (!"POST".equalsIgnoreCase(req.requestMethod())) {
+                    res.header("Allow", "POST, OPTIONS");
+                    res.type("application/json");
+                    halt(405, this.gson.toJson(Map.of("error", "Method Not Allowed")));
+                }
+                String authHeader = req.headers("Authorization");
+                String bearerToken = null;
+                if (authHeader != null) {
+                    java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("^Bearer\\s+(\\S+)$", java.util.regex.Pattern.CASE_INSENSITIVE)
+                            .matcher(authHeader);
+                    if (m.matches()) {
+                        bearerToken = m.group(1);
+                    }
+                }
+                if (bearerToken == null || !this.tempKeyManager.validateMcpToken(bearerToken)) {
+                    res.header("WWW-Authenticate", "Bearer realm=\"kisama-mcp\"");
+                    res.type("application/json");
+                    halt(401, this.gson.toJson(Map.of("error", "Unauthorized: invalid or expired MCP bearer token")));
+                }
+                req.attribute("is_authenticated", true);
+                req.attribute("key_source", "temp");
+                req.attribute("mcp_authenticated", true);
+                return;
             }
 
             // 📡 /api/proxy/* 本地端口反代 (0.6.7): 白名单唯一门禁 (Owner 拍板 2026-11-18,
@@ -791,6 +852,8 @@ public class kisama {
                 payload.put("expires_at", isoGmt((Long) key.get("expires_at")));
                 payload.put("ecdsa", ecdsa);
                 payload.put("ecies", ecies);
+                payload.put("mcp_token", key.get("mcp_token"));
+                payload.put("mcp_expires_at", isoGmt((Long) key.get("expires_at")));
                 res.body(this.gson.toJson(payload));
             } catch (Exception e) {
                 res.status(500);
@@ -1219,69 +1282,71 @@ public class kisama {
 
         post("/api/task/onetime", (req, res) -> {
             res.type("application/json");
-            if (this.ONETIME_EXECUTED.get()) {
-                halt(400, this.gson.toJson(Map.of("status", "error", "message", "Onetime tasks have already been executed in this lifecycle.")));
-            }
             Object b = req.attribute("json_body");
             List<String> tasks = new ArrayList<>();
             if (b instanceof List) {
                 for (Object o : (List<?>) b) tasks.add(String.valueOf(o));
             }
-            if (tasks.isEmpty()) {
-                // 💾 0.5.7: 空列表=清空+落盘, 不执行、不消费 ONETIME_EXECUTED (对齐 py/js/go 清空语义)
-                this.onetime.clear();
-                boolean persisted = saveTaskStore();
-                return this.gson.toJson(Map.of("status", "ok", "count", 0, "message", "Task list is empty.", "persisted", persisted));
-            }
-            if (!this.ONETIME_EXECUTED.compareAndSet(false, true)) {
-                halt(400, this.gson.toJson(Map.of("status", "error", "message", "Onetime tasks can only be executed once per lifecycle.")));
-            }
-            this.onetime.clear();
-            this.onetime.addAll(tasks);
             List<Map<String, Object>> executed = new ArrayList<>();
-            for (int i = 0; i < this.onetime.size(); i++) {
-                Map<String, Object> r = executeCommandSync(this.onetime.get(i), null);
-                Map<String, Object> entry = Map.of(
-                        "index", i,
-                        "cmd", this.onetime.get(i),
-                        "exitcode", r.get("exitcode"),
-                        "output", r.get("result"),
-                        "status", ((int) r.get("exitcode") == 0 ? "ok " : "error ")
-                );
-                this.onetime_log.add(Map.of("ts", new Date().toString(), "cmd", this.onetime.get(i), "output", r.get("result"), "exitcode", r.get("exitcode"), "type", "onetime"));
-                executed.add(entry);
+            List<String> normalized;
+            boolean persisted;
+            // 串行锁覆盖: 旧表副本→规范化→身份差集→替换当前表→先落盘→条件执行整表
+            synchronized (this.onetimeLaunchLock) {
+                List<String> oldTasks;
+                synchronized (this.onetime) {
+                    oldTasks = new ArrayList<>(this.onetime);
+                }
+                // 🪪 0.6.2: 身份感知规范化盖章 (响应回显规范化后的表; 空表=清空, 不经规范化)
+                normalized = tasks.isEmpty() ? new ArrayList<>() : normalizeOnetimeTasks(tasks, oldTasks);
+                boolean needsLaunch = !normalized.isEmpty() && onetimeNeedsLaunch(oldTasks, normalized);
+                this.onetime.clear();
+                this.onetime.addAll(normalized);
+                persisted = saveTaskStore();
+                if (needsLaunch) {
+                    List<Map<String, Object>> raw = executeOnetimeTableLocked(new ArrayList<>(normalized));
+                    for (int i = 0; i < raw.size(); i++) {
+                        Map<String, Object> r = raw.get(i);
+                        Map<String, Object> entry = new LinkedHashMap<>();
+                        entry.put("index", i);
+                        entry.put("cmd", r.get("cmd"));
+                        entry.put("exitcode", r.get("exitcode"));
+                        entry.put("output", r.get("output"));
+                        entry.put("status", ((Number) r.get("exitcode")).intValue() == 0 ? "ok" : "error");
+                        executed.add(entry);
+                    }
+                }
             }
-            boolean persisted = saveTaskStore();
-            return this.gson.toJson(Map.of("status", "ok", "count", this.onetime.size(), "tasks", this.onetime, "executed", executed, "persisted", persisted));
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("status", "ok");
+            resp.put("count", normalized.size());
+            resp.put("tasks", normalized);
+            resp.put("executed", executed);
+            resp.put("persisted", persisted);
+            return this.gson.toJson(resp);
         });
 
         Object taskExecuteHandler = (Route) (req, res) -> {
             res.type("application/json");
-            if (this.onetime.isEmpty()) {
-                return this.gson.toJson(Map.of("status", "ok", "executed", 0, "results", new ArrayList<>(), "message", "No tasks configured to execute."));
-            }
             List<Map<String, Object>> executed = new ArrayList<>();
-            for (String cmd : new ArrayList<>(this.onetime)) {
-                Map<String, Object> r = executeCommandSync(cmd, null);
-                executed.add(Map.of(
-                        "cmd", cmd,
-                        "exitcode", r.get("exitcode"),
-                        "output", r.get("result"),
-                        "timeout", r.get("timeout")
-                ));
-                this.onetime_log.add(Map.of(
-                        "ts", new Date().toString(),
-                        "cmd", cmd,
-                        "output", r.get("result"),
-                        "exitcode", r.get("exitcode"),
-                        "type", "onetime"
-                ));
+            boolean empty;
+            synchronized (this.onetimeLaunchLock) {
+                List<String> snapshot;
+                synchronized (this.onetime) {
+                    snapshot = new ArrayList<>(this.onetime);
+                }
+                empty = snapshot.isEmpty();
+                if (!empty) {
+                    executed = executeOnetimeTableLocked(snapshot);
+                }
             }
-            return this.gson.toJson(Map.of(
-                    "status", "ok",
-                    "executed", executed.size(),
-                    "results", executed
-            ));
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("status", "ok");
+            resp.put("executed", executed.size());
+            resp.put("results", executed);
+            if (empty) {
+                resp.put("message", "No tasks configured to execute.");
+            }
+            return this.gson.toJson(resp);
         };
         post("/api/task/onetime/execute", (Route) taskExecuteHandler);
         post("/api/task/onetime/start", (Route) taskExecuteHandler);
@@ -1313,7 +1378,7 @@ public class kisama {
             persistence.put("store_path", this.taskStorePath);
             persistence.put("last_saved_at", this.taskStoreLastSavedAt);
             Map<String, Object> oneStatus = new LinkedHashMap<>();
-            oneStatus.put("pending", this.onetime.size() > 0);
+            oneStatus.put("pending", this.onetimeLaunching);
             oneStatus.put("count", this.onetime.size());
             Map<String, Object> cronStatus = new LinkedHashMap<>();
             cronStatus.put("active", this.crons.size() > 0);
@@ -1694,9 +1759,31 @@ public class kisama {
         patch("/api/proxy/:port/*", this::handleProxyRelay);
         head("/api/proxy/:port", this::handleProxyRelay);
         head("/api/proxy/:port/*", this::handleProxyRelay);
+        // 🔌 MCP Streamable HTTP (docs/mcp.MD): 单端点 POST, /api/mcp 等价别名;
+        // before 过滤器先做 Bearer 鉴权与非 POST 405 拦截, 这里仍注册兜底路由确保 Allow 头一致
+        post("/mcp", this::handleMcp);
+        post("/api/mcp", this::handleMcp);
+        Route mcpMethodNotAllowed = (req, res) -> {
+            res.header("Allow", "POST, OPTIONS");
+            res.type("application/json");
+            res.status(405);
+            return this.gson.toJson(Map.of("error", "Method Not Allowed"));
+        };
+        get("/mcp", mcpMethodNotAllowed);
+        get("/api/mcp", mcpMethodNotAllowed);
+        delete("/mcp", mcpMethodNotAllowed);
+        delete("/api/mcp", mcpMethodNotAllowed);
+        put("/mcp", mcpMethodNotAllowed);
+        put("/api/mcp", mcpMethodNotAllowed);
+        patch("/mcp", mcpMethodNotAllowed);
+        patch("/api/mcp", mcpMethodNotAllowed);
         get("/", (req, res) -> "kisama-running");
 
         after((req, res) -> {
+            // 🔌 MCP 响应恒为明文 JSON, 不盖 X-Encrypted / X-Agent-Version (docs/mcp.MD)
+            if ("/mcp".equals(req.pathInfo()) || "/api/mcp".equals(req.pathInfo())) {
+                return;
+            }
             // 📡 /api/proxy/* 本地端口反代 (0.6.7, docs/API.MD 11.2): 响应原样透传 ——
             // 不加密、不盖模式头/X-Agent-Version, 上游字节与头保真 (请求侧验签照常)
             if (req.pathInfo() != null && req.pathInfo().startsWith("/api/proxy/")) {
@@ -4003,6 +4090,210 @@ public class kisama {
         logError("[TaskStore] ❌ " + reason);
     }
 
+    // ==================== 🪪 任务元数据行 (0.6.2 契约, docs/API.MD 七) ====================
+    // 任务身份 = 脚本首行保留注释 `kisama-task: id=<创建ms> updated=<修改ms>`
+    // (Unix `#` / Windows `rem` 注释语法, 随脚本逐字往返; POST 设置时规范化盖章:
+    //  同任务内容未变→幂等保留原 id/updated, 内容变化→保留 id 刷新 updated, 全新任务→赋 id=now)
+    private static final String TASK_META_MARK = "kisama-task:";
+
+    private static boolean isTaskMetaLine(String line) {
+        if (line == null) return false;
+        String t = line.trim();
+        if (t.isEmpty()) return false;
+        String rest;
+        if (t.charAt(0) == '#') {
+            rest = t.substring(1).trim();
+        } else if (t.length() >= 3 && t.substring(0, 3).equalsIgnoreCase("rem")
+                && (t.length() == 3 || Character.isWhitespace(t.charAt(3)))) {
+            rest = t.substring(3).trim();
+        } else {
+            return false;
+        }
+        return rest.length() >= TASK_META_MARK.length()
+                && rest.substring(0, TASK_META_MARK.length()).equalsIgnoreCase(TASK_META_MARK);
+    }
+
+    /** 从元数据行取 key=value 数字字段 (field: "id" / "updated"); 缺失返回 null */
+    private static String metaTokenValue(String line, String field) {
+        for (String token : line.trim().split("\\s+")) {
+            int eq = token.indexOf('=');
+            if (eq > 0 && token.substring(0, eq).equalsIgnoreCase(field)) {
+                StringBuilder digits = new StringBuilder();
+                for (char c : token.substring(eq + 1).toCharArray()) {
+                    if (Character.isDigit(c)) digits.append(c);
+                }
+                return digits.length() > 0 ? digits.toString() : null;
+            }
+        }
+        return null;
+    }
+
+    /** 从脚本前 3 行解析元数据行的指定字段 (契约位置: 首行, 或 `#!` shebang 后一行) */
+    private static String taskMetaFieldIn(String script, String field) {
+        if (script == null) return null;
+        String[] lines = script.split("\n", -1);
+        for (int i = 0; i < Math.min(3, lines.length); i++) {
+            if (isTaskMetaLine(lines[i])) return metaTokenValue(lines[i], field);
+        }
+        return null;
+    }
+
+    private static String stripTaskMetaLine(String script) {
+        if (script == null) return "";
+        String[] lines = script.split("\n", -1);
+        for (int i = 0; i < Math.min(3, lines.length); i++) {
+            if (isTaskMetaLine(lines[i])) {
+                StringBuilder sb = new StringBuilder();
+                for (int j = 0; j < lines.length; j++) {
+                    if (j == i) continue;
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(lines[j]);
+                }
+                return sb.toString();
+            }
+        }
+        return script;
+    }
+
+    private static String withTaskMeta(String script, String id, long updated) {
+        String effective = stripTaskMetaLine(script);
+        String comment = System.getProperty("os.name", "").toLowerCase().contains("win") ? "rem" : "#";
+        String line = comment + " " + TASK_META_MARK + " id=" + id + " updated=" + updated;
+        List<String> lines = new ArrayList<>(Arrays.asList(effective.split("\n", -1)));
+        lines.add((lines.size() > 0 && lines.get(0).startsWith("#!")) ? 1 : 0, line);
+        return String.join("\n", lines);
+    }
+
+    /** 身份解析视图: raw 原文 / id 任务身份 (空串=无行) / updated 修改时间 / eff 有效脚本 (剥行 trim) */
+    private static final class ParsedTask {
+        final String raw;
+        final String id;
+        final long updated;
+        final String eff;
+
+        ParsedTask(String raw) {
+            this.raw = raw == null ? "" : raw;
+            String id = taskMetaFieldIn(this.raw, "id");
+            this.id = id == null ? "" : id;
+            String u = taskMetaFieldIn(this.raw, "updated");
+            long t = 0;
+            if (u != null) {
+                try {
+                    t = Long.parseLong(u);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            this.updated = t;
+            this.eff = stripTaskMetaLine(this.raw).trim();
+        }
+    }
+
+    /** 身份感知整表规范化 (启动任务): 匹配优先级 id 跨位置 > 有效脚本全等 (任一侧无行时);
+     *  存量中未被入参匹配的条目删除 (整表替换语义不变) */
+    private static List<String> normalizeOnetimeTasks(List<String> incoming, List<String> stored) {
+        long now = System.currentTimeMillis();
+        String nowId = String.valueOf(now);
+        List<ParsedTask> sp = new ArrayList<>();
+        for (String s : (stored == null ? Collections.<String>emptyList() : stored)) sp.add(new ParsedTask(s));
+        Set<Integer> consumed = new HashSet<>();
+        List<String> out = new ArrayList<>();
+        for (String raw : (incoming == null ? Collections.<String>emptyList() : incoming)) {
+            ParsedTask p = new ParsedTask(raw);
+            int hit = -1;
+            if (!p.id.isEmpty()) {
+                for (int i = 0; i < sp.size(); i++) {
+                    if (!consumed.contains(i) && sp.get(i).id.equals(p.id)) {
+                        hit = i;
+                        break;
+                    }
+                }
+            }
+            if (hit < 0) {
+                for (int i = 0; i < sp.size(); i++) {
+                    if (!consumed.contains(i) && sp.get(i).eff.equals(p.eff) && (p.id.isEmpty() || sp.get(i).id.isEmpty())) {
+                        hit = i;
+                        break;
+                    }
+                }
+            }
+            if (hit < 0) {
+                // 全新任务: 赋 id=now (入参行被剥掉, 面板暂授的 id 以响应回显为准)
+                out.add(withTaskMeta(p.eff, nowId, now));
+                continue;
+            }
+            ParsedTask s = sp.get(hit);
+            consumed.add(hit);
+            if (s.eff.equals(p.eff)) {
+                // 内容未变: 幂等保留原 id/updated; 存量无行 (旧版遗留) 则采纳入参 id
+                if (!s.id.isEmpty()) {
+                    out.add(withTaskMeta(s.raw, s.id, s.updated));
+                } else {
+                    out.add(withTaskMeta(s.raw, p.id.isEmpty() ? nowId : p.id, p.updated > 0 ? p.updated : now));
+                }
+                continue;
+            }
+            // 内容变化: 保留身份 (存量 id 优先, 存量无行采纳入参 id), 刷新修改时间
+            String keepId = !s.id.isEmpty() ? s.id : (!p.id.isEmpty() ? p.id : nowId);
+            out.add(withTaskMeta(p.eff, keepId, now));
+        }
+        return out;
+    }
+
+    /** 启动任务身份: 元数据 id (无则空串) + 剥掉元数据行后的有效脚本 */
+    private static String onetimeTaskIdentity(String script) {
+        ParsedTask p = new ParsedTask(script);
+        return p.id + "\u0000" + p.eff;
+    }
+
+    /** 新表中是否存在旧表没有的任务身份 (多重集差集); 仅删除/重排/元数据 updated 变化不触发 */
+    private static boolean onetimeNeedsLaunch(List<String> oldTasks, List<String> newTasks) {
+        Map<String, Integer> oldCounts = new HashMap<>();
+        if (oldTasks != null) {
+            for (String s : oldTasks) {
+                String key = onetimeTaskIdentity(s);
+                Integer n = oldCounts.get(key);
+                oldCounts.put(key, n == null ? 1 : n + 1);
+            }
+        }
+        if (newTasks != null) {
+            for (String s : newTasks) {
+                String key = onetimeTaskIdentity(s);
+                Integer n = oldCounts.get(key);
+                if (n == null || n <= 0) return true;
+                oldCounts.put(key, n - 1);
+            }
+        }
+        return false;
+    }
+
+    /** 执行给定启动任务快照并写日志环, 返回 [{cmd,exitcode,output,timeout}];
+     *  调用方须持有 onetimeLaunchLock; 本方法维护 onetimeLaunching 执行中标志 */
+    private List<Map<String, Object>> executeOnetimeTableLocked(List<String> tasks) {
+        List<Map<String, Object>> results = new ArrayList<>();
+        this.onetimeLaunching = true;
+        try {
+            for (String cmd : tasks) {
+                Map<String, Object> r = executeCommandSync(cmd, null);
+                Map<String, Object> logEntry = new LinkedHashMap<>();
+                logEntry.put("ts", new Date().toString());
+                logEntry.put("cmd", cmd);
+                logEntry.put("output", r.get("result"));
+                logEntry.put("exitcode", r.get("exitcode"));
+                logEntry.put("type", "onetime");
+                appendLogWithCap(this.onetime_log, logEntry);
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("cmd", cmd);
+                item.put("exitcode", r.get("exitcode"));
+                item.put("output", r.get("result"));
+                item.put("timeout", r.get("timeout"));
+                results.add(item);
+            }
+        } finally {
+            this.onetimeLaunching = false;
+        }
+        return results;
+    }
+
     // 原子落盘 (内存任务快照 → 加密 → tmp+move); 返回是否成功 (未启用/只读/失败均返回 false, 不抛出)
     private boolean saveTaskStore() {
         if (!this.taskStoreEnabled || this.taskStoreLocked) {
@@ -5394,9 +5685,16 @@ public class kisama {
     private void applyCorsHeaders(spark.Response res) {
         res.raw().setHeader("Access-Control-Allow-Origin", "*");
         res.raw().setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-        res.raw().setHeader("Access-Control-Allow-Headers", "content-type, user-agent, authorization, x-nonce, x-timestamp, x-auth-token, x-aes-encrypted, x-debug,x-chunk-id,x-file-name,x-file-path,x-total-chunks");
+        res.raw().setHeader("Access-Control-Allow-Headers", "content-type, user-agent, authorization, x-nonce, x-timestamp, x-auth-token, x-aes-encrypted, x-debug,x-chunk-id,x-file-name,x-file-path,x-total-chunks, mcp-protocol-version, mcp-method, mcp-name");
         res.raw().setHeader("Access-Control-Expose-Headers", "x-encrypted, x-agent-version, x-file-size, x-original-path");
         res.raw().setHeader("Access-Control-Max-Age", "86400");
+    }
+
+    private void applyMcpCorsHeaders(spark.Response res) {
+        res.raw().setHeader("Access-Control-Allow-Origin", "*");
+        res.raw().setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+        res.raw().setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name");
+        res.raw().setHeader("Access-Control-Max-Age", "600");
     }
 
     private void appendLogWithCap(List<Map<String, Object>> logList, Map<String, Object> entry) {
@@ -6758,6 +7056,771 @@ public class kisama {
         return KeyFactory.getInstance("EC", "BC").generatePublic(spec);
     }
 
+    // ==================== 🔌 MCP Streamable HTTP 适配 (0.7.3, docs/mcp.MD) ====================
+    // - 认证复用 /api/tempkey 扁平字段 mcp_token (Bearer 仅 /mcp 与 /api/mcp 有效)
+    // - 无状态 JSON-RPC 2.0, application/json, 兼容 2026-07-28 与 2025-11-25
+    // - 工具调用经本机回环复用既有 /api/* 路由 (临时 ECDSA 私钥签名 + AES 响应解密)
+    // - 不暴露 /api/tempkey (防自我续期) 与终端 WS / 反代数据面
+    private static final String MCP_PROTOCOL_VERSION_MODERN = "2026-07-28";
+    private static final String MCP_PROTOCOL_VERSION_LEGACY = "2025-11-25";
+    private static final List<String> MCP_PROTOCOL_VERSIONS =
+            Collections.unmodifiableList(Arrays.asList(MCP_PROTOCOL_VERSION_MODERN, MCP_PROTOCOL_VERSION_LEGACY));
+    private static final int MCP_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+    private static final int MCP_MAX_OUTPUT_BYTES = 1024 * 1024;
+
+    private static final class McpInvalidParams extends Exception {
+        McpInvalidParams(String message) {
+            super(message);
+        }
+    }
+
+    private static final class McpCallOutcome {
+        final Object data;
+        final boolean isError;
+
+        McpCallOutcome(Object data, boolean isError) {
+            this.data = data;
+            this.isError = isError;
+        }
+    }
+
+    private static final class McpLoopbackResult {
+        final int status;
+        final Object data;
+
+        McpLoopbackResult(int status, Object data) {
+            this.status = status;
+            this.data = data;
+        }
+    }
+
+    private static Map<String, Object> mcpProps(Object... pairs) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < pairs.length; i += 2) {
+            m.put(String.valueOf(pairs[i]), pairs[i + 1]);
+        }
+        return m;
+    }
+
+    private static List<String> mcpNames(String... values) {
+        return new ArrayList<>(Arrays.asList(values));
+    }
+
+    private static Map<String, Object> mcpStr(String description) {
+        return mcpProps("type", "string", "description", description);
+    }
+
+    private static Map<String, Object> mcpBool(String description, Boolean dflt) {
+        Map<String, Object> m = mcpProps("type", "boolean", "description", description);
+        if (dflt != null) m.put("default", dflt);
+        return m;
+    }
+
+    private static Map<String, Object> mcpInt(String description, Integer dflt) {
+        Map<String, Object> m = mcpProps("type", "integer", "description", description);
+        if (dflt != null) m.put("default", dflt);
+        return m;
+    }
+
+    private static Map<String, Object> mcpArr(String description, Object items) {
+        return mcpProps("type", "array", "items", items, "description", description);
+    }
+
+    private static Map<String, Object> mcpObj(String description) {
+        return mcpObj(description, null);
+    }
+
+    private static Map<String, Object> mcpObj(String description, Object additionalProperties) {
+        Map<String, Object> m = mcpProps("type", "object", "description", description);
+        if (additionalProperties != null) m.put("additionalProperties", additionalProperties);
+        return m;
+    }
+
+    private static Map<String, Object> mcpEnum(String description, String... values) {
+        return mcpProps("type", "string", "enum", new ArrayList<>(Arrays.asList(values)), "description", description);
+    }
+
+    private static Map<String, Object> mcpTool(String name, String description, Map<String, Object> properties,
+                                               List<String> required, String method, String path,
+                                               String bodyMode, String bodyField, List<String> queryArgs,
+                                               boolean readonly, boolean destructive) {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "object");
+        schema.put("properties", properties == null ? new LinkedHashMap<String, Object>() : properties);
+        if (required != null && !required.isEmpty()) schema.put("required", new ArrayList<>(required));
+        Map<String, Object> annotations = new LinkedHashMap<>();
+        annotations.put("title", name);
+        annotations.put("readOnlyHint", readonly);
+        annotations.put("destructiveHint", destructive);
+        annotations.put("openWorldHint", false);
+        Map<String, Object> tool = new LinkedHashMap<>();
+        tool.put("name", name);
+        tool.put("description", description);
+        tool.put("inputSchema", schema);
+        tool.put("annotations", annotations);
+        tool.put("_method", method);
+        tool.put("_path", path);
+        tool.put("_bodyMode", bodyMode);
+        tool.put("_bodyField", bodyField);
+        tool.put("_queryArgs", queryArgs == null ? new ArrayList<String>() : new ArrayList<>(queryArgs));
+        return tool;
+    }
+
+    private static Map<String, Object> mcpResource(String uri, String name, String description, String tool) {
+        Map<String, Object> r = new LinkedHashMap<>();
+        r.put("uri", uri);
+        r.put("name", name);
+        r.put("description", description);
+        r.put("mimeType", "application/json");
+        r.put("_tool", tool);
+        return r;
+    }
+
+    private static List<Map<String, Object>> buildMcpTools() {
+        List<Map<String, Object>> tools = new ArrayList<>();
+        tools.add(mcpTool("kisama_baseinfo", "获取代理端基础信息 (已剥离 session_key/noise_key)",
+                mcpProps(), null, "GET", "/api/baseinfo", null, null, null, true, false));
+        tools.add(mcpTool("kisama_status", "获取代理端实时监控状态 (CPU/内存/磁盘/网络)",
+                mcpProps(), null, "GET", "/api/status", null, null, null, true, false));
+        tools.add(mcpTool("kisama_exec", "在代理端执行一条非交互式系统命令 (破坏性)",
+                mcpProps("cmd", mcpStr("要执行的命令"), "cwd", mcpStr("工作目录 (可选)"),
+                        "env", mcpObj("额外环境变量 (可选)", mcpStr("环境变量值"))),
+                mcpNames("cmd"), "POST", "/api/exec", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_file_list", "列出远程目录文件",
+                mcpProps("path", mcpStr("目录路径"), "recursive", mcpBool("是否递归", false)),
+                null, "POST", "/api/file/list", "args", null, null, true, false));
+        tools.add(mcpTool("kisama_file_cat", "查看远程文本文件内容",
+                mcpProps("path", mcpStr("文件路径")), mcpNames("path"),
+                "POST", "/api/file/cat", "args", null, null, true, false));
+        tools.add(mcpTool("kisama_file_authority_get", "查询远程路径权限",
+                mcpProps("paths", mcpArr("路径列表", mcpStr("路径"))), mcpNames("paths"),
+                "POST", "/api/file/authority", "args", null, null, true, false));
+        tools.add(mcpTool("kisama_file_authority_set", "设置远程路径权限 (破坏性)",
+                mcpProps("permissions", mcpObj("路径到权限模式 (如 644) 的映射", mcpStr("权限模式")),
+                        "recursive", mcpBool("是否递归", false)),
+                mcpNames("permissions"), "PUT", "/api/file/authority", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_file_mkdir", "新建远程目录 (写入)",
+                mcpProps("path", mcpStr("新目录路径")), mcpNames("path"),
+                "POST", "/api/file/new", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_file_move", "移动/重命名远程文件或目录 (破坏性)",
+                mcpProps("mapping", mcpObj("源路径到目标路径的映射", mcpStr("目标路径"))),
+                mcpNames("mapping"), "PUT", "/api/file", "raw", "mapping", null, false, true));
+        tools.add(mcpTool("kisama_file_copy", "复制远程文件或目录 (写入)",
+                mcpProps("mapping", mcpObj("源路径到目标路径的映射", mcpStr("目标路径"))),
+                mcpNames("mapping"), "POST", "/api/file/cp", "raw", "mapping", null, false, true));
+        tools.add(mcpTool("kisama_file_delete", "删除远程文件或目录 (破坏性)",
+                mcpProps("paths", mcpArr("待删除路径列表", mcpStr("路径"))), mcpNames("paths"),
+                "DELETE", "/api/file", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_file_upload", "上传文件内容 (base64, 支持分块) (破坏性)",
+                mcpProps("path", mcpStr("目标目录或文件路径"), "filename", mcpStr("文件名 (path 为目录时必填)"),
+                        "content", mcpStr("文件内容 base64"), "chunk_id", mcpInt("分块索引 (可选)", null),
+                        "total_chunks", mcpInt("总分块数 (可选)", null)),
+                mcpNames("path", "content"), "POST", "/api/file", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_file_download", "下载远程文件 (返回 base64 内容)",
+                mcpProps("path", mcpStr("文件路径")), mcpNames("path"),
+                "POST", "/api/file/download", "args", null, null, true, false));
+        tools.add(mcpTool("kisama_file_zip", "创建或覆盖 ZIP 压缩包 (写入)",
+                mcpProps("path", mcpStr("目标 zip 路径"), "items", mcpArr("待压缩条目", mcpStr("条目")),
+                        "flat", mcpBool("目录内容不带顶层前缀", false)),
+                mcpNames("path", "items"), "POST", "/api/file/zip", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_file_unzip", "解压 ZIP 压缩包 (破坏性)",
+                mcpProps("path", mcpStr("zip 路径"), "dest_path", mcpStr("解压目标目录 (可选)"),
+                        "overwrite", mcpBool("是否覆盖已有文件", true),
+                        "entries", mcpArr("仅解压匹配条目", mcpStr("条目"))),
+                mcpNames("path"), "POST", "/api/file/unzip", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_task_onetime_get", "获取启动任务列表",
+                mcpProps(), null, "GET", "/api/task/onetime", null, null, null, true, false));
+        tools.add(mcpTool("kisama_task_onetime_set", "设置启动任务整表 (破坏性)",
+                mcpProps("tasks", mcpArr("启动任务脚本列表", mcpStr("脚本"))), mcpNames("tasks"),
+                "POST", "/api/task/onetime", "raw", "tasks", null, false, true));
+        tools.add(mcpTool("kisama_task_onetime_execute", "手动触发启动任务执行 (破坏性)",
+                mcpProps(), null, "POST", "/api/task/onetime/execute", null, null, null, false, true));
+        tools.add(mcpTool("kisama_task_cron_get", "获取定时任务映射",
+                mcpProps(), null, "GET", "/api/task/cron", null, null, null, true, false));
+        tools.add(mcpTool("kisama_task_cron_set", "设置定时任务整表 (破坏性)",
+                mcpProps("tasks", mcpObj("Cron 表达式到命令的映射", mcpStr("命令"))), mcpNames("tasks"),
+                "POST", "/api/task/cron", "raw", "tasks", null, false, true));
+        tools.add(mcpTool("kisama_task_status", "获取任务模块与持久化状态",
+                mcpProps(), null, "GET", "/api/task/status", null, null, null, true, false));
+        tools.add(mcpTool("kisama_task_log_get", "查询任务执行日志",
+                mcpProps("kind", mcpEnum("日志类型", "onetime", "cron"), "limit", mcpInt("返回条数 1-100", 100)),
+                mcpNames("kind"), "GET", "/api/task/log/{kind}", null, null, mcpNames("limit"), true, false));
+        tools.add(mcpTool("kisama_task_log_clear", "清空任务执行日志 (破坏性)",
+                mcpProps("kind", mcpEnum("日志类型", "onetime", "cron")), mcpNames("kind"),
+                "DELETE", "/api/task/log/{kind}", null, null, null, false, true));
+        tools.add(mcpTool("kisama_task_log_summary", "获取任务日志统计摘要",
+                mcpProps(), null, "GET", "/api/task/log/summary", null, null, null, true, false));
+        tools.add(mcpTool("kisama_argo_list", "查询 Cloudflare 临时隧道列表",
+                mcpProps(), null, "GET", "/api/argo", null, null, null, true, false));
+        tools.add(mcpTool("kisama_argo_create", "创建 Cloudflare 临时隧道 (可绑定 shz.al 上报) (破坏性)",
+                mcpProps("port", mcpInt("转发端口 (缺省 agent 端口)", null),
+                        "duplicate", mcpBool("允许同端口重复创建", null),
+                        "quic", mcpBool("使用 QUIC 边缘", null),
+                        "shz", mcpBool("创建后上报 shz.al", null),
+                        "shz_name", mcpStr("shz 上报名 (可选)"),
+                        "shz_key", mcpStr("shz 管理密钥 (可选)")),
+                null, "POST", "/api/argo", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_argo_delete", "删除指定端口的临时隧道 (破坏性)",
+                mcpProps("port", mcpInt("转发端口", null), "tunnel_domain", mcpStr("同端口多隧道时定位域名")),
+                mcpNames("port"), "DELETE", "/api/argo", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_argo_bind", "给隧道绑定 shz.al 上报 (破坏性)",
+                mcpProps("port", mcpInt("转发端口", null), "tunnel_domain", mcpStr("隧道域名 (可选)"),
+                        "shz_name", mcpStr("shz 上报名 (可选)"), "shz_key", mcpStr("shz 管理密钥 (可选)")),
+                mcpNames("port"), "POST", "/api/argo/bind", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_argo_unbind", "解绑隧道的 shz.al 上报 (破坏性)",
+                mcpProps("port", mcpInt("转发端口", null), "tunnel_domain", mcpStr("隧道域名 (可选)")),
+                mcpNames("port"), "DELETE", "/api/argo/bind", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_hub_status", "查询 kisama-hub 中继状态与动态注册列表",
+                mcpProps(), null, "GET", "/api/hub", null, null, null, true, false));
+        tools.add(mcpTool("kisama_hub_register", "动态注册到 kisama-hub (破坏性)",
+                mcpProps("hub", mcpStr("hub 地址 (http/https)"), "kname", mcpStr("注册名"),
+                        "ports", mcpArr("端口列表 (可选)", mcpProps("type", "integer")),
+                        "group", mcpStr("节点分组 (可选)")),
+                mcpNames("hub", "kname"), "POST", "/api/hub", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_hub_unregister", "注销一条 kisama-hub 动态注册 (破坏性)",
+                mcpProps("kname", mcpStr("注册名")), mcpNames("kname"),
+                "DELETE", "/api/hub", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_proxy_config_get", "查询本地端口反代白名单配置",
+                mcpProps(), null, "GET", "/api/proxy/config", null, null, null, true, false));
+        tools.add(mcpTool("kisama_proxy_config_set", "覆盖设置反代运行时端口白名单 (破坏性)",
+                mcpProps("ports", mcpArr("端口列表", mcpProps("type", "integer")),
+                        "scope", mcpEnum("分组 (缺省 local)", "local", "hub")),
+                mcpNames("ports"), "POST", "/api/proxy/config", "args", null, null, false, true));
+        tools.add(mcpTool("kisama_proxy_config_clear", "清空反代运行时端口白名单并回落 env (破坏性)",
+                mcpProps("scope", mcpEnum("分组 (缺省全部)", "local", "hub")),
+                null, "DELETE", "/api/proxy/config", null, null, mcpNames("scope"), false, true));
+        return tools;
+    }
+
+    private static final List<Map<String, Object>> MCP_TOOLS =
+            Collections.unmodifiableList(buildMcpTools());
+    private static final Map<String, Map<String, Object>> MCP_TOOL_MAP = buildMcpToolMap();
+    private static final List<Map<String, Object>> MCP_RESOURCES = buildMcpResources();
+    private static final Map<String, Map<String, Object>> MCP_RESOURCE_MAP = buildMcpResourceMap();
+
+    private static Map<String, Map<String, Object>> buildMcpToolMap() {
+        Map<String, Map<String, Object>> m = new LinkedHashMap<>();
+        for (Map<String, Object> tool : MCP_TOOLS) m.put((String) tool.get("name"), tool);
+        return m;
+    }
+
+    private static List<Map<String, Object>> buildMcpResources() {
+        List<Map<String, Object>> resources = new ArrayList<>();
+        resources.add(mcpResource("kisama-agent://baseinfo", "baseinfo",
+                "代理端基础信息 (已脱敏)", "kisama_baseinfo"));
+        resources.add(mcpResource("kisama-agent://status", "status",
+                "代理端实时状态", "kisama_status"));
+        resources.add(mcpResource("kisama-agent://task/log/summary", "task-log-summary",
+                "任务日志统计摘要", "kisama_task_log_summary"));
+        resources.add(mcpResource("kisama-agent://argo", "argo",
+                "临时隧道列表", "kisama_argo_list"));
+        resources.add(mcpResource("kisama-agent://hub", "hub",
+                "hub 中继状态", "kisama_hub_status"));
+        resources.add(mcpResource("kisama-agent://proxy/config", "proxy-config",
+                "反代白名单配置", "kisama_proxy_config_get"));
+        return resources;
+    }
+
+    private static Map<String, Map<String, Object>> buildMcpResourceMap() {
+        Map<String, Map<String, Object>> m = new LinkedHashMap<>();
+        for (Map<String, Object> r : MCP_RESOURCES) m.put((String) r.get("uri"), r);
+        return m;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object mcpJsonToJava(JsonElement el) {
+        if (el == null || el.isJsonNull()) return null;
+        if (el.isJsonPrimitive()) {
+            JsonPrimitive p = el.getAsJsonPrimitive();
+            if (p.isBoolean()) return p.getAsBoolean();
+            if (p.isString()) return p.getAsString();
+            if (p.isNumber()) {
+                String s = p.getAsString();
+                try {
+                    return Long.parseLong(s);
+                } catch (NumberFormatException e) {
+                    try {
+                        return Double.parseDouble(s);
+                    } catch (NumberFormatException ignored) {
+                        return p.getAsNumber();
+                    }
+                }
+            }
+        }
+        if (el.isJsonArray()) {
+            List<Object> list = new ArrayList<>();
+            for (JsonElement item : el.getAsJsonArray()) list.add(mcpJsonToJava(item));
+            return list;
+        }
+        if (el.isJsonObject()) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            for (Map.Entry<String, JsonElement> e : el.getAsJsonObject().entrySet()) {
+                map.put(e.getKey(), mcpJsonToJava(e.getValue()));
+            }
+            return map;
+        }
+        return null;
+    }
+
+    private static Map<String, Object> mcpPublicMap(Map<String, Object> source) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : source.entrySet()) {
+            if (!e.getKey().startsWith("_")) out.put(e.getKey(), e.getValue());
+        }
+        return out;
+    }
+
+    private static void mcpValidateArgs(Map<String, Object> spec, Map<String, Object> args) throws McpInvalidParams {
+        if (args == null) throw new McpInvalidParams("arguments must be an object");
+        Map<String, Object> schema = (Map<String, Object>) spec.get("inputSchema");
+        Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+        Object requiredObj = schema.get("required");
+        if (requiredObj instanceof List) {
+            for (Object reqObj : (List<?>) requiredObj) {
+                String req = String.valueOf(reqObj);
+                if (!args.containsKey(req) || args.get(req) == null) {
+                    throw new McpInvalidParams("Missing required argument: " + req);
+                }
+            }
+        }
+        for (Map.Entry<String, Object> e : args.entrySet()) {
+            String key = e.getKey();
+            Object value = e.getValue();
+            if (value == null || props == null || !props.containsKey(key)) continue;
+            Map<String, Object> propSchema = (Map<String, Object>) props.get(key);
+            Object expectedObj = propSchema.get("type");
+            String expected = expectedObj == null ? "" : String.valueOf(expectedObj);
+            boolean ok = true;
+            if ("string".equals(expected)) {
+                ok = value instanceof String;
+            } else if ("boolean".equals(expected)) {
+                ok = value instanceof Boolean;
+            } else if ("integer".equals(expected)) {
+                ok = value instanceof Byte || value instanceof Short || value instanceof Integer
+                        || value instanceof Long;
+                if (!ok && (value instanceof Double || value instanceof Float)) {
+                    double d = ((Number) value).doubleValue();
+                    ok = !Double.isNaN(d) && !Double.isInfinite(d) && d == Math.floor(d);
+                } else if (!ok && value instanceof java.math.BigDecimal) {
+                    ok = ((java.math.BigDecimal) value).stripTrailingZeros().scale() <= 0;
+                }
+            } else if ("number".equals(expected)) {
+                ok = value instanceof Number;
+            } else if ("array".equals(expected)) {
+                ok = value instanceof List;
+            } else if ("object".equals(expected)) {
+                ok = value instanceof Map;
+            }
+            if (!ok) throw new McpInvalidParams("Invalid type for argument: " + key);
+            Object enumObj = propSchema.get("enum");
+            if (enumObj instanceof List && !((List<?>) enumObj).contains(value)) {
+                throw new McpInvalidParams("Invalid value for argument: " + key);
+            }
+        }
+    }
+
+    private static byte[] mcpTruncateUtf8(byte[] raw, int limit) {
+        if (raw.length <= limit) return raw;
+        int i = 0;
+        while (i < raw.length) {
+            int b = raw[i] & 0xFF;
+            int n;
+            if ((b & 0x80) == 0) n = 1;
+            else if ((b & 0xE0) == 0xC0) n = 2;
+            else if ((b & 0xF0) == 0xE0) n = 3;
+            else if ((b & 0xF8) == 0xF0) n = 4;
+            else n = 1;
+            if (i + n > limit) break;
+            i += n;
+        }
+        return Arrays.copyOf(raw, Math.min(i, raw.length));
+    }
+
+    private Map<String, Object> mcpToolResult(Object data, boolean isError) {
+        String text;
+        try {
+            text = this.mcpGson.toJson(data);
+        } catch (Exception e) {
+            text = String.valueOf(data);
+        }
+        if (text == null) text = "null";
+        byte[] rawText = text.getBytes(StandardCharsets.UTF_8);
+        boolean truncated = rawText.length > MCP_MAX_OUTPUT_BYTES;
+        if (truncated) {
+            text = new String(mcpTruncateUtf8(rawText, MCP_MAX_OUTPUT_BYTES), StandardCharsets.UTF_8)
+                    + "\n...[truncated]";
+        }
+        Map<String, Object> contentItem = new LinkedHashMap<>();
+        contentItem.put("type", "text");
+        contentItem.put("text", text);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("content", Collections.singletonList(contentItem));
+        result.put("isError", isError);
+        if (truncated) {
+            result.put("truncated", true);
+            result.put("structuredContent", mcpProps("truncated", true));
+        } else {
+            result.put("structuredContent", data);
+        }
+        return result;
+    }
+
+    private static Map<String, Object> mcpServerCapabilities() {
+        Map<String, Object> toolsCap = new LinkedHashMap<>();
+        toolsCap.put("listChanged", false);
+        Map<String, Object> resourcesCap = new LinkedHashMap<>();
+        resourcesCap.put("subscribe", false);
+        resourcesCap.put("listChanged", false);
+        Map<String, Object> caps = new LinkedHashMap<>();
+        caps.put("tools", toolsCap);
+        caps.put("resources", resourcesCap);
+        return caps;
+    }
+
+    private Map<String, Object> mcpServerInfo() {
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("name", "kisama-agent");
+        info.put("version", AGENT_VERSION);
+        return info;
+    }
+
+    private String mcpError(spark.Response res, Object id, int code, String message, int httpStatus) {
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("code", code);
+        err.put("message", message);
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("jsonrpc", "2.0");
+        root.put("id", id);
+        root.put("error", err);
+        res.status(httpStatus);
+        res.type("application/json");
+        return this.mcpGson.toJson(root);
+    }
+
+    private String mcpSuccess(spark.Response res, Object id, Map<String, Object> result, boolean modern) {
+        Map<String, Object> outResult = result;
+        if (modern) {
+            outResult = new LinkedHashMap<>(result);
+            if (!outResult.containsKey("resultType")) outResult.put("resultType", "complete");
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("jsonrpc", "2.0");
+        root.put("id", id);
+        root.put("result", outResult);
+        res.status(200);
+        res.type("application/json");
+        return this.mcpGson.toJson(root);
+    }
+
+    private McpLoopbackResult mcpLoopback(String method, String path, Map<String, String> query, Object body)
+            throws Exception {
+        String host = this.HOST;
+        if (host == null || host.isEmpty() || "0.0.0.0".equals(host)) host = "127.0.0.1";
+        else if ("::".equals(host) || "0:0:0:0:0:0:0:0".equals(host)) host = "::1";
+        if (host.contains(":") && !host.startsWith("[")) host = "[" + host + "]";
+        StringBuilder url = new StringBuilder("http://").append(host).append(':').append(this.PORT).append(path);
+        if (query != null && !query.isEmpty()) {
+            url.append('?');
+            boolean first = true;
+            for (Map.Entry<String, String> e : query.entrySet()) {
+                if (!first) url.append('&');
+                first = false;
+                url.append(URLEncoder.encode(e.getKey(), "UTF-8"));
+                url.append('=');
+                url.append(URLEncoder.encode(e.getValue(), "UTF-8"));
+            }
+        }
+        String bodyStr = body == null ? "" : this.mcpGson.toJson(body);
+        HttpRequest.Builder rb = HttpRequest.newBuilder()
+                .uri(URI.create(url.toString()))
+                .timeout(Duration.ofSeconds(30))
+                .header("User-Agent", "kisama-mcp-internal");
+        if (!bodyStr.isEmpty()) {
+            rb.header("Content-Type", "application/json");
+        }
+        boolean publicRead = "GET".equals(method)
+                && ("/api/baseinfo".equals(path) || "/api/status".equals(path));
+        if (!publicRead) {
+            PrivateKey sk = this.tempKeyManager.getActiveEcdsaSk();
+            if (sk == null) throw new IllegalStateException("No active temp key grant");
+            String timestamp = String.valueOf(System.currentTimeMillis() / 1000);
+            byte[] nonceBytes = new byte[16];
+            new SecureRandom().nextBytes(nonceBytes);
+            String nonce = bytesToHex(nonceBytes);
+            String bodyHash = bodyStr.isEmpty() ? ""
+                    : bytesToHex(MessageDigest.getInstance("SHA-256")
+                    .digest(bodyStr.getBytes(StandardCharsets.UTF_8)));
+            String message = buildSignatureMessage(method, path, bodyHash, nonce, timestamp);
+            Signature signer = Signature.getInstance("SHA256withECDSA");
+            signer.initSign(sk);
+            signer.update(message.getBytes(StandardCharsets.UTF_8));
+            String authToken = Base64.getEncoder().encodeToString(signer.sign());
+            rb.header("x-nonce", nonce);
+            rb.header("x-timestamp", timestamp);
+            rb.header("x-auth-token", authToken);
+        }
+        HttpRequest.BodyPublisher publisher = bodyStr.isEmpty()
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(bodyStr, StandardCharsets.UTF_8);
+        rb.method(method, publisher);
+        HttpResponse<byte[]> resp = this.mcpHttpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+        byte[] raw = resp.body() == null ? new byte[0] : resp.body();
+        String text = new String(raw, StandardCharsets.UTF_8);
+        String encHeader = resp.headers().firstValue("x-encrypted").orElse("");
+        if ("true".equalsIgnoreCase(encHeader.trim())) {
+            text = decryptAesPayload(text, this.SESSION_KEY);
+            raw = text.getBytes(StandardCharsets.UTF_8);
+        }
+        String contentType = resp.headers().firstValue("content-type").orElse("");
+        Object data;
+        if (contentType.toLowerCase(Locale.ROOT).contains("application/json")) {
+            if (text.trim().isEmpty()) {
+                data = new LinkedHashMap<String, Object>();
+            } else {
+                try {
+                    data = mcpJsonToJava(JsonParser.parseString(text));
+                } catch (Exception e) {
+                    Map<String, Object> fallback = new LinkedHashMap<>();
+                    fallback.put("raw", text);
+                    data = fallback;
+                }
+            }
+        } else {
+            int status = resp.statusCode();
+            Map<String, Object> wrapped = new LinkedHashMap<>();
+            wrapped.put("status", status >= 200 && status < 300 ? "ok" : "error");
+            wrapped.put("http_status", status);
+            wrapped.put("content_type", contentType);
+            wrapped.put("encoding", "base64");
+            wrapped.put("content", Base64.getEncoder().encodeToString(raw));
+            wrapped.put("size", raw.length);
+            data = wrapped;
+        }
+        return new McpLoopbackResult(resp.statusCode(), data);
+    }
+
+    @SuppressWarnings("unchecked")
+    private McpCallOutcome mcpCallTool(String name, Map<String, Object> spec, Map<String, Object> args)
+            throws Exception {
+        mcpValidateArgs(spec, args);
+        Map<String, Object> schema = (Map<String, Object>) spec.get("inputSchema");
+        Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+        String path = (String) spec.get("_path");
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("\\{(\\w+)\\}").matcher(path);
+        StringBuffer sb = new StringBuffer();
+        while (matcher.find()) {
+            String key = matcher.group(1);
+            Object value = args.get(key);
+            if (value == null) throw new McpInvalidParams("Missing required argument: " + key);
+            matcher.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(String.valueOf(value)));
+        }
+        matcher.appendTail(sb);
+        path = sb.toString();
+        Map<String, String> query = new LinkedHashMap<>();
+        Object queryArgsObj = spec.get("_queryArgs");
+        if (queryArgsObj instanceof List) {
+            for (Object q : (List<?>) queryArgsObj) {
+                String key = String.valueOf(q);
+                if (args.containsKey(key) && args.get(key) != null) {
+                    query.put(key, String.valueOf(args.get(key)));
+                }
+            }
+        }
+        Object body = null;
+        String mode = spec.get("_bodyMode") == null ? null : String.valueOf(spec.get("_bodyMode"));
+        if ("args".equals(mode)) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> e : args.entrySet()) {
+                if (props != null && props.containsKey(e.getKey())) payload.put(e.getKey(), e.getValue());
+            }
+            body = payload;
+        } else if ("raw".equals(mode)) {
+            String field = (String) spec.get("_bodyField");
+            Object rawBody = args.get(field);
+            Map<String, Object> fieldSchema = props == null ? null : (Map<String, Object>) props.get(field);
+            String expected = fieldSchema == null ? null : String.valueOf(fieldSchema.get("type"));
+            if ("object".equals(expected) && !(rawBody instanceof Map)) {
+                throw new McpInvalidParams("Invalid type for argument: " + field);
+            }
+            if ("array".equals(expected) && !(rawBody instanceof List)) {
+                throw new McpInvalidParams("Invalid type for argument: " + field);
+            }
+            body = rawBody;
+        }
+        McpLoopbackResult loop = mcpLoopback((String) spec.get("_method"), path, query, body);
+        Object data = loop.data;
+        if ("kisama_baseinfo".equals(name) && data instanceof Map) {
+            ((Map<String, Object>) data).remove("session_key");
+            ((Map<String, Object>) data).remove("noise_key");
+        }
+        return new McpCallOutcome(data, loop.status >= 400);
+    }
+
+    private String handleMcp(spark.Request req, spark.Response res) {
+        String raw = req.body();
+        if (raw == null) raw = "";
+        if (raw.getBytes(StandardCharsets.UTF_8).length > MCP_MAX_REQUEST_BYTES) {
+            return mcpError(res, null, -32600, "Request body too large", 413);
+        }
+        if (raw.isEmpty()) {
+            // 空请求体按 Invalid Request (-32600) 统一口径；空白/非法 JSON 仍按 Parse error (-32700)
+            return mcpError(res, null, -32600, "Invalid Request", 400);
+        }
+        JsonElement parsed;
+        try {
+            parsed = JsonParser.parseString(raw);
+        } catch (Exception e) {
+            return mcpError(res, null, -32700, "Parse error", 400);
+        }
+        if (parsed == null || parsed.isJsonArray()) {
+            return mcpError(res, null, -32600, "Batch requests are not supported", 400);
+        }
+        if (!parsed.isJsonObject()) {
+            return mcpError(res, null, -32600, "Invalid Request", 400);
+        }
+        JsonObject payload = parsed.getAsJsonObject();
+        boolean isNotification = !payload.has("id");
+        Object reqId = payload.has("id") ? mcpJsonToJava(payload.get("id")) : null;
+        String method = null;
+        if (payload.has("method") && payload.get("method").isJsonPrimitive()
+                && payload.get("method").getAsJsonPrimitive().isString()) {
+            method = payload.get("method").getAsString();
+        }
+        String jsonrpc = null;
+        if (payload.has("jsonrpc") && payload.get("jsonrpc").isJsonPrimitive()
+                && payload.get("jsonrpc").getAsJsonPrimitive().isString()) {
+            jsonrpc = payload.get("jsonrpc").getAsString();
+        }
+        if (!"2.0".equals(jsonrpc) || method == null || method.isEmpty()) {
+            return mcpError(res, reqId, -32600, "Invalid Request", 400);
+        }
+        if (isNotification) {
+            res.status(202);
+            return "";
+        }
+        String protoHeader = req.headers("MCP-Protocol-Version");
+        if (protoHeader != null && !protoHeader.isEmpty() && !MCP_PROTOCOL_VERSIONS.contains(protoHeader)) {
+            return mcpError(res, reqId, -32000, "Unsupported protocol version: " + protoHeader, 400);
+        }
+        boolean modern = MCP_PROTOCOL_VERSION_MODERN.equals(protoHeader);
+        String methodHeader = req.headers("Mcp-Method");
+        if (methodHeader != null && !methodHeader.isEmpty() && !methodHeader.equals(method)) {
+            return mcpError(res, reqId, -32020, "HeaderMismatch", 400);
+        }
+        Object paramsObj = new LinkedHashMap<String, Object>();
+        if (payload.has("params") && !payload.get("params").isJsonNull()) {
+            if (!payload.get("params").isJsonObject()) {
+                return mcpError(res, reqId, -32602, "Invalid params", 200);
+            }
+            paramsObj = mcpJsonToJava(payload.get("params"));
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> params = (Map<String, Object>) paramsObj;
+        String nameHeader = req.headers("Mcp-Name");
+        if (nameHeader != null && !nameHeader.isEmpty()) {
+            boolean hasExpected = false;
+            Object expected = null;
+            if ("tools/call".equals(method) && params.containsKey("name") && params.get("name") != null) {
+                expected = params.get("name");
+                hasExpected = true;
+            } else if ("resources/read".equals(method) && params.containsKey("uri") && params.get("uri") != null) {
+                expected = params.get("uri");
+                hasExpected = true;
+            }
+            if (hasExpected && (!(expected instanceof String) || !nameHeader.equals(expected))) {
+                return mcpError(res, reqId, -32020, "HeaderMismatch", 400);
+            }
+        }
+        try {
+            if ("initialize".equals(method)) {
+                Object requestedObj = params.get("protocolVersion");
+                String requested = (requestedObj instanceof String && !((String) requestedObj).isEmpty())
+                        ? (String) requestedObj : MCP_PROTOCOL_VERSION_LEGACY;
+                String negotiated = MCP_PROTOCOL_VERSIONS.contains(requested)
+                        ? requested : MCP_PROTOCOL_VERSION_LEGACY;
+                if (MCP_PROTOCOL_VERSION_MODERN.equals(requested)) modern = true;
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("protocolVersion", negotiated);
+                result.put("capabilities", mcpServerCapabilities());
+                result.put("serverInfo", mcpServerInfo());
+                return mcpSuccess(res, reqId, result, modern);
+            }
+            if ("server/discover".equals(method)) {
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("protocolVersions", new ArrayList<>(MCP_PROTOCOL_VERSIONS));
+                result.put("capabilities", mcpServerCapabilities());
+                result.put("serverInfo", mcpServerInfo());
+                return mcpSuccess(res, reqId, result, true);
+            }
+            if ("ping".equals(method)) {
+                return mcpSuccess(res, reqId, new LinkedHashMap<String, Object>(), modern);
+            }
+            if ("tools/list".equals(method)) {
+                List<Map<String, Object>> publicTools = new ArrayList<>();
+                for (Map<String, Object> tool : MCP_TOOLS) publicTools.add(mcpPublicMap(tool));
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("tools", publicTools);
+                result.put("ttlMs", 0);
+                result.put("cacheScope", "private");
+                return mcpSuccess(res, reqId, result, modern);
+            }
+            if ("tools/call".equals(method)) {
+                Object nameObj = params.get("name");
+                if (!(nameObj instanceof String) || ((String) nameObj).isEmpty()) {
+                    throw new McpInvalidParams("Missing tool name");
+                }
+                String name = (String) nameObj;
+                Object argumentsObj = params.get("arguments");
+                Map<String, Object> arguments = new LinkedHashMap<>();
+                if (argumentsObj != null) {
+                    if (!(argumentsObj instanceof Map)) throw new McpInvalidParams("arguments must be an object");
+                    arguments = (Map<String, Object>) argumentsObj;
+                }
+                Map<String, Object> spec = MCP_TOOL_MAP.get(name);
+                if (spec == null) throw new McpInvalidParams("Unknown tool: " + name);
+                McpCallOutcome outcome = mcpCallTool(name, spec, arguments);
+                return mcpSuccess(res, reqId, mcpToolResult(outcome.data, outcome.isError), modern);
+            }
+            if ("resources/list".equals(method)) {
+                List<Map<String, Object>> publicResources = new ArrayList<>();
+                for (Map<String, Object> r : MCP_RESOURCES) publicResources.add(mcpPublicMap(r));
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("resources", publicResources);
+                result.put("ttlMs", 0);
+                result.put("cacheScope", "private");
+                return mcpSuccess(res, reqId, result, modern);
+            }
+            if ("resources/read".equals(method)) {
+                Object uriObj = params.get("uri");
+                Map<String, Object> resource = uriObj instanceof String
+                        ? MCP_RESOURCE_MAP.get(uriObj) : null;
+                if (resource == null) {
+                    throw new McpInvalidParams("Unknown resource: " + uriObj);
+                }
+                String toolName = (String) resource.get("_tool");
+                Map<String, Object> spec = MCP_TOOL_MAP.get(toolName);
+                if (spec == null) throw new IllegalStateException("Unknown resource tool: " + toolName);
+                McpCallOutcome outcome = mcpCallTool(toolName, spec, new LinkedHashMap<String, Object>());
+                if (outcome.isError) {
+                    return mcpError(res, reqId, -32603, "Resource read failed", 200);
+                }
+                Map<String, Object> content = new LinkedHashMap<>();
+                content.put("uri", uriObj);
+                content.put("mimeType", "application/json");
+                content.put("text", this.mcpGson.toJson(outcome.data));
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("contents", Collections.singletonList(content));
+                return mcpSuccess(res, reqId, result, modern);
+            }
+            return mcpError(res, reqId, -32601, "Method not found: " + method, 200);
+        } catch (McpInvalidParams e) {
+            return mcpError(res, reqId, -32602, e.getMessage(), 200);
+        } catch (Exception e) {
+            logError("[MCP] 工具调用异常: " + e.getMessage());
+            return mcpError(res, reqId, -32603, "Internal error", 200);
+        }
+    }
+
     // ==================== 🔑 临时密钥管理器 (与 Python/JS 版语义一致) ====================
     // 有效期内且 ttl 与当前密钥一致时幂等返回同一密钥对; ttl 变更或过期后自动生成新的密钥对, 旧密钥立即作废
     private final class TempKeyManager {
@@ -6775,6 +7838,9 @@ public class kisama {
         private String ecdsaPublicB64 = "";
         private String eciesPublicB64 = "";
         private PublicKey ecdsaVk = null;
+        private PrivateKey ecdsaSk = null;
+        // MCP Streamable HTTP Bearer Token (0.7.3, docs/mcp.MD): 与临时密钥共用生命周期
+        private String mcpToken = "";
         private byte[] eciesPub = null;
         // 🔐 凭证生命周期钩子: tempkey 过期被检测到时触发一次长期密钥轮换
         private final Runnable onExpired;
@@ -6795,6 +7861,8 @@ public class kisama {
                     log("[TEMPKEY] 🔄 请求 ttl 变更, 旧临时密钥提前作废: key_id=" + keyId);
                     expiresAt = 0;
                     ecdsaVk = null;
+                    ecdsaSk = null;
+                    mcpToken = "";
                     eciesPub = null;
                     try {
                         onExpired.run();
@@ -6815,6 +7883,25 @@ public class kisama {
             }
         }
 
+        PrivateKey getActiveEcdsaSk() {
+            synchronized (lock) {
+                expireIfNeededLocked();
+                return expiresAt > 0 ? ecdsaSk : null;
+            }
+        }
+
+        // 🔐 MCP Bearer Token 校验: 仅有效期内的临时密钥 grant 对应 token 有效 (常量时间比较)
+        boolean validateMcpToken(String token) {
+            synchronized (lock) {
+                expireIfNeededLocked();
+                if (expiresAt <= 0 || mcpToken == null || mcpToken.isEmpty() || token == null || token.isEmpty()) {
+                    return false;
+                }
+                return MessageDigest.isEqual(mcpToken.getBytes(StandardCharsets.UTF_8),
+                        token.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+
         byte[] getActiveEciesPub() {
             synchronized (lock) {
                 expireIfNeededLocked();
@@ -6828,6 +7915,8 @@ public class kisama {
                 log("[TEMPKEY] 🔄 临时密钥已过期: key_id=" + keyId);
                 expiresAt = 0;
                 ecdsaVk = null;
+                ecdsaSk = null;
+                mcpToken = "";
                 eciesPub = null;
                 try {
                     onExpired.run();
@@ -6851,6 +7940,7 @@ public class kisama {
             m.put("ecdsa_private_hex", ecdsaPrivateHex);
             m.put("ecdsa_public_b64", ecdsaPublicB64);
             m.put("ecies_public_b64", eciesPublicB64);
+            m.put("mcp_token", mcpToken);
             return m;
         }
 
@@ -6864,6 +7954,7 @@ public class kisama {
             this.ecdsaPrivatePem = pemWrap(pair.getPrivate().getEncoded(), "PRIVATE KEY");
             this.ecdsaPublicPem = pemWrap(pair.getPublic().getEncoded(), "PUBLIC KEY");
             this.ecdsaVk = pair.getPublic();
+            this.ecdsaSk = pair.getPrivate();
 
             // 2. ECIES secp256k1: 32字节随机私钥 + 65字节未压缩公钥
             byte[] priv32 = new byte[32];
@@ -6887,6 +7978,11 @@ public class kisama {
             byte[] id8 = new byte[8];
             new SecureRandom().nextBytes(id8);
             this.keyId = toHex(id8);
+
+            // MCP Bearer Token: 32 字节随机数 base64url 无填充 (43 字符)
+            byte[] tokenBytes = new byte[32];
+            new SecureRandom().nextBytes(tokenBytes);
+            this.mcpToken = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
 
             long now = System.currentTimeMillis() / 1000;
             this.createdAt = now;

@@ -1,12 +1,17 @@
 name: Build and Push Multi-Arch Docker Image
 
-# 🛠️ 核心修改：调整触发条件，等待上游的多语言编译提交工作流完成后再运行
+# 触发方式：
+# 1) 发布 GitHub Release（含 Pre-release）时自动构建：镜像打上该 Release 的 tag 与 latest；
+# 2) 手动触发：可指定 tag（同时作为构建 ref 与镜像 tag），留空则取 release 分支、只推 latest。
 on:
-  workflow_run:
-    workflows: ["Build and Commit Multi-Language Agents"]
-    types:
-      - completed
-  workflow_dispatch: # 依然保留在 GitHub 网页端手动点击运行的能力
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '构建 ref / 镜像版本 tag（如 0.7.1；留空则取 release 分支并只推 latest）'
+        required: false
+        default: ''
 
 jobs:
   build-and-push:
@@ -14,23 +19,65 @@ jobs:
     # 赋予推送镜像到 GitHub Container Registry (ghcr.io) 所需的权限
     permissions:
       contents: read
-      packages: write 
+      packages: write
 
     steps:
-      # 1. 拉取代码
+      # 1. 解析构建 ref 与镜像版本：Release tag 优先，其次手动输入的 tag，最后回落到 release 分支
+      - name: Resolve build ref and image version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "release" ]; then
+            REF="${RELEASE_TAG}"
+            VERSION="${RELEASE_TAG}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            REF="${INPUT_TAG}"
+            VERSION="${INPUT_TAG}"
+          else
+            REF="release"
+            VERSION=""
+          fi
+          if [ -z "${REF}" ]; then
+            echo "::error::未能确定构建 ref（Release tag 与手动输入均为空）"
+            exit 1
+          fi
+          if [ -n "${VERSION}" ]; then
+            # Docker tag 只允许 [A-Za-z0-9_.-]，其余字符统一替换为 -
+            VERSION="$(printf '%s' "${VERSION}" | sed 's/[^A-Za-z0-9_.-]/-/g')"
+          fi
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # 2. 拉取代码（Release tag 指向 release 分支上含编译产物的提交）
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: release
-      # 2. 设置 QEMU (解决跨架构构建时的 exec format error 问题)
+          ref: ${{ steps.meta.outputs.ref }}
+
+      # 3. 校验 Dockerfile 依赖的二进制存在，避免在缺产物的 ref 上白跑一次构建
+      - name: Verify agent binaries
+        run: |
+          set -euo pipefail
+          for f in go/agent go/agent-linux-arm64; do
+            if [ ! -f "$f" ]; then
+              echo "::error::缺少 $f，所选 ref 不包含编译产物（应为 release 分支或指向它的 tag）"
+              exit 1
+            fi
+          done
+
+      # 4. 设置 QEMU (解决跨架构构建时的 exec format error 问题)
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
-      # 3. 设置 Docker Buildx (支持多架构构建)
+      # 5. 设置 Docker Buildx (支持多架构构建)
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 4. 登录到 GitHub Container Registry (ghcr.io)
+      # 6. 登录到 GitHub Container Registry (ghcr.io)
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -38,15 +85,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # (可选) 如果您需要在 CI 中编译 Go 代码生成 agent 二进制，请取消下面这段的注释
-      # - name: Build Go binaries
-      #   working-directory: ./go
-      #   run: |
-      #     # 安装 Go 环境 (如果 ubuntu-latest 没有自带合适版本)
-      #     # go build -o agent ./cmd/agent_amd64.go
-      #     # GOARCH=arm64 go build -o agent-linux-arm64 ./cmd/agent_arm64.go
+      # 7. 计算镜像 tag 列表：latest 恒推，版本 tag 仅在拿到 Release tag / 手动 tag 时追加
+      - name: Compute image tags
+        id: tags
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/kisama_agent
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:latest"
+            if [ -n "${VERSION}" ]; then
+              echo "${IMAGE}:${VERSION}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
-      # 5. 构建并推送多架构镜像
+      # 8. 构建并推送多架构镜像
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
@@ -58,7 +114,4 @@ jobs:
           platforms: linux/amd64,linux/arm64
           # 推送到镜像仓库
           push: true
-          # 镜像标签 (使用 GitHub 仓库名自动拼接，例如 ghcr.io/yourname/yourrepo:latest)
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/kisama_agent:latest
-            ghcr.io/${{ github.repository_owner }}/kisama_agent:${{ github.sha }}
+          tags: ${{ steps.tags.outputs.tags }}

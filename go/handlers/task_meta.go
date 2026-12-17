@@ -167,6 +167,37 @@ func normalizeOnetimeTasks(incoming, stored []string, now int64) []string {
 	return out
 }
 
+type onetimeTaskIdentity struct {
+	id  string
+	eff string
+}
+
+// onetimeTaskIdentityOf 启动任务身份: 元数据 id (无则空串) + 剥掉元数据行后的有效脚本
+func onetimeTaskIdentityOf(script string) onetimeTaskIdentity {
+	id := ""
+	if m := parseTaskMeta(script); m != nil {
+		id = m.id
+	}
+	return onetimeTaskIdentity{id: id, eff: strings.TrimSpace(stripTaskMetaLine(script))}
+}
+
+// onetimeNeedsLaunch 新表中是否存在旧表没有的任务身份 (多重集差集);
+// 仅删除/重排/元数据 updated 变化不触发
+func onetimeNeedsLaunch(oldTasks, newTasks []string) bool {
+	oldCounts := make(map[onetimeTaskIdentity]int, len(oldTasks))
+	for _, s := range oldTasks {
+		oldCounts[onetimeTaskIdentityOf(s)]++
+	}
+	for _, s := range newTasks {
+		key := onetimeTaskIdentityOf(s)
+		if oldCounts[key] <= 0 {
+			return true
+		}
+		oldCounts[key]--
+	}
+	return false
+}
+
 // normalizeCronTasks 身份感知整表规范化 (定时任务): id 跨表达式匹配 (同一条任务改了调度时间
 // 仍是同一条), 其次同表达式 + 有效脚本全等; 输出为入参键集 (存量未入参的删除)
 func normalizeCronTasks(incoming, stored map[string]string, now int64) map[string]string {

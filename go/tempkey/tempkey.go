@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -34,6 +35,9 @@ type Entry struct {
 	EcdsaPrivateHex string
 	EcdsaPublicB64  string
 	EciesPublicB64  string
+
+	// MCP Streamable HTTP Bearer Token (与临时密钥共用 TTL/生命周期; 扁平字段下发)
+	McpToken string
 
 	// 内存字段 (不下发)
 	EcdsaVK  *ecdsa.PublicKey
@@ -115,6 +119,21 @@ func (m *Manager) ActiveEciesPub() *ecies.PublicKey {
 	return nil
 }
 
+// ValidateMcpToken 校验 MCP Bearer Token (与临时密钥共用生命周期, 常量时间比较)。
+// 过期时走与临时密钥相同的过期处理 (触发 OnExpired 轮换)。
+func (m *Manager) ValidateMcpToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.expireLockedIfNeeded()
+	if m.key == nil || m.key.McpToken == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(m.key.McpToken), []byte(token)) == 1
+}
+
 func generate(ttlHours int) (*Entry, error) {
 	// 1. ECDSA P-256 (secp256r1): PKCS#8 私钥 + SPKI 公钥 PEM
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -148,6 +167,12 @@ func generate(ttlHours int) (*Entry, error) {
 		return nil, fmt.Errorf("generate key_id: %w", err)
 	}
 
+	// 4. MCP Bearer Token: CSPRNG 32 字节 base64url 无填充 (43 字符)
+	mcpTokenBytes := make([]byte, 32)
+	if _, err := rand.Read(mcpTokenBytes); err != nil {
+		return nil, fmt.Errorf("generate mcp token: %w", err)
+	}
+
 	now := time.Now().Unix()
 	return &Entry{
 		KeyID:           hex.EncodeToString(keyIDBytes),
@@ -161,6 +186,7 @@ func generate(ttlHours int) (*Entry, error) {
 		EcdsaPrivateHex: hex.EncodeToString(privScalar),
 		EcdsaPublicB64:  base64.StdEncoding.EncodeToString(elliptic.MarshalCompressed(elliptic.P256(), priv.X, priv.Y)),
 		EciesPublicB64:  base64.StdEncoding.EncodeToString(ep.PublicKey.Bytes(true)),
+		McpToken:        base64.RawURLEncoding.EncodeToString(mcpTokenBytes),
 		EcdsaVK:         &priv.PublicKey,
 		EciesPub:        ep.PublicKey,
 	}, nil

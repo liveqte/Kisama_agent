@@ -154,8 +154,8 @@ func (s *Service) Start() error {
 		Addr:              addr,
 		Handler:           s.router,
 		ReadHeaderTimeout: 30 * time.Second,
-		ReadTimeout:       10 * time.Minute,  // 大文件上传 (/api/fileraw) 需要长读窗口
-		WriteTimeout:      10 * time.Minute,  // 大文件下载需要长写窗口
+		ReadTimeout:       10 * time.Minute, // 大文件上传 (/api/fileraw) 需要长读窗口
+		WriteTimeout:      10 * time.Minute, // 大文件下载需要长写窗口
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
@@ -281,6 +281,11 @@ func registerRoutes(router *gin.Engine, tk *tempkey.Manager, cfg *config.Config)
 	api.GET("/baseinfo", handlers.GetBaseInfo)
 	api.GET("/status", handlers.GetStatus)
 	api.GET("/tempkey", handlers.GetTempKey(tk, cfg))
+
+	// 🔌 MCP Streamable HTTP (docs/mcp.MD): /mcp 与 KMODE=3 hub 转发形态 /api/mcp 等价别名
+	mcpHandler := handlers.NewMCPHandler(cfg, router)
+	router.POST("/mcp", mcpHandler)
+	api.POST("/mcp", mcpHandler)
 	api.POST("/exec", handlers.ExecuteCommand)
 	// exec 别名路由（0.5.7）：部分平台 WAF/审计规则对路径中的 exec 敏感，
 	// 受限环境优先 /api/do，备选 /api/run、/api/work；与 /api/exec 完全等价（签名用实际请求路径）。

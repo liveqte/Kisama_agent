@@ -1,6 +1,6 @@
 # Kisama Agent API 完整接口文档
 
-> **文档组织说明**：本文档按功能域分章组织——接入约定（一）、认证与加密协议（二）、运行时配置（三）、业务端点按功能分布（四~十二）、控制端契约（十三）与附录。端点编号（端点 1~32）为全局稳定标识，跨章引用一律以「端点 N」为准；版本信息以行内「0.6.x 起」标注表达兼容性，不以版本演进组织章节。旧版章节号到本章结构的映射见附录 B。
+> **文档组织说明**：本文档按功能域分章组织——接入约定（一）、认证与加密协议（二）、运行时配置（三）、业务端点按功能分布（四~十二）、控制端契约（十三）、MCP 接入（十四）与附录。端点编号（端点 1~32）为全局稳定标识，跨章引用一律以「端点 N」为准；版本信息以行内「0.6.x 起」标注表达兼容性，不以版本演进组织章节。旧版章节号到本章结构的映射见附录 B。
 
 ## 一、总览与接入约定
 
@@ -22,6 +22,7 @@
 | 任务持久化 KSTORE（7.1） | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | 超级终端（端点 24） | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | 临时密钥（端点 25，含 format=short） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| MCP Streamable HTTP（十四，`/mcp`、`/api/mcp`） | ✅（35 工具 / 6 资源） | ✅（35 / 6） | ✅（24 / 3） | ✅（35 / 6） | ✅（35 / 6） | ✅（15 / 2） |
 | KisamaProxy 转发器（端点 26） | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ |
 | Argo 临时隧道（端点 27~32） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
 | KMODE 启动模式（3.3，0/1/2/3 + 1q/2q） | ✅ | ✅ | ❌（KMODE 全系未实现） | ✅ | ✅ | ❌ |
@@ -43,6 +44,7 @@
 | 图标 | 含义 |
 | :--- | :--- |
 | ✅ | 需要认证 / 报文加密 |
+| ✅（Bearer） | 需要独立临时 Bearer 认证（`Authorization: Bearer <mcp_token>`）；请求/响应明文 JSON，无 `x-encrypted` / `x-agent-version`（见十四） |
 | ❌ | 无需认证 / 明文传输 |
 | 仅GO | 仅 GO 版本已实现（其余版本未提供） |
 | 仅Py | 仅 Python 版已实现（其余版本未提供） |
@@ -79,7 +81,8 @@
 | **任务日志-清** | DELETE | `/api/task/log/onetime` | 清空启动任务日志 | ✅ | ✅ |
 | **任务日志-清** | DELETE | `/api/task/log/cron` | 清空定时任务日志 | ✅ | ✅ |
 | **日志统计** | GET | `/api/task/log/summary` | 获取统计摘要 | ✅ | ✅ |
-| **临时密钥** | GET | `/api/tempkey`（`format=short` 短格式，0.5.8 起） | 获取临时授权密钥对 | ✅ | ✅ |
+| **临时密钥** | GET | `/api/tempkey`（`format=short` 短格式，0.5.8 起；0.7.x 起含扁平 `mcp_token`/`mcp_expires_at`） | 获取临时授权密钥对与 MCP Bearer Token | ✅ | ✅ |
+| **MCP** | POST | `/mcp`（等价别名：`/api/mcp`，0.7.x 起六端） | MCP Streamable HTTP JSON-RPC 端点（工具按端过滤，见十四） | ✅（Bearer） | ❌（明文 JSON） |
 | **超级终端** | WS | `/api/ws/terminal` | 使用交互性终端 | ✅ | ✅ |
 | **代理转发** | ANY | `/kisamaproxy/*` | 转发至任意地址（仅GO） | ❌ | ❌ |
 | **临时隧道-查** | GET | `/api/argo` | 查询临时隧道列表（Py/Js；0.6.8 起条目含 shz 绑定字段） | ✅ | ✅ |
@@ -91,11 +94,11 @@
 | **hub 动态注册** | POST | `/api/hub` | 动态注册到 kisama-hub（Py/Js/Java/Java11，0.6.6 续批起，见 12.9） | ✅ | ✅ |
 | **hub 注销** | DELETE | `/api/hub` | 注销一条 hub 注册（Py/Js/Java/Java11，0.6.6 续批起，见 12.9） | ✅ | ✅ |
 
-> 注：上表「认证/加密」为常规生产模式（`DEBUG=false, PLAIN_MODE=false`）语义。PHP 版配置 `PLAIN_MODE=true` 后，全部接口**认证列不变**（ECDSA 签名照常强制），**加密列改为明文直发**（请求体明文 JSON、响应明文 + `x-encrypted: plain`，且 `/api/baseinfo` 不下发 `session_key`）；`DEBUG=true` 时认证与加密均豁免（详见 2.3/2.5/2.6）。
+> 注：上表「认证/加密」为常规生产模式（`DEBUG=false, PLAIN_MODE=false`）语义。PHP 版配置 `PLAIN_MODE=true` 后，全部接口**认证列不变**（ECDSA 签名照常强制），**加密列改为明文直发**（请求体明文 JSON、响应明文 + `x-encrypted: plain`，且 `/api/baseinfo` 不下发 `session_key`）；`DEBUG=true` 时认证与加密均豁免（详见 2.3/2.5/2.6）。**MCP 路由（`/mcp`、`/api/mcp`）例外**：认证恒为临时 Bearer Token（`DEBUG=true` 与 PHP `PLAIN_MODE=true` 下仍强制校验），响应恒为明文 JSON 且不发送 `x-encrypted` / `x-agent-version`（详见 2.3、2.4、十四）。
 
 ### 1.5 通用请求头（接入约定）
 
-所有标记为 ✅ 的接口必须携带签名认证头（`X-Nonce`、`X-Timestamp`、`X-Auth-Token`）与 `Content-Type: application/json`；签名消息构成与密钥来源的完整规范见 2.2。
+所有标记为 ✅ 的接口必须携带签名认证头（`X-Nonce`、`X-Timestamp`、`X-Auth-Token`）与 `Content-Type: application/json`；签名消息构成与密钥来源的完整规范见 2.2。标记为 ✅（Bearer）的 MCP 路由是唯一例外：仅需 `Authorization: Bearer <mcp_token>` 与 `Content-Type: application/json`（`OPTIONS` 预检不带认证），不接受签名头/原有临时密钥签名替代（见十四）。
 
 ## 二、认证与响应加密协议
 
@@ -106,7 +109,8 @@
 - **不参与认证链的特殊路由**：
   - `/kisamaproxy` 转发器（纯转发，仅 Go，见 11.1）；
   - 本地端口反代 `/api/proxy/{port}/*` 与 `/api/proxyws/{port}/*`（白名单唯一门禁、匿名放行，见 11.2.1；其管理端点 `/api/proxy/config` 仍走验签，见 11.2.8）；
-  - 超级终端 `/api/ws/*`（不经过 HTTP 认证中间件，认证在 WS 层完成——Noise XX 握手或 HMAC 降级令牌，见八）。
+  - 超级终端 `/api/ws/*`（不经过 HTTP 认证中间件，认证在 WS 层完成——Noise XX 握手或 HMAC 降级令牌，见八）；
+  - MCP 路由 `/mcp` 与 `/api/mcp`（**不进入原有 ECDSA 签名 / AES 请求解密 / 响应加密链路**，但**不是匿名面**：独立强制 `Authorization: Bearer <mcp_token>`，凭证来自端点 25 的扁平字段 `mcp_token`，仅这两个路径接受该 Bearer；`OPTIONS` 预检无认证返回 204。见十四）。
 - **请求体加密**：已认证的 JSON 请求可用 `X-AES-Encrypted` 携带 AES 加密体（密钥与算法见 2.4）；签名消息按**实际发送的 body**（AES 体签密文）计算，见 2.2。
 
 ### 2.2 通用请求头与签名消息（v2 五段）
@@ -132,16 +136,17 @@
 
 | 运行模式 | 响应场景 | x-encrypted |
 | :--- | :--- | :--- |
-| `DEBUG=true`（调试模式） | **一切**响应：JSON、二进制、401/403/404/5xx、OPTIONS/HEAD 预检 | **必须为 `false`**（不得缺省、不得为 true） |
+| `DEBUG=true`（调试模式） | **除 MCP 路由外的一切**响应：JSON、二进制、401/403/404/5xx、OPTIONS/HEAD 预检 | **必须为 `false`**（不得缺省、不得为 true） |
 | `DEBUG=false`（生产模式） | 已认证（验签通过）且响应体已加密（0.5.5-：全部端点 ECIES；**0.5.6+：`/api/baseinfo` 为 ECIES，其余端点为 AES-256-GCM(SESSION_KEY)**，详见 2.4） | **必须为 `true`** |
 | `DEBUG=false`（生产模式） | **生产明文认证模式**（`PLAIN_MODE=true`，**仅 PHP 版本提供**）：已认证，响应体明文 | **必须为 `plain`** |
 | `DEBUG=false`（生产模式） | 未认证 / 匿名白名单（/api/baseinfo、/api/status）/ 验签失败 / 40x / OPTIONS / HEAD / 非 JSON 二进制响应 | **不发送该头** |
 | `DEBUG=false`（生产模式） | 响应加密失败（ECIES 或 AES 均同） | HTTP 500，**不发送该头**（严禁明文 body + `false` 出门） |
+| **任意模式（含 `DEBUG=true`、PHP `PLAIN_MODE=true`）** | **MCP 路由 `/mcp`、`/api/mcp`** 的全部响应：成功 / JSON-RPC 错误 / 401 / 405 / 413 / 204 OPTIONS | **不发送该头**（且不发送 `x-agent-version`；响应恒为明文 JSON，见十四） |
 
 核心不变式：
 
 1. **生产模式永不返回 `false`** —— 出现 `false` 即实现缺陷；
-2. **调试模式恒为 `false`** —— 不缺省、不为 `true`；
+2. **调试模式恒为 `false`** —— 不缺省、不为 `true`（唯一例外：MCP 路由完全不发送该头，见上表及十四）；
 3. `true` 不承诺 body 必为密文（二进制下载等非加密响应体也照发）—— 是否解密由客户端按响应类型自行决定（仅对 JSON 响应尝试解密；解密算法 0.5.6 起按代理版本判定，见 2.4）。
 
 #### 控制端判定表
@@ -171,9 +176,10 @@
 | 其余全部端点（已认证，含 `/api/tempkey`） | **AES-256-GCM(SESSION_KEY)** | 密文容器 `Base64(JSON{nonce, tag, ciphertext})`，`nonce` 为每响应随机 12 字节，`session_key` 为 baseinfo 下发的 32 字节原始密钥（Base64 解码后）；与验签来源无关（静态/temp 一视同仁） |
 | 未认证 / 匿名白名单 / 40x / OPTIONS / HEAD | 不加密 | 不发送 `x-encrypted` |
 | `DEBUG=true` | 全部明文 | `x-encrypted: false` |
+| `/mcp`、`/api/mcp`（MCP 路由，任意模式） | **不加密（明文 JSON）** | 不发送 `x-encrypted` / `x-agent-version`；认证由独立 Bearer Token 承担，不进入本节的 ECIES/AES 响应加密链（见十四） |
 | `/api/fileraw` 裸流、octet-stream 二进制响应 | 不加密 | 机密性由传输层 TLS 承担 |
 
-不变式：`x-encrypted` 头语义与取值规则不变（见 2.3），`true` 依旧表示"已认证的加密 JSON 响应"，仅**算法**由版本号区分；加密失败仍为 HTTP 500 且不发送该头。
+不变式：`x-encrypted` 头语义与取值规则不变（见 2.3），`true` 依旧表示"已认证的加密 JSON 响应"，仅**算法**由版本号区分；加密失败仍为 HTTP 500 且不发送该头。MCP 路由是唯一完全不参与该判定表的显式例外：无论 `DEBUG` / `PLAIN_MODE` / 工具调用是否成功，响应恒为明文 JSON 且不带头。
 
 #### 客户端版本判定规则
 
@@ -198,6 +204,7 @@ PHP 版本专属的特殊模式：代理端配置 `PLAIN_MODE=true` 后，请求
 - WS 终端不可用：无 `session_key` 无法计算降级令牌（PHP 版代理本就不支持 terminal）；
 - 兼容性：即使控制端仍对响应尝试 ECIES 解密，因 `plain ≠ true` 不会触发解密，明文 JSON 直接可解析；
 - 优先级：`DEBUG=true` 时以 DEBUG 为准（一切响应 `false`），`PLAIN_MODE` 失效；
+- **MCP 边界**：`PLAIN_MODE=true` 对 `/mcp`、`/api/mcp` 无影响——MCP 路由本就恒为明文 JSON、不发送 `x-encrypted` / `x-agent-version`，但 Bearer 认证照常强制（不会因 `PLAIN_MODE` 或 `DEBUG` 豁免，见十四）；
 - 风险提示：请求（含命令输入）与响应（含 `/api/tempkey` 私钥、命令输出）全程明文，必须确保部署在 HTTPS/TLS 链路内；请求仅凭 ECDSA 签名防篡改，不提供机密性。
 
 ### 2.6 调试模式下的密钥下发（设计意图，五端一致）
@@ -216,6 +223,8 @@ PHP 版本专属的特殊模式：代理端配置 `PLAIN_MODE=true` 后，请求
 部署前提与风险提示：凭据与该模式全部通信均为明文，与「生产明文认证模式」（2.5）同一条红线——只应在可信内网/回环或 TLS 链路内临时使用。
 
 与 PLAIN_MODE 的对比：PLAIN_MODE（PHP 独有）= 验签照常、双向体加密关闭、密钥**恒不下发**；DEBUG = 验签也豁免、密钥**照常下发**、全部明文。优先级：`DEBUG=true` 以 DEBUG 为准（一切响应 `false`），`PLAIN_MODE` 失效。
+
+**MCP 路由例外**：`/mcp` 与 `/api/mcp` 在 `DEBUG=true` 下**不豁免认证**——仍须有效 `Authorization: Bearer <mcp_token>`（`mcp_token` 可经 DEBUG 下匿名可调的 `/api/tempkey` 取得，属 DEBUG 既有暴露面的自然延伸）；且响应恒为明文 JSON、**不发送 `x-encrypted: false` 也不发送 `x-agent-version`**。`baseinfo` 工具结果仍剥离 `session_key` / `noise_key`，不因 DEBUG 恢复下发。
 ## 三、运行时配置与环境变量
 
 ### 3.1 环境变量总表
@@ -1283,14 +1292,14 @@ X-Total-Chunks: 1
 
 ## 七、任务管理与持久化
 
-> 💾 0.5.7 起任务定义支持本地加密持久化与重启自动恢复（`KSTORE`/`KSTORE_KEY`，启动任务离线自治，onetime 单次执行语义），详见 7.1。端点 14/16 的响应含 `persisted` 字段，端点 17 的响应含 `persistence` 对象。
+> 💾 0.5.7 起任务定义支持本地加密持久化与重启自动恢复（`KSTORE`/`KSTORE_KEY`，启动任务离线自治，onetime 变更触发执行语义），详见 7.1。端点 14/16 的响应含 `persisted` 字段，端点 17 的响应含 `persistence` 对象。
 
 > 🪪 **0.6.2 任务元数据行（任务身份契约，面板双向合并的语义依赖）**：每条任务的脚本体可携带一行保留注释 `kisama-task: id=<创建时刻ms> updated=<最后修改时刻ms>`，位置为首行（`#!` shebang 后一行），注释语法随 agent 平台（Unix `#` / Windows `rem`），对 shell 执行零副作用。**agent 在端点 14/16 设置时做「身份感知整表规范化」**：解析入参脚本的元数据行并与存量表按 `id` 匹配（onetime 跨位置、cron 跨表达式——同一条任务改了调度时间仍是同一条），无 id 时按「剥行后的有效脚本」全等匹配（任一侧无行才参与内容匹配）；匹配且有效内容未变 → 幂等保留原 `id/updated`（重复推送不推进修改时间）；匹配但内容/表达式变化 → 保留 `id`、刷新 `updated` 为本端接单时刻；未匹配 → 全新任务赋 `id=updated=now`；存量中未被入参匹配的条目删除（整表替换语义不变）。存量无行的 0.5.7 遗留任务按上述规则补盖行；入参行缺 `updated` 视为 0。响应 14/16 的 `tasks` 回显**规范化后**的表（调用方应以回显为准回写本地镜像）；GET 13/15 原样返回存储表（含行）。旧客户端/裸 curl 无行推送会被补盖行、回显多一行注释，行为透明。KSTORE 存储格式与 GET 结构均不变（行是脚本内容的一部分逐字往返）。
 
 ### 端点 13 · 获取启动任务
 
 路径：GET /api/task/onetime
-用途：获取待执行的一次性任务列表
+用途：获取已配置的一次性启动任务列表
 输入：无
 返回示例：
 ```
@@ -1300,12 +1309,13 @@ X-Total-Chunks: 1
 ### 端点 14 · 设置启动任务
 
 路径：POST /api/task/onetime
-用途：设置启动任务（设置后立即执行，执行后列表保留供审计）
+用途：将请求体规范化整表替换启动任务表并落盘；当新表出现旧表不存在的任务身份（见 7.1.5）时立即执行整张新表并返回 `executed` 数组，未触发时 `executed: []`。空表 `[]` = 清空任务表（落盘、不执行、返回 200）。
 输入示例：["echo hello", "date", "pwd"]
 返回示例：
 ```
-{ "status": "ok", "count": 3, "tasks": ["echo hello", "date", "pwd"], "executed": [{ "index": 0, "cmd": "echo hello", "exitcode": 0, "output": "hello\n", "status": "ok" }] }
+{ "status": "ok", "count": 3, "tasks": ["echo hello", "date", "pwd"], "executed": [{ "index": 0, "cmd": "echo hello", "exitcode": 0, "output": "hello\n", "status": "ok" }], "persisted": true }
 ```
+> `executed` 恒为数组（未触发时为 `[]`，不得缺失或为 null）。旧版 java/java11 在生命周期首跑后以 400 拒绝再次 POST 的行为已移除，五端统一接受并返回 200。触发/幂等/空表/手动重跑规则见 7.1.5。
 
 ### 端点 15 · 获取定时任务
 
@@ -1338,6 +1348,7 @@ X-Total-Chunks: 1
 ```
 { "onetime": { "pending": false, "count": 3 }, "cron": { "active": true, "count": 2, "check_interval": 30 } }
 ```
+> `onetime.pending` 为“启动任务执行进行中”标志（执行期间为 `true`，空闲为 `false`，与任务表是否非空/是否曾执行无关）；`onetime.count` 为当前配置的启动任务数量。
 
 ### 端点 18 · 获取启动任务日志
 
@@ -1384,7 +1395,7 @@ X-Total-Chunks: 1
 ### 端点 23 · 手动触发启动任务
 
 路径：POST /api/task/onetime/execute
-用途：强制立即重新执行所有已配置的一次性启动任务（不受 InitTask 状态限制）。执行结果与生命周期首跑同样写入启动任务日志环（`GET /api/task/log/onetime` 可回看；0.6.2 起 Go 对齐 py/js/java——此前 Go 手动触发只响应返回、不落日志环）。
+用途：无条件立即重新执行当前整张启动任务表（与自动触发/启动恢复共享串行执行锁；空表返回 `executed: 0, results: []`）。执行结果写入启动任务日志环（`GET /api/task/log/onetime` 可回看；0.6.2 起 Go 对齐 py/js/java——此前 Go 手动触发只响应返回、不落日志环）。
 输入：无
 返回示例：
 ```
@@ -1438,7 +1449,7 @@ X-Total-Chunks: 1
 2. 加载存储：文件缺失 → 空表（首次运行）；解密失败 / JSON 损坏 / magic 不符 / 版本不支持 → 原文件**隔离改名** `store.enc.bad-<时间戳>` + ERROR 日志 + 以空任务启动；版本**高于**当前支持 → 保留原文件不覆盖，本次以空任务启动且持久化只读（防止旧版本 agent 覆盖新版本数据）；
 3. 恢复 `onetasks` / `crontasks` 到内存；
 4. `crontasks` 非空 → 启动既有 cron 调度循环；
-5. 恢复出的启动任务**后台执行一次**（不阻塞 HTTP 就绪），结果写入既有 onetime 日志环形缓冲（重启后仍可经 `/api/task/log/onetime` 查证）；
+5. 恢复出的启动任务**后台执行一次**（不阻塞 HTTP 就绪），结果写入既有 onetime 日志环形缓冲（重启后仍可经 `/api/task/log/onetime` 查证）；重启恢复本次整表执行不改变此后 POST 的变更触发判定（以恢复表为旧表基线，见 7.1.5）；
 6. **0.6.8 起（argo 绑定子类型，四端统一）**：恢复 `data.argobinds` 绑定条目 → 逐条**新建隧道**（source=restore）并按持久化名称绑定 shz.al 上报（key 缺省时按最终 name 重算派生密钥）→ 上报地址分毫不差；恢复失败（端口被 KMODE 隧道占用 409、创建失败等）仅告警、条目保留；hubregs 恢复同理但为注册语义（见 7.1.4）。
 
 #### 7.1.4 hub 注册任务子类型（0.6.6 续批起，Py/Js/Java/Java11）
@@ -1448,22 +1459,26 @@ X-Total-Chunks: 1
 - **持久化随 KSTORE**：`KSTORE` 未启用时动态注册仅本进程内存活（重启即失，`POST` 响应 `persisted:false` 告知）；启用后重启自动恢复。
 - **混部边界**：老版本 agent（无 hubregs 解析）回写容器会丢弃该键（见 7.1.2）。
 
-#### 7.1.5 onetime 单次执行语义（重要）
+#### 7.1.5 onetime 变更触发执行语义（五语言统一，0.7.2 起）
 
-沿用各语言既有的执行标记（py/js/go `InitTask`、java `ONETIME_EXECUTED`），标记**每个生命周期只消费一次**：
+0.7.2 起移除各端生命周期单次执行闩锁（py/js/go `InitTask`、java/java11 `ONETIME_EXECUTED`），五端统一为**变更触发执行语义**：
 
-1. 首次自动执行 = 启动时恢复执行（持久化启用且恢复列表非空）或首次非空 POST（store 为空 / 未启用时）；
-2. 标记消费后，再次 POST `/api/task/onetime` 仅**更新列表 + 落盘，不再自动执行**（py 现状语义；js/go 为该版本新增门控——此前 js/go 的 POST 无条件执行，是"boot 执行后又被执行一次"的缺口；java 维持 400 `already executed` 现状）；
-3. 恢复列表为空 → 启动不执行、标记不消费 → 远端首次 POST 正常执行；
-4. 空列表 POST = 清空 + 落盘，不执行、不消费标记（java 空列表路径由"不清理"修正为"清空+落盘"，与其他四语言对齐）；
-5. `POST /api/task/onetime/execute` 不变：显式强制重跑的唯一入口。
+1. **POST 永远接受**：`POST /api/task/onetime` 总是规范化整表替换并落盘，返回 200；java/java11 此前生命周期首跑后返回 400 `already executed` 的行为已删除。空表 `POST []` = 清空当前表并落盘，不执行，返回 200 `{status, count: 0, tasks: [], executed: [], persisted}`。
+2. **触发条件（多重集身份差集）**：任务身份 = 元数据 `id`（无元数据行则空串）+ 剥掉元数据行并 trim 后的有效脚本；按身份多重集比较旧表与新规范化表，**仅当新表中存在旧表不存在的任务身份**时才触发。新增任务、同 id 内容变更、停用后重新启用均触发；同表重复 POST（幂等）、仅删除、仅重排、仅元数据 `updated` 变化不触发。
+3. **触发时执行整张新表**：不是仅执行新增/变更项，而是按顺序执行整张新表并返回 `executed` 数组；未触发时统一返回 `executed: []`（数组字段恒存在，不得缺失/null）。空表与未触发路径不执行任何命令。
+4. **先落盘再执行 + 串行锁**：新表先替换当前内存表并落盘，再按需执行；boot 恢复后台执行、POST 自动触发、`POST /api/task/onetime/execute` 手动触发共享同一串行执行锁，互斥排队。
+5. **同表幂等**：对已经生效的表重复 POST（含回显的规范化表）不推进元数据 `updated`、不重跑；仅 `updated` 被外部改写也会被规范化回原值且不触发。
+6. **重启恢复**：agent 重启时仍将持久化的启动任务整表执行一次（后台、不阻塞 HTTP），执行快照不跨重启持久化；重启后的首次 POST 若新表未引入新身份则不再触发。
+7. **手动执行**：`POST /api/task/onetime/execute` 无条件整表重跑（空表返回 `executed: 0, results: []`），结果写入启动任务日志环。
+8. **状态语义**：`GET /api/task/status` 的 `onetime.pending` 改为“启动任务执行进行中”标志（执行期间 `true`，空闲 `false`；不再表示“待执行/未执行”），`onetime.count` 为当前配置数量。
+9. 元数据行规范化逻辑、KSTORE 存储格式与认证链均不变。
 
 #### 7.1.6 API additive 变更（向后兼容）
 
 | 端点 | 变更 |
 | :--- | :--- |
-| GET `/api/task/status`（端点 17） | 新增 `persistence: {enabled, store_path, last_saved_at}` |
-| POST `/api/task/onetime`（端点 14） | 响应新增 `persisted: true\|false`；`executed` 数组仅在实际执行时返回 |
+| GET `/api/task/status`（端点 17） | 新增 `persistence: {enabled, store_path, last_saved_at}`；`onetime.pending` 语义改为“启动任务执行进行中”（0.7.2） |
+| POST `/api/task/onetime`（端点 14） | 响应新增 `persisted: true\|false`；`executed` 恒为数组，未触发时为 `[]`（0.7.2 起统一） |
 | POST `/api/task/cron`（端点 16） | 响应新增 `persisted: true\|false` |
 
 #### 7.1.7 密钥与威胁模型
@@ -1476,7 +1491,7 @@ X-Total-Chunks: 1
 
 #### 7.1.8 测试覆盖
 
-`tests/py/test_task_store.py`、`tests/js/test_task_store.js`（离线单测：密钥解析 / 往返 / 损坏隔离 / 单次语义）、`go/handlers/task_store_test.go`；`tools/verify_all.py` 场景 7（标记任务写入 → 重启 → 恢复一致性 + boot 本地执行 + 单次执行语义 + /execute → 清库）计入汇总矩阵 PERSIST 列。
+`tests/py/test_task_store.py`、`tests/js/test_task_store.js`（离线单测：密钥解析 / 往返 / 损坏隔离 / 变更触发语义（首次触发、同表幂等、仅 updated 变化、重排/删除不触发、内容变化执行整表、空表清空落盘、手动重跑、pending 执行中标志））、`go/handlers/task_store_test.go`；`tools/verify_all.py` 场景 7（标记任务写入 → 重启 → 恢复一致性 + boot 本地执行 + 变更触发/幂等/空表清空语义 + /execute → 清库）计入汇总矩阵 PERSIST 列。
 ## 八、超级终端
 
 ### 端点 24 · 超级终端（可选）
@@ -1522,13 +1537,14 @@ incognito：本次会话原生无痕是否实际生效（面板请求 incognito=
 ### 端点 25 · 获取临时密钥对
 
 路径：GET /api/tempkey?ttl=8760[&format=short]
-用途：获取一对临时密钥（ECDSA + ECIES），用于临时授权第三方（如 AI Agent、其他协作者）连接本代理。
+用途：获取一对临时密钥（ECDSA + ECIES）与 MCP Bearer Token，用于临时授权第三方（如 AI Agent、其他协作者）通过原有签名通道或 MCP（Streamable HTTP）连接本代理。
 兼容实现：✅ Python 版（py/agent.py）、✅ JS 版（js/agent.js）、✅ Java 版（java/、java11/，0.4.2+）、✅ Go 版、✅ PHP 版均提供该接口，语义一致。
 行为约定：
-- 有效期内**且 ttl 与当前密钥一致**时重复请求返回**同一份**密钥对（幂等，不重复生成，避免代理内部多头密钥管理负担）；
-- 请求 ttl 与当前密钥**不一致**时，旧密钥**立即作废**（触发一次长期凭据轮换，语义同过期）并按新 ttl 重新生成——调用方可预期响应中的 key_id/expires_at 始终反映最近一次请求的 ttl；
-- 密钥过期后（或首次请求）自动生成**新的**密钥对，旧密钥立即作废；
-- 该接口本身受认证保护（需控制端静态密钥签名），响应按控制端密钥加密。
+- 有效期内**且 ttl 与当前密钥一致**时重复请求返回**同一份**密钥对与**同一个** `mcp_token`（幂等，不重复生成，避免代理内部多头密钥管理负担）；
+- 请求 ttl 与当前密钥**不一致**时，旧密钥与旧 `mcp_token` **立即作废**（触发一次长期凭据轮换，语义同过期）并按新 ttl 重新生成——调用方可预期响应中的 key_id/expires_at 始终反映最近一次请求的 ttl；
+- 密钥过期后（或首次请求）自动生成**新的**密钥对与 `mcp_token`，旧密钥与旧 token 立即作废（MCP 路径发现过期时同样触发原有长期凭据轮换）；
+- 该接口本身受认证保护（需控制端静态密钥签名，**MCP 不暴露该工具**），响应按控制端密钥加密（`/api/tempkey` 属常规 `/api/*`，其 Bearer 无效，见十四）。
+- **0.7.x 起**响应新增顶层扁平字段 `mcp_token`（32 字节 CSPRNG → base64url 无填充 43 字符，仅用于 `Authorization: Bearer` 访问 `/mcp` 与 `/api/mcp`）与 `mcp_expires_at`（与顶层 `expires_at` 恒同值）；全格式与 `format=short` 返回的 `mcp_token` / `mcp_expires_at` 完全相同（format 只影响密钥对编码）。字段为 additive 扩展，旧客户端忽略未知字段即可；token 除本响应外不下发、不进入日志 / baseinfo / status / 错误信息，校验使用常量时间比较。
 
 密钥规格（缺省全格式）：
 - `ecdsa`：**ECDSA P-256**（secp256r1 / prime256v1，OID 1.2.840.10045.3.1.7），私钥为 **PKCS#8 PEM**（`-----BEGIN PRIVATE KEY-----`；部分部署版本可能返回 SEC1 格式 `-----BEGIN EC PRIVATE KEY-----`，两种均可被控制端解析），公钥为 SubjectPublicKeyInfo PEM；
@@ -1551,11 +1567,13 @@ incognito：本次会话原生无痕是否实际生效（面板请求 incognito=
   "ecies": {
     "private_key": "<hex 64字符 临时ECIES私钥>",
     "public_key": "<hex 130字符 临时ECIES公钥>"
-  }
+  },
+  "mcp_token": "<base64url 无填充 43字符 MCP Bearer Token>",
+  "mcp_expires_at": "2027-08-08T10:00:00Z"
 }
 ```
 
-`format=short` 短格式（0.5.8，六端统一；JSON 结构与字段名不变，仅值编码不同，面向 AI 消费者，详见 9.1）：
+`format=short` 短格式（0.5.8，六端统一；JSON 结构与字段名不变，仅值编码不同，面向 AI 消费者，详见 9.1；0.7.x 起同样携带扁平 `mcp_token`/`mcp_expires_at`，值与全格式同源一致）：
 ```
 {
   "status": "ok",
@@ -1570,7 +1588,9 @@ incognito：本次会话原生无痕是否实际生效（面板请求 incognito=
   "ecies": {
     "private_key": "<hex 64字符 临时ECIES私钥（与全格式一致）>",
     "public_key": "<Base64 44字符 33字节SEC1压缩点>"
-  }
+  },
+  "mcp_token": "<与全格式相同>",
+  "mcp_expires_at": "2027-08-08T10:00:00Z"
 }
 ```
 
@@ -1595,11 +1615,13 @@ incognito：本次会话原生无痕是否实际生效（面板请求 incognito=
 - `ecies.private_key`：与全格式一致（64 位 hex，本就是单行短格式）；
 - `ecies.public_key`：33 字节 SEC1 压缩点 Base64，与 `keys/agent_ecies_pub.b64` 静态公钥格式同构；
 - `format` 缺省或 `full` → 现行全格式（行为零变化）；其他非法值 → 422；
-- 幂等性不受影响（同 ttl 前提下）：同一 `key_id` 的密钥对，两种 format 随时可取、内容同源（同一密钥对不同编码）；ttl 变更会重建密钥对，见端点 25 行为约定。
+- 幂等性不受影响（同 ttl 前提下）：同一 `key_id` 的密钥对，两种 format 随时可取、内容同源（同一密钥对不同编码）；ttl 变更会重建密钥对，见端点 25 行为约定；
+- **0.7.x 起 MCP 扁平字段**：两种 format 响应顶层均新增 `mcp_token`（base64url 无填充 43 字符）与 `mcp_expires_at`（恒等于顶层 `expires_at`），两者值不受 format 影响（同一次签发内 `mcp_token` 与 `key_id` 同生命周期）；旧客户端忽略未知字段即可；
+- **存储与懒迁移（PHP）**：`mcp_token` 存放在当前激活临时密钥 grant 记录内（五端仅内存；PHP 随 `.kisama_tempkey_state.php` 持久化）。PHP 旧状态文件缺少 `mcp_token` 时，在 `/api/tempkey` 响应路径（加锁分支与无锁回退分支）按需生成并写回，不改变已有密钥对与 `key_id`，旧记录升级后即可用于 MCP。
 
 #### 兼容性与实现要点
 
-- **向后兼容**：不带 `format` 的请求行为逐字节不变；`short` 仅是同一密钥对的另一种下发编码，签验、ECIES 加解密、过期轮换等内部路径零改动（代理内存中始终持有完整密钥材料）；
+- **向后兼容**：不带 `format` 的请求行为逐字节不变；`short` 仅是同一密钥对的另一种下发编码，签验、ECIES 加解密、过期轮换等内部路径零改动（代理内存中始终持有完整密钥材料）；新增扁平字段亦为 additive，原 `ecdsa`/`ecies` 字段逐字节不变；
 - **控制端兼容**：kisama-skill 与 tools/control.py 自 0.5.8 起自动识别 64 位 hex / Base64(32字节) 标量形式的 ECDSA 私钥（PEM/DER 继续支持），短格式私钥无需任何转换即可直接签名；
 - **PHP 版**：内部状态记录（`.kisama_tempkey_state.php`）恒为全格式，short 仅在响应构造时从全格式字段即时派生——baseinfo 的 temp ECIES 对端选择（65 字节未压缩点判断）与旧版状态文件天然兼容；
 - **实现**：py `_compress_point65` / go `elliptic.MarshalCompressed` + `ecies.PublicKey.Bytes(true)` / js noble-curves `toBytes(true)` / java+java11 BC `ECPoint.getEncoded(true)` / PHP `_pointCompressB64Hex`（y 末字节奇偶决定 `02/03` 前缀，各端一致）。
@@ -1607,6 +1629,8 @@ incognito：本次会话原生无痕是否实际生效（面板请求 incognito=
 #### 测试覆盖
 
 `tests/py/test_tempkey_short.py`、`tests/js/test_tempkey_short.js`、`go/handlers/tempkey_test.go`（short 字段格式、与全格式同源交叉验证、非法 format 422、缺省行为不变）；PHP 四实现以 `php -l` + 本地 `php -S` 冒烟验证三种 format 响应；`tools/verify_all.py` tempkey short 场景覆盖五端格式断言与短私钥端到端签名连通。
+
+MCP 扁平字段生命周期测试见十四末节：`tests/py/test_mcp.py`、`tests/js/test_mcp.js`、`go/kisama/mcp_test.go`、`go/middleware/mcp_auth_test.go`，以及 Java / Java11 / PHP 本地 MCP 功能 harness。
 
 ## 十、Argo 临时隧道
 
@@ -2321,6 +2345,166 @@ hub 环境变量：`HUB_PORT`(8080)、`HUB_MAX_AGENTS`(256)、`HUB_RELAY_TIMEOUT
   - agent ≥0.6.2（任务元数据行契约，见七开篇）：任务维护走「fetch → ID 感知合并 → 有差异才写」——合并只做**并集采纳**（远端独有条目回镜像）、**增量下发**（本地独有条目进节点）、**同任务按修改时间戳裁决**（赢家的脚本/表达式整表写回，输家条目删除）与**停用仓库拦截**（命中面板停用仓库的远端条目随合并从节点剔除）。代理侧手工维护的任务不会被抹掉（远端独有条目只被采纳不删除）；对非空远端的写请求仅发生在有内容差异时，且幂等（内容一致重复推送不推进 `updated`、不产生新差异）。
   - agent <0.6.2：维持旧契约——任务回灌仅在远端该表为空而本地非空时触发（端点 13/15 读 + 14/16 写、整表下发；语义见 7.1.3 启动恢复），守护进程对非空远端任务清单零写请求；远端非空清单的差异性对账属面板手动刷新动作。
   - 通用前置：面板有待同步标记（离线改动）时对任何版本整表硬推本地清单——离线编辑是最新的面板意图。
+
+## 十四、MCP 接入（Streamable HTTP，0.7.x 起六端）
+
+> **定位**：让支持 Model Context Protocol 的 AI 客户端以标准 Streamable HTTP 方式调用本代理的主机控制能力。MCP **复用现有 `/api/tempkey` 签发流程派生 Bearer 凭证**，不引入新的认证体系或环境变量，不改动原有 `/api/*` 的 ECDSA 签名、AES/ECIES 加密、DEBUG 与 PHP `PLAIN_MODE` 语义，不引入运行时新依赖，也不引入会话状态或 SSE 流。面向使用者的配置与安全说明见 `docs/mcp.MD`；安全定性与拍板见 `docs/SECURITY-AUDIT.md` F24 / B-21 / 附记二十五。
+
+### 14.1 路由、认证与 CORS
+
+- **路由**：`POST /mcp`（规范路径）与 `POST /api/mcp`（等价别名，同 handler 同行为；KMODE=3 hub 中继形态使用 `https://hub/<KNAME>/api/mcp`）。两者只接受 `POST`。
+- **非 POST**：`GET` / `DELETE` / `PUT` / `PATCH` 等返回 HTTP **405**，响应头 `Allow: POST, OPTIONS`，响应体明文 JSON `{"error":"Method Not Allowed"}`（不发送 `x-encrypted` / `x-agent-version`）。
+- **认证**：`Authorization: Bearer <mcp_token>`（scheme 大小写不敏感）。缺失、格式错误、无效或已过期 token → HTTP **401**，响应头 `WWW-Authenticate: Bearer realm="kisama-mcp"`，响应体 `{"error":"Unauthorized: invalid or expired MCP bearer token"}`。
+  - `mcp_token` 来自端点 25 顶层扁平字段，与临时密钥共用 TTL 与生命周期（同 ttl 幂等返回同一 token；ttl 变更、过期或重签时旧 token 立即失效，过期检测触发与临时密钥相同的长期凭据轮换）。五端内存持有，PHP 持久化于 `.kisama_tempkey_state.php`（旧状态缺 token 时在 `/api/tempkey` 路径懒生成并写回，不改变既有密钥对）。
+  - token 规格：32 字节 CSPRNG → base64url 无填充 43 字符；校验使用常量时间比较；除 `/api/tempkey` 响应外不下发、不进日志 / `baseinfo` / `status` / 错误信息。
+  - **作用域仅限 `/mcp` 与 `/api/mcp`**：同一 Bearer 对任何普通 `/api/*` 路由无效（按原认证逻辑返回 401 等，缺少签名头）；原 `/api/*` 也不接受 Bearer 替代签名认证。
+  - **`DEBUG=true` 与 PHP `PLAIN_MODE=true` 下仍强制有效 Bearer**（不因调试/明文模式豁免）。DEBUG 下 `/api/tempkey` 本就匿名可调，可据此取得 token，属 DEBUG 既有暴露面的自然延伸；`baseinfo` 工具结果仍剥离 `session_key` / `noise_key`。
+- **响应形态**：恒为明文 `application/json`（`OPTIONS` 为 204 空体），**不发送 `x-encrypted`、不发送 `x-agent-version`**——包括成功、JSON-RPC 错误、401、405、413 与预检响应（任意运行模式均如此，见 2.3/2.4）。
+- **CORS / 预检**：`OPTIONS /mcp` 与 `OPTIONS /api/mcp` 无需认证，六端统一返回 **204** 与精确的 MCP 专用 CORS 头（不复用全局宽松 CORS 配置，不使用 Cookie/凭证语义）：
+  - `Access-Control-Allow-Origin: *`
+  - `Access-Control-Allow-Methods: POST, OPTIONS`
+  - `Access-Control-Allow-Headers: Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name`
+  - `Access-Control-Max-Age: 600`
+  - 不发送 `Access-Control-Allow-Credentials`，不发送 `Access-Control-Expose-Headers`（PHP 显式 `header_remove('Access-Control-Expose-Headers')` 清除全局头）。
+- **agent 不限制传输层与中继**：不强制 HTTPS、不禁止 `http://`、不禁止 KMODE=3 hub 中继；安全风险由部署方与文档提示承担（见 14.7 与 `docs/mcp.MD`）。
+
+### 14.2 传输、JSON-RPC 语义与错误矩阵
+
+- 无状态 Streamable HTTP：单次 `POST` 承载单个 JSON-RPC 2.0 对象；响应为单个 JSON 对象；**不支持 SSE、不返回流式结果、不下发 `Mcp-Session-Id`**。
+- **请求体上限 8 MiB（8388608 字节）**：超限返回 HTTP **413** + JSON-RPC `-32600` `"Request body too large"`。
+- **工具输出上限 1 MiB（1048576 字节 UTF-8）**：`tools/call` 结果 JSON 序列化超限时按 UTF-8 安全截断，文本追加 `\n...[truncated]`，结果对象置 `truncated: true`，并将 `structuredContent` 替换为 `{"truncated":true}`；未超限时 `structuredContent` 为完整数据对象。`resources/read` 返回完整 JSON 文本，不套用 1 MiB 截断（如有需要由客户端自行控制资源规模）。
+- **通知**：请求对象无 `id`（如 `notifications/initialized`）→ HTTP **202** 空体，不返回响应体；通知在校验 `jsonrpc/method` 后即返回，跳过协议版本头与 `Mcp-Method`/`Mcp-Name` 头校验。
+- **空体/解析**：空请求体 → HTTP 400 `-32600` `"Invalid Request"`（六端统一）；非空非法 JSON/空白体 → HTTP 400 `-32700` `"Parse error"`；JSON 数组批处理 → HTTP 400 `-32600` `"Batch requests are not supported"`；非对象、`jsonrpc != "2.0"`、缺 `method` 或空 method → HTTP 400 `-32600` `"Invalid Request"`。
+
+错误矩阵（HTTP 状态码 / JSON-RPC code）：
+
+| 场景 | HTTP | JSON-RPC error.code | message 示例 |
+| :--- | :---: | :---: | :--- |
+| 请求体 > 8 MiB | 413 | -32600 | `Request body too large` |
+| 空请求体 | 400 | -32600 | `Invalid Request` |
+| 非法 JSON / 空白体 | 400 | -32700 | `Parse error` |
+| 批处理数组 / 非对象 / 非法 jsonrpc / 缺 method | 400 | -32600 | `Batch requests are not supported` / `Invalid Request` |
+| 不支持的 `MCP-Protocol-Version` 头 | 400 | -32000 | `Unsupported protocol version: <值>` |
+| `Mcp-Method` 或 `Mcp-Name` 与请求不一致 | 400 | -32020 | `HeaderMismatch` |
+| `params` 非对象 / 缺工具名 / 未知工具 / 未知资源 / 参数缺失、类型或枚举非法 | 200 | -32602 | `Invalid params` / 具体原因 |
+| 未知 RPC 方法 | 200 | -32601 | `Method not found: <method>` |
+| 资源读取底层失败 / 内部异常 | 200 | -32603 | `Resource read failed` / `Internal error` |
+| 缺失/无效/过期 Bearer | 401 | —（普通 JSON `{"error": ...}`） | `Unauthorized: invalid or expired MCP bearer token` |
+| 非 POST 方法 | 405 | —（普通 JSON `{"error": ...}`） | `Method Not Allowed` |
+
+- **工具调用结果的业务错误**：底层路由返回 HTTP ≥ 400 时，JSON-RPC 仍返回 `result`（`isError: true`，`content`/`structuredContent` 为底层错误数据），不是 JSON-RPC `error` 对象。参数校验失败才是 `-32602`。
+- **结果结构**：`tools/call` 成功/业务失败统一为 `{"content":[{"type":"text","text":"<序列化后的数据 JSON>"}],"isError":<bool>,"structuredContent":<对象或 truncated 占位>}`，超限时追加 `"truncated":true`。
+- **非 JSON 底层响应包装**：底层路由返回非 `application/json` 内容（例如 `kisama_file_download` 的二进制流）时包装为 `{"status":"ok"|"error","http_status":<int>,"content_type":"<mime>","encoding":"base64","content":"<base64>","size":<int>}`，再作为工具结果数据返回。
+
+### 14.3 协议版本与现代/旧版流程
+
+支持两个协议版本：**`2026-07-28`（现代）** 与 **`2025-11-25`（旧版）**，均经同一 `POST` 端点提供。
+
+- **旧版 `initialize` 流程**：`initialize` 请求 `params.protocolVersion` 若为受支持版本则原样协商返回，否则回落 `2025-11-25`；随后客户端可发 `notifications/initialized`（202 空体）。响应：`{"protocolVersion":"<协商值>","capabilities":{...},"serverInfo":{"name":"kisama-agent","version":"<AGENT_VERSION>"}}`；**不返回 `Mcp-Session-Id`**。
+- **新版 `2026-07-28`**：可用 `server/discover` 发现能力，返回 `{"protocolVersions":["2026-07-28","2025-11-25"],"capabilities":{...},"serverInfo":{...}}`；或 `initialize` 请求现代版本。服务端能力固定为 `{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}}`。
+- **现代结果标记**：以下任一条件成立时视为现代流程，成功响应的 `result` 附加 `"resultType":"complete"`：请求头 `MCP-Protocol-Version: 2026-07-28`；`initialize` 请求 `protocolVersion: "2026-07-28"`；`server/discover`（恒现代）。
+- **请求头校验**（无 `id` 的通知跳过）：
+  - `MCP-Protocol-Version`：非空时必须是 `2026-07-28` 或 `2025-11-25`，否则 400 `-32000`；
+  - `Mcp-Method`：非空时必须等于 JSON-RPC `method`，否则 400 `-32020 HeaderMismatch`；
+  - `Mcp-Name`：非空时，`tools/call` 必须等于 `params.name`，`resources/read` 必须等于 `params.uri`，其他方法不约束；不一致返回 400 `-32020 HeaderMismatch`。
+- **列表缓存提示**：`tools/list` 与 `resources/list` 的结果无论新旧版均恒含 `"ttlMs":0` 与 `"cacheScope":"private"`。
+- **方法集**：`initialize`、`server/discover`、`ping`（返回 `{}`）、`tools/list`、`tools/call`、`resources/list`、`resources/read`；其余方法返回 `-32601`。资源读取成功结果：`{"contents":[{"uri":"<uri>","mimeType":"application/json","text":"<完整数据 JSON 文本>"}]}`；未知 URI 返回 `-32602`，底层工具失败返回 `-32603 Resource read failed`。
+
+### 14.4 工具与资源目录（对齐 kisama-skill，按端过滤）
+
+命名统一 `kisama_` 前缀；参数与返回字段沿用原 `/api/*` 路由 JSON 语义；按端实际能力过滤，不存在的工具不列出。所有工具带 `annotations`：`title` 为工具名、`openWorldHint: false`、只读工具 `readOnlyHint: true`，写/破坏性工具 `destructiveHint: true`。参数校验：必填缺失、类型不符（string/boolean/integer/number/array/object）或 enum 不匹配 → `-32602`；未知参数不转发给底层请求体。
+
+**工具（35 个 = 信息/执行 3 + 文件 12 + 任务 9 + Argo 5 + Hub 3 + 反代配置 3；go 24 个缺 Argo/Hub/反代，php 15 个缺任务/Argo/Hub/反代）**：
+
+| 工具 | 参数（*=必填） | 底层路由 | 端可用性 | 读/破坏 |
+| :--- | :--- | :--- | :--- | :---: |
+| `kisama_baseinfo` | 无 | `GET /api/baseinfo`（剥离 `session_key`/`noise_key`） | 六端 | 只读 |
+| `kisama_status` | 无 | `GET /api/status` | 六端 | 只读 |
+| `kisama_exec` | `cmd`*、`cwd`、`env`（字符串映射） | `POST /api/exec` | 六端 | 破坏 |
+| `kisama_file_list` | `path`（默认 `.`）、`recursive`（默认 false；**PHP 无 recursive**） | `POST /api/file/list` | 六端 | 只读 |
+| `kisama_file_cat` | `path`* | `POST /api/file/cat` | 六端 | 只读 |
+| `kisama_file_authority_get` | `paths`*（字符串数组） | `POST /api/file/authority` | 六端 | 只读 |
+| `kisama_file_authority_set` | `permissions`*（路径→模式映射）、`recursive`（默认 false；**PHP 无 recursive**） | `PUT /api/file/authority` | 六端 | 破坏 |
+| `kisama_file_mkdir` | `path`* | `POST /api/file/new` | 六端 | 破坏 |
+| `kisama_file_move` | `mapping`*（源→目标映射） | `PUT /api/file` | 六端 | 破坏 |
+| `kisama_file_copy` | `mapping`* | `POST /api/file/cp` | 六端 | 破坏 |
+| `kisama_file_delete` | `paths`*（字符串数组） | `DELETE /api/file` | 六端 | 破坏 |
+| `kisama_file_upload` | `path`*、`content`*（base64）、`filename`、`chunk_id`、`total_chunks` | `POST /api/file` | 六端 | 破坏 |
+| `kisama_file_download` | `path`* | `POST /api/file/download` | 六端 | 只读 |
+| `kisama_file_zip` | `path`*、`items`*（字符串数组）、`flat`（默认 false） | `POST /api/file/zip` | 六端 | 破坏 |
+| `kisama_file_unzip` | `path`*、`dest_path`、`overwrite`（默认 true）、`entries`（字符串数组） | `POST /api/file/unzip` | 六端 | 破坏 |
+| `kisama_task_onetime_get` | 无 | `GET /api/task/onetime` | py/js/go/java/java11 | 只读 |
+| `kisama_task_onetime_set` | `tasks`*（字符串数组） | `POST /api/task/onetime` | 同上 | 破坏 |
+| `kisama_task_onetime_execute` | 无 | `POST /api/task/onetime/execute` | 同上 | 破坏 |
+| `kisama_task_cron_get` | 无 | `GET /api/task/cron` | 同上 | 只读 |
+| `kisama_task_cron_set` | `tasks`*（cron 表达式→命令映射） | `POST /api/task/cron` | 同上 | 破坏 |
+| `kisama_task_status` | 无 | `GET /api/task/status` | 同上 | 只读 |
+| `kisama_task_log_get` | `kind`*（`onetime`/`cron`）、`limit`（默认 100，1-100） | `GET /api/task/log/{kind}?limit=` | 同上 | 只读 |
+| `kisama_task_log_clear` | `kind`*（`onetime`/`cron`） | `DELETE /api/task/log/{kind}` | 同上 | 破坏 |
+| `kisama_task_log_summary` | 无 | `GET /api/task/log/summary` | 同上 | 只读 |
+| `kisama_argo_list` | 无 | `GET /api/argo` | py/js/java/java11 | 只读 |
+| `kisama_argo_create` | `port`、`duplicate`、`quic`、`shz`、`shz_name`、`shz_key` | `POST /api/argo` | 同上 | 破坏 |
+| `kisama_argo_delete` | `port`*、`tunnel_domain` | `DELETE /api/argo` | 同上 | 破坏 |
+| `kisama_argo_bind` | `port`*、`tunnel_domain`、`shz_name`、`shz_key` | `POST /api/argo/bind` | 同上 | 破坏 |
+| `kisama_argo_unbind` | `port`*、`tunnel_domain` | `DELETE /api/argo/bind` | 同上 | 破坏 |
+| `kisama_hub_status` | 无 | `GET /api/hub` | py/js/java/java11 | 只读 |
+| `kisama_hub_register` | `hub`*、`kname`*、`ports`（整数数组）、`group` | `POST /api/hub` | 同上 | 破坏 |
+| `kisama_hub_unregister` | `kname`* | `DELETE /api/hub` | 同上 | 破坏 |
+| `kisama_proxy_config_get` | 无 | `GET /api/proxy/config` | py/js/java/java11 | 只读 |
+| `kisama_proxy_config_set` | `ports`*（整数数组）、`scope`（`local`/`hub`，缺省 local） | `POST /api/proxy/config` | 同上 | 破坏 |
+| `kisama_proxy_config_clear` | `scope`（`local`/`hub`，缺省全部） | `DELETE /api/proxy/config` | 同上 | 破坏 |
+
+**资源（py/js/java/java11 6 个 / go 3 个 / php 2 个，均为 `application/json`）**：
+
+| URI | 名称 | 数据来源 | 端可用性 |
+| :--- | :--- | :--- | :--- |
+| `kisama-agent://baseinfo` | `baseinfo` | `kisama_baseinfo`（已脱敏） | 六端 |
+| `kisama-agent://status` | `status` | `kisama_status` | 六端 |
+| `kisama-agent://task/log/summary` | `task-log-summary` | `kisama_task_log_summary` | py/js/go/java/java11 |
+| `kisama-agent://argo` | `argo` | `kisama_argo_list` | py/js/java/java11 |
+| `kisama-agent://hub` | `hub` | `kisama_hub_status` | py/js/java/java11 |
+| `kisama-agent://proxy/config` | `proxy-config` | `kisama_proxy_config_get` | py/js/java/java11 |
+
+**脱敏与端差异**：
+- `kisama_baseinfo` 及对应资源输出恒剥离 `session_key` 与 `noise_key`（含 controller/agent 密钥），无论 `DEBUG` 与否；原 `/api/baseinfo` HTTP 响应不变。
+- PHP 完整副本（`agent_ai_v2.php` / `agent_cpanel_ai_v2.php`）的 `baseinfo` 行为与常规一致；两个 emulator 副本按其既有契约不探测并省略 `marks` 字段，MCP 不额外补造。
+- PHP 的 `kisama_file_download` 直接读取最多 1 MiB 原始字节以 base64 包装，`size` 报告文件真实大小（`filesize()`）；普通端经回环/内部路由下载后由 MCP 层统一包装非 JSON 响应，超 1 MiB 的工具结果按 14.2 截断。PHP `kisama_file_upload` 校验 base64 与 `chunk_id`/`total_chunks` 成对及范围后调用 `SafeFileManager::saveChunk`。
+
+**明确不暴露的能力（v1）**：
+- `/api/tempkey`（不提供任何签发/续期工具，防止 AI 用 MCP 权限自我派生新凭证；如需续期由控制端经既有签名通道重新签发）；
+- 超级终端 `/api/ws/terminal`（WS 交互终端，与 MCP 同步请求/响应模型不匹配）；
+- 本地反代数据面 `/api/proxy/{port}/*`、`/api/proxyws/{port}/*` 的流式/WS 透传（仅保留 `/api/proxy/config` 白名单配置三项工具）；
+- 流式输出 / SSE / 会话订阅。后续是否补齐按独立批次评估。
+
+### 14.5 各端内部调用实现差异
+
+MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，**不开放任意路径转发**（外部无法经 MCP 路径/头访问未列入目录的 `/api/*` 或内部接口）：
+
+- **py**：进程内 ASGI 重入（`scope["kisama_internal_mcp"]=True`，外部不可伪造）直接调用既有 FastAPI 路由处理函数；中间件识别内部标记后放行并置认证身份，无需签名/加密/回环网络。
+- **js**：对本机回环（`127.0.0.1` / `::1` 或实际监听地址）发起内部 HTTP 请求，复用既有 Express 路由；除匿名 `GET /api/baseinfo`、`/api/status` 外，使用当前激活临时密钥 grant 的 ECDSA 私钥按 v2 五段签名并解密 AES 响应。
+- **go**：进程内 `router.ServeHTTP` + `httptest.NewRecorder` 重入既有 Gin 路由，通过不可由外部请求构造的 context 标记（`middleware.WithInternalMCP`）让认证中间件放行内部调用并复用业务 handler。
+- **java / java11**：对本机回环端口使用 `java.net.http.HttpClient`（HTTP/1.1）发起内部请求，复用既有 Spark 路由；除匿名 `GET /api/baseinfo`、`/api/status` 外，使用当前激活临时密钥 ECDSA 私钥签名并解密 AES 响应；`/mcp` 与 `/api/mcp` 在 `after` 过滤器中被排除，不盖 `X-Encrypted`/`X-Agent-Version`。
+- **php**：`McpServer::handle` 在全局 CORS 头之后、既有 OPTIONS/认证链之前分流（`$reqUri === '/mcp' || $reqUri === '/api/mcp'`；路径在剔除脚本前缀（`ORIG_SCRIPT_NAME`/`SCRIPT_NAME`，支持 `/agent_ai_v2.php/mcp` 形态）后不匹配时再以 `REQUEST_URI` 中最后一个 `/api/` 为锚截取），直接调用 `SystemInfoCollector` / `CommandExecutor` / `SafeFileManager` 等内部类（无回环网络）。
+
+### 14.6 PHP 部署补充
+
+- **四份权威副本同步**：`agent_ai_v2.php`（通用完整版）、`agent_cpanel_ai_v2.php`（cPanel 完整版）、`agent_cpanel_ai_v2_emulator.php`、`agent_cpanel_ai_v2_emulator_noeval.php`（emulator 低权限副本）均实现 MCP；emulator 按既定能力口径暴露工具（baseinfo 不探测 marks、能力项按自身路由子集），不是完整版逐字复制。`dist-*/` 与 `old*/` 等历史/生成副本不在本仓、不手改，发布时按既有流程重建。
+- **Authorization 获取**：依次读取 `$_SERVER['HTTP_AUTHORIZATION']`、`$_SERVER['REDIRECT_HTTP_AUTHORIZATION']`、`getallheaders()`、`apache_request_headers()`；Apache + CGI/FPM 形态若前置未透传需配置 rewrite 规则保留 `Authorization` 头。
+- **状态文件**：`mcp_token` 随临时密钥状态保存于 `.kisama_tempkey_state.php`（带 `die` guard 前缀），属高敏感文件，需维持 Web 不可直接读取与文件权限保护；旧状态记录在 `/api/tempkey` 响应时懒生成 token 并写回，未调用 `/api/tempkey` 前旧记录无 token，MCP 请求返回 401。
+- **兼容性**：代码保持 PHP 7.2 语法兼容；无新增扩展依赖（zip 不可用时工具返回对应错误，属既有能力边界）。
+
+### 14.7 安全边界与取舍（详见 SECURITY-AUDIT F24 / B-21）
+
+- **凭证等价性**：`mcp_token` 等价于临时密钥 grant 的 MCP 控制权（含写文件与执行命令）；静态控制端私钥永不离开控制端。无新增环境变量（不引入 `MCP_TOKEN`/OAuth/scope），java/java11 宿主烘焙入口无改动（无新环境变量）。
+- **传输明文风险**：MCP 响应为明文 JSON、Bearer 直接放在请求头；agent 不强制 HTTPS——明文 `http://`、反向代理、TLS 终止方、Cloudflare/trycloudflare、KMODE=3 hub 运维方均可看到 token 与 MCP 明文。这与原有 `/api/*` 的 E2EE（签名 + 加密响应）不同，必须在部署文档与面板提示中醒目告知；不因此禁止局域网/安全环境使用 HTTP。
+- **默认 TTL 偏长**：`/api/tempkey` 缺省 ttl 为 8760 小时（365 天），用于 MCP 时建议显式指定较短 ttl（1~8760 小时）；无独立撤销接口，提前失效沿用“换 ttl 重新请求 `/api/tempkey`”或等过期重签（同 ttl 幂等返回同一 token，不能用于撤销）。
+- **能力面**：暴露的写/执行能力与 `kisama-skill` 对齐，但排除 `/api/tempkey` 以防自我续期；`baseinfo` 恒剥离 `session_key`/`noise_key`；CORS 预检不含凭证语义、不暴露额外响应头。
+- **认证边界**：Bearer 仅在 `/mcp` 与 `/api/mcp` 有效；MCP 分支不进入原签名/加密链且 fail-closed（无有效 token 恒 401）；DEBUG 与 `PLAIN_MODE` 不豁免 MCP Bearer；MCP 响应恒不带 `x-encrypted`/`x-agent-version`。
+
+### 14.8 测试覆盖与文档
+
+- 自动化测试：`tests/py/test_mcp.py`、`tests/js/test_mcp.js`、`go/kisama/mcp_test.go`、`go/middleware/mcp_auth_test.go`（`go test ./...`），以及 Java/Java11/PHP 本地功能 harness（覆盖扁平字段幂等与轮换、Bearer 作用域与别名、405/OPTIONS 严格 CORS 头、协议新旧版本与错误矩阵、工具/资源清单、文件/执行/远程工具、1 MiB 截断、8 MiB 请求体上限、baseinfo 脱敏、DEBUG 下 Bearer 强制）；`tools/verify_all.py`（未跟踪本地验收工具）`[4.5/6]` MCP 场景 46 项/端，五端（go 工具 24/资源 3）均 `✅46/❌0`。
+- 文档：本文件（契约权威）、`docs/mcp.MD`（使用者手册与客户端配置示例）、`README.md`（入口概览）、`docs/SECURITY-AUDIT.md`（F24 / B-21 / 附记二十五）。
 
 ## 附录 A：FastAPI 自动帮助页面（py）
 

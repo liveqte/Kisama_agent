@@ -25,13 +25,15 @@ type tempKeyECIES struct {
 
 // tempKeyPayload /api/tempkey 响应 (与 Python/JS/Java 版结构一致)
 type tempKeyPayload struct {
-	Status     string       `json:"status"`
-	KeyID      string       `json:"key_id"`
-	TTLSeconds int64        `json:"ttl_seconds"`
-	CreatedAt  string       `json:"created_at"`
-	ExpiresAt  string       `json:"expires_at"`
-	ECDSA      tempKeyECDSA `json:"ecdsa"`
-	ECIES      tempKeyECIES `json:"ecies"`
+	Status       string       `json:"status"`
+	KeyID        string       `json:"key_id"`
+	TTLSeconds   int64        `json:"ttl_seconds"`
+	CreatedAt    string       `json:"created_at"`
+	ExpiresAt    string       `json:"expires_at"`
+	ECDSA        tempKeyECDSA `json:"ecdsa"`
+	ECIES        tempKeyECIES `json:"ecies"`
+	McpToken     string       `json:"mcp_token"`
+	McpExpiresAt string       `json:"mcp_expires_at"`
 }
 
 // GetTempKey GET /api/tempkey?ttl=<小时>&format=<full|short> (1~8760, 默认8760=365天, 超范围422)
@@ -89,14 +91,17 @@ func GetTempKey(tk *tempkey.Manager, cfg *config.Config) gin.HandlerFunc {
 			}
 		}
 
+		expiresISO := time.Unix(entry.ExpiresAt, 0).UTC().Format("2006-01-02T15:04:05Z")
 		c.JSON(200, tempKeyPayload{
-			Status:     "ok",
-			KeyID:      entry.KeyID,
-			TTLSeconds: entry.TTLSeconds,
-			CreatedAt:  time.Unix(entry.CreatedAt, 0).UTC().Format("2006-01-02T15:04:05Z"),
-			ExpiresAt:  time.Unix(entry.ExpiresAt, 0).UTC().Format("2006-01-02T15:04:05Z"),
-			ECDSA:      ecdsaPair,
-			ECIES:      eciesPair,
+			Status:       "ok",
+			KeyID:        entry.KeyID,
+			TTLSeconds:   entry.TTLSeconds,
+			CreatedAt:    time.Unix(entry.CreatedAt, 0).UTC().Format("2006-01-02T15:04:05Z"),
+			ExpiresAt:    expiresISO,
+			ECDSA:        ecdsaPair,
+			ECIES:        eciesPair,
+			McpToken:     entry.McpToken,
+			McpExpiresAt: expiresISO,
 		})
 	}
 }

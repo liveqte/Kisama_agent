@@ -40,6 +40,8 @@ const { encrypt: ecies_encrypt } = require('eciesjs');
 const base64 = require('base64-js');
 const expressWs = require('express-ws');
 const createNoise = require('noise-c.wasm');
+// 🔌 MCP 内部回环调用目标 (main() app.listen 后赋值, 仅用于 /mcp 工具调用复用既有路由)
+let mcpServer = null;
 
 // ==================== .env 加载 ====================
 // 读取脚本同目录下的 .env (与 keys/ 回退文件同路径约定)，真实环境变量优先，.env 只填补空缺。
@@ -1050,7 +1052,6 @@ class Config {
     : 4194304;
   static FILE_AUDIT_LOG = (process.env.FILE_AUDIT_LOG || 'true').toLowerCase() === 'true';
 
-  static InitTask = true;
   static onetasks = [];
   static crontasks = {};
   static cronloop = false;
@@ -1105,7 +1106,7 @@ class Config {
   static DNS_MODE = (process.env.KISAMA_DNS || 'off').trim().toLowerCase();
   static DOH_SERVERS = (process.env.KISAMA_DOH_SERVERS || '').trim();
   static DOH_SERVERS_DEFAULT = ['https://223.5.5.5/resolve', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/resolve'];
-  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.1-js';
+  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.2-js';
   static SESSION_KEY = crypto.randomBytes(32).toString('base64');
   // static SESSION_KEY =""
   static NOISE_KEYS_INTERNAL = NoiseKeyGenerator.generatePair();
@@ -1654,6 +1655,21 @@ class TempKeyManager {
     return null;
   }
 
+  // 🔐 MCP Bearer Token 校验 (与临时密钥共用生命周期; 常量时间比较)
+  validateMcpToken(token) {
+    this._expireCurrent();
+    if (!this._key || !this._key.mcp_token || typeof token !== 'string' || !token) return false;
+    const a = Buffer.from(token, 'utf8');
+    const b = Buffer.from(this._key.mcp_token, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  // internal: MCP 内部回环签名取当前有效临时密钥 grant
+  getActiveGrant() {
+    this._expireCurrent();
+    return this._key;
+  }
+
   // 🔐 tempkey 过期即作废, 并触发一次长期密钥轮换 (SESSION_KEY + 控制端 Noise 密钥对),
   // 使临时授权有效期内经 baseinfo 下发到外部的长期凭据立即失效。仅在过期后触发一次。
   _expireCurrent() {
@@ -1702,6 +1718,8 @@ class TempKeyManager {
       ecdsa_private_hex: Buffer.from(ecdsaJwk.d, 'base64url').toString('hex'),
       ecdsa_public_b64: Buffer.from(p256.Point.fromBytes(ecdsaPub65).toBytes(true)).toString('base64'),
       ecies_public_b64: Buffer.from(secp256k1.getPublicKey(eciesPriv, true)).toString('base64'),
+      // MCP Streamable HTTP Bearer Token (与临时密钥共用 TTL/生命周期; 扁平字段下发)
+      mcp_token: crypto.randomBytes(32).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, ''),
       // 内存字段 (不下发)
       ecdsa_vk: publicKey,
       ecies_pub: eciesPub
@@ -1917,6 +1935,27 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
     // === 阶段 0: 放行 WebSocket ===
     // 仅按路径前缀 /api/ws/ 放行；不可依据 Upgrade 头判断，否则普通请求伪造该头即可绕过全部认证
     if (req.path.startsWith('/api/ws/')) {
+      return next();
+    }
+
+    // === 阶段 0.05: MCP Streamable HTTP (docs/mcp.MD) ===
+    // Bearer Token 仅在 /mcp 与 /api/mcp 有效; 不进入原有签名/AES/加密链路, DEBUG 同样要求有效 Token
+    if (req.path === '/mcp' || req.path === '/api/mcp') {
+      if (req.method === 'OPTIONS') return next();
+      if (req.method !== 'POST') {
+        res.set('Allow', 'POST, OPTIONS');
+        return res.status(405).json({ error: 'Method Not Allowed' });
+      }
+      const authHeader = req.headers['authorization'] || req.headers['Authorization'] || '';
+      const match = /^Bearer\s+(\S+)$/i.exec(String(authHeader));
+      const token = match ? match[1] : '';
+      if (!tempKeyManager || !tempKeyManager.validateMcpToken(token)) {
+        res.set('WWW-Authenticate', 'Bearer realm="kisama-mcp"');
+        return res.status(401).json({ error: 'Unauthorized: invalid or expired MCP bearer token' });
+      }
+      req.is_authenticated = true;
+      req.key_source = 'temp';
+      req.mcp_authenticated = true;
       return next();
     }
 
@@ -4248,6 +4287,50 @@ class TaskStore {
 // ============================================================================
 class TaskManager {
   static cronJobs = new Map();
+  // 启动任务执行串行锁与"执行进行中"标志 (docs/API.MD 7.1.5)
+  static _onetimeLockBusy = false;
+  static _onetimeLockQueue = [];
+  static _onetimeLaunching = false;
+
+  static _withOnetimeLock(fn) {
+    return new Promise((resolve, reject) => {
+      const run = () => {
+        TaskManager._onetimeLockBusy = true;
+        let result;
+        try {
+          result = fn();
+        } catch (e) {
+          TaskManager._onetimeLockBusy = false;
+          reject(e);
+          TaskManager._drainOnetimeQueue();
+          return;
+        }
+        Promise.resolve(result).then(
+          value => {
+            TaskManager._onetimeLockBusy = false;
+            resolve(value);
+            TaskManager._drainOnetimeQueue();
+          },
+          err => {
+            TaskManager._onetimeLockBusy = false;
+            reject(err);
+            TaskManager._drainOnetimeQueue();
+          }
+        );
+      };
+      if (!TaskManager._onetimeLockBusy) {
+        run();
+      } else {
+        TaskManager._onetimeLockQueue.push(run);
+      }
+    });
+  }
+
+  static _drainOnetimeQueue() {
+    if (TaskManager._onetimeLockBusy) return;
+    const next = TaskManager._onetimeLockQueue.shift();
+    if (next) next();
+  }
 
   static _appendLog(list, entry) {
     list.push(entry);
@@ -4395,6 +4478,47 @@ class TaskManager {
     return out;
   }
 
+  static onetimeTaskKey(script) {
+    const meta = TaskManager.parseTaskMeta(script);
+    return `${meta ? meta.id : ''}\x00${TaskManager.stripTaskMetaLine(script).trim()}`;
+  }
+
+  static onetimeNeedsLaunch(oldTasks, newTasks) {
+    const oldCounts = new Map();
+    for (const s of (oldTasks || [])) {
+      const key = TaskManager.onetimeTaskKey(s);
+      oldCounts.set(key, (oldCounts.get(key) || 0) + 1);
+    }
+    for (const s of (newTasks || [])) {
+      const key = TaskManager.onetimeTaskKey(s);
+      const left = oldCounts.get(key) || 0;
+      if (left <= 0) return true;
+      oldCounts.set(key, left - 1);
+    }
+    return false;
+  }
+
+  static async _executeOnetimeList(tasks) {
+    const results = [];
+    TaskManager._onetimeLaunching = true;
+    try {
+      for (const cmd of (tasks || [])) {
+        const result = await CommandExecutor.execute(cmd);
+        const entry = TaskManager._formatLogEntry(cmd, result.result, result.exitcode, 'onetime');
+        TaskManager._appendLog(Config.onetimetasks_log, entry);
+        results.push({
+          cmd,
+          exitcode: result.exitcode,
+          output: result.result,
+          timeout: result.timeout
+        });
+      }
+    } finally {
+      TaskManager._onetimeLaunching = false;
+    }
+    return results;
+  }
+
   static async setOnetimeTasks(tasks) {
     // 🛡️ 类型守卫 (0.6.6): body 解析失败的字符串 (express.text 只解析 JSON 前缀) 传入时
     // `(list||[]).map` 在 string 上不是函数 → TypeError 500; 显式 400 回退 (py 端 422 同语义)
@@ -4403,37 +4527,33 @@ class TaskManager {
       err.status = 400;
       throw err;
     }
-    // 🪪 0.6.2: 身份感知规范化盖章 (空表=清空, 不经规范化)
-    Config.onetasks = tasks && tasks.length > 0 ? TaskManager.normalizeOnetimeTasks(tasks, Config.onetasks) : [];
-
-    const executed = [];
-    // 💾 单次执行语义 (0.5.7, docs/API.MD 7.1): InitTask 已消费 (boot 恢复执行过
-    // 或本生命周期已执行过) 则只更新列表+落盘, 不再自动触发; 空列表不消费标记
-    if (Config.InitTask && Config.onetasks.length > 0) {
-      for (let i = 0; i < Config.onetasks.length; i++) {
-        const cmd = Config.onetasks[i];
-        const result = await CommandExecutor.execute(cmd);
-        const entry = this._formatLogEntry(cmd, result.result, result.exitcode, 'onetime');
-        this._appendLog(Config.onetimetasks_log, entry);
-        executed.push({
-          index: i,
-          cmd,
-          exitcode: result.exitcode,
-          output: result.result,
-          status: result.exitcode === 0 ? 'ok' : 'error'
-        });
+    return TaskManager._withOnetimeLock(async () => {
+      const oldTasks = [...Config.onetasks];
+      // 🪪 0.6.2: 身份感知规范化盖章 (空表=清空, 不经规范化)
+      const normalized = tasks.length > 0 ? TaskManager.normalizeOnetimeTasks(tasks, oldTasks) : [];
+      const needsLaunch = normalized.length > 0 && TaskManager.onetimeNeedsLaunch(oldTasks, normalized);
+      Config.onetasks = normalized;
+      // 💾 先落盘, 再按需执行整张新表 (docs/API.MD 7.1.5)
+      const persisted = TaskStore.save(Config.onetasks, Config.crontasks);
+      let raw = [];
+      if (needsLaunch) {
+        raw = await TaskManager._executeOnetimeList([...normalized]);
       }
-
-      Config.InitTask = false;
-    }
-
-    return {
-      status: 'ok',
-      count: Config.onetasks.length,
-      tasks: Config.onetasks,
-      executed,
-      persisted: TaskStore.save(Config.onetasks, Config.crontasks)
-    };
+      const executed = raw.map((r, i) => ({
+        index: i,
+        cmd: r.cmd,
+        exitcode: r.exitcode,
+        output: r.output,
+        status: r.exitcode === 0 ? 'ok' : 'error'
+      }));
+      return {
+        status: 'ok',
+        count: Config.onetasks.length,
+        tasks: Config.onetasks,
+        executed,
+        persisted
+      };
+    });
   }
 
   static getCronTasks() {
@@ -4495,7 +4615,7 @@ class TaskManager {
   static getTaskStatus() {
     return {
       onetime: {
-        pending: Config.InitTask,
+        pending: TaskManager._onetimeLaunching,
         count: Config.onetasks.length
       },
       cron: {
@@ -4565,33 +4685,24 @@ class TaskManager {
   }
 
   static async executeOnetimeTasks() {
-    const executed = [];
-    for (let i = 0; i < Config.onetasks.length; i++) {
-      const cmd = Config.onetasks[i];
-      const result = await CommandExecutor.execute(cmd);
-      const entry = this._formatLogEntry(cmd, result.result, result.exitcode, 'onetime');
-      this._appendLog(Config.onetimetasks_log, entry);
-      executed.push({
-        cmd,
-        exitcode: result.exitcode,
-        output: result.result,
-        timeout: result.timeout
-      });
-    }
-
-    Config.InitTask = false;
-
-    return {
-      status: 'ok',
-      executed: executed.length,
-      results: executed
-    };
+    return TaskManager._withOnetimeLock(async () => {
+      const tasks = [...Config.onetasks];
+      if (tasks.length === 0) {
+        return { status: 'ok', executed: 0, results: [] };
+      }
+      const results = await TaskManager._executeOnetimeList(tasks);
+      return {
+        status: 'ok',
+        executed: results.length,
+        results
+      };
+    });
   }
 
   // 💾 持久化恢复 (0.5.7, docs/API.MD 7.1): main 中 listen 之前调用, 离线自治。
   // - 恢复定时任务: 复用 setCronTasks 重建 node-cron 调度 (内容原样回写存储, 无副作用)
-  // - 恢复启动任务: 后台执行一次 (不阻塞 HTTP 就绪), 完成后置 InitTask=false,
-  //   远端再 POST /api/task/onetime 不会二次触发 (单次执行语义)
+  // - 恢复启动任务: 后台执行一次 (不阻塞 HTTP 就绪); 后续 POST 按
+  //   "新表出现新身份才执行整表" 语义决定是否触发 (docs/API.MD 7.1.5)
   static restoreFromStore() {
     TaskStore.init();
     const restored = TaskStore.load();
@@ -4605,7 +4716,7 @@ class TaskManager {
         Logger.error(`[TaskStore] ❌ 定时任务恢复异常 (不影响服务): ${e.message}`);
       }
     }
-    if (Config.onetasks.length > 0 && Config.InitTask) {
+    if (Config.onetasks.length > 0) {
       TaskManager.executeOnetimeTasks().catch(e =>
         Logger.error(`[TaskStore] ❌ 启动任务恢复执行异常 (不影响服务): ${e.message}`));
     }
@@ -10951,6 +11062,18 @@ async function main(options = {}) {
     // 🌐 CORS 跨域策略配置 (替代 FastAPI 的 CORSMiddleware)
     // ============================================================================
     app.use((req, res, next) => {
+      // 🔌 MCP 预检: 仅 POST + Bearer, 不使用 Cookie/凭证语义; 不复用全局宽松 CORS 头 (docs/mcp.MD)
+      if (req.path === '/mcp' || req.path === '/api/mcp') {
+        res.header('Access-Control-Allow-Origin', '*');
+        res.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+        res.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name');
+        res.header('Access-Control-Max-Age', '600');
+        if (req.method === 'OPTIONS') {
+          return res.status(204).end();
+        }
+        return next();
+      }
+
       // 允许的源 (allow_origins)
       res.header('Access-Control-Allow-Origin', '*'); 
       
@@ -10960,7 +11083,7 @@ async function main(options = {}) {
       // 允许前端发送的请求头 (allow_headers)
       res.header(
         'Access-Control-Allow-Headers', 
-        'content-type, user-agent, authorization, x-nonce, x-timestamp, x-auth-token, x-aes-encrypted, x-debug, x-file-path, x-file-name, x-chunk-id, x-total-chunks'
+        'content-type, user-agent, authorization, x-nonce, x-timestamp, x-auth-token, x-aes-encrypted, x-debug, x-file-path, x-file-name, x-chunk-id, x-total-chunks, mcp-protocol-version, mcp-method, mcp-name'
       );
       
       // 允许前端读取的响应头 (expose_headers)
@@ -11014,6 +11137,416 @@ async function main(options = {}) {
   
  
   app.use(authEncryptMiddleware(cryptoManager, tempKeyManager));
+
+  // ==========================================================================
+  // 🔌 MCP (Model Context Protocol) Streamable HTTP 适配 (docs/mcp.MD)
+  // - 认证复用 /api/tempkey 扁平字段 mcp_token (Bearer 仅 /mcp 与 /api/mcp 有效)
+  // - 无状态 JSON-RPC 2.0, application/json, 兼容 2026-07-28 与 2025-11-25
+  // - 工具调用经本机回环复用既有 /api/* 路由 (临时 ECDSA 密钥签名 + AES 解密响应)
+  // ==========================================================================
+  const MCP_PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25'];
+  const MCP_MODERN_VERSION = '2026-07-28';
+  const MCP_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+  const MCP_MAX_OUTPUT_BYTES = 1024 * 1024;
+  class McpInvalidParams extends Error {}
+  const mStr = (description) => ({ type: 'string', description });
+  const mBool = (description, dflt) => ({ type: 'boolean', description, ...(dflt !== undefined ? { default: dflt } : {}) });
+  const mInt = (description, dflt) => ({ type: 'integer', description, ...(dflt !== undefined ? { default: dflt } : {}) });
+  const mArr = (description, items) => ({ type: 'array', items, description });
+  const mObj = (description, additionalProperties) => ({ type: 'object', description, ...(additionalProperties ? { additionalProperties } : {}) });
+  const mEnum = (description, values) => ({ type: 'string', enum: values, description });
+  const mcpTool = (name, description, properties, required, method, path, opts = {}) => ({
+    name,
+    description,
+    inputSchema: Object.assign({ type: 'object', properties: properties || {} },
+      required && required.length ? { required: required.slice() } : {}),
+    annotations: {
+      title: name,
+      readOnlyHint: !!opts.readonly,
+      destructiveHint: !!opts.destructive,
+      openWorldHint: false
+    },
+    _method: method,
+    _path: path,
+    _bodyMode: opts.bodyMode || null,
+    _bodyField: opts.bodyField || null,
+    _queryArgs: opts.queryArgs || []
+  });
+  const MCP_TOOLS = [
+    mcpTool('kisama_baseinfo', '获取代理端基础信息 (已剥离 session_key/noise_key)',
+      {}, [], 'GET', '/api/baseinfo', { readonly: true }),
+    mcpTool('kisama_status', '获取代理端实时监控状态 (CPU/内存/磁盘/网络)',
+      {}, [], 'GET', '/api/status', { readonly: true }),
+    mcpTool('kisama_exec', '在代理端执行一条非交互式系统命令 (破坏性)',
+      { cmd: mStr('要执行的命令'), cwd: mStr('工作目录 (可选)'), env: mObj('额外环境变量 (可选)', mStr('环境变量值')) },
+      ['cmd'], 'POST', '/api/exec', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_file_list', '列出远程目录文件',
+      { path: mStr('目录路径'), recursive: mBool('是否递归', false) },
+      [], 'POST', '/api/file/list', { bodyMode: 'args', readonly: true }),
+    mcpTool('kisama_file_cat', '查看远程文本文件内容',
+      { path: mStr('文件路径') }, ['path'], 'POST', '/api/file/cat', { bodyMode: 'args', readonly: true }),
+    mcpTool('kisama_file_authority_get', '查询远程路径权限',
+      { paths: mArr('路径列表', mStr('路径')) }, ['paths'], 'POST', '/api/file/authority', { bodyMode: 'args', readonly: true }),
+    mcpTool('kisama_file_authority_set', '设置远程路径权限 (破坏性)',
+      { permissions: mObj('路径到权限模式 (如 644) 的映射', mStr('权限模式')), recursive: mBool('是否递归', false) },
+      ['permissions'], 'PUT', '/api/file/authority', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_file_mkdir', '新建远程目录 (写入)',
+      { path: mStr('新目录路径') }, ['path'], 'POST', '/api/file/new', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_file_move', '移动/重命名远程文件或目录 (破坏性)',
+      { mapping: mObj('源路径到目标路径的映射', mStr('目标路径')) }, ['mapping'], 'PUT', '/api/file',
+      { bodyMode: 'raw', bodyField: 'mapping', destructive: true }),
+    mcpTool('kisama_file_copy', '复制远程文件或目录 (写入)',
+      { mapping: mObj('源路径到目标路径的映射', mStr('目标路径')) }, ['mapping'], 'POST', '/api/file/cp',
+      { bodyMode: 'raw', bodyField: 'mapping', destructive: true }),
+    mcpTool('kisama_file_delete', '删除远程文件或目录 (破坏性)',
+      { paths: mArr('待删除路径列表', mStr('路径')) }, ['paths'], 'DELETE', '/api/file', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_file_upload', '上传文件内容 (base64, 支持分块) (破坏性)',
+      { path: mStr('目标目录或文件路径'), filename: mStr('文件名 (path 为目录时必填)'), content: mStr('文件内容 base64'),
+        chunk_id: mInt('分块索引 (可选)'), total_chunks: mInt('总分块数 (可选)') },
+      ['path', 'content'], 'POST', '/api/file', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_file_download', '下载远程文件 (返回 base64 内容)',
+      { path: mStr('文件路径') }, ['path'], 'POST', '/api/file/download', { bodyMode: 'args', readonly: true }),
+    mcpTool('kisama_file_zip', '创建或覆盖 ZIP 压缩包 (写入)',
+      { path: mStr('目标 zip 路径'), items: mArr('待压缩条目', mStr('条目')), flat: mBool('目录内容不带顶层前缀', false) },
+      ['path', 'items'], 'POST', '/api/file/zip', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_file_unzip', '解压 ZIP 压缩包 (破坏性)',
+      { path: mStr('zip 路径'), dest_path: mStr('解压目标目录 (可选)'), overwrite: mBool('是否覆盖已有文件', true),
+        entries: mArr('仅解压匹配条目', mStr('条目')) },
+      ['path'], 'POST', '/api/file/unzip', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_task_onetime_get', '获取启动任务列表', {}, [], 'GET', '/api/task/onetime', { readonly: true }),
+    mcpTool('kisama_task_onetime_set', '设置启动任务整表 (破坏性)',
+      { tasks: mArr('启动任务脚本列表', mStr('脚本')) }, ['tasks'], 'POST', '/api/task/onetime',
+      { bodyMode: 'raw', bodyField: 'tasks', destructive: true }),
+    mcpTool('kisama_task_onetime_execute', '手动触发启动任务执行 (破坏性)',
+      {}, [], 'POST', '/api/task/onetime/execute', { destructive: true }),
+    mcpTool('kisama_task_cron_get', '获取定时任务映射', {}, [], 'GET', '/api/task/cron', { readonly: true }),
+    mcpTool('kisama_task_cron_set', '设置定时任务整表 (破坏性)',
+      { tasks: mObj('Cron 表达式到命令的映射', mStr('命令')) }, ['tasks'], 'POST', '/api/task/cron',
+      { bodyMode: 'raw', bodyField: 'tasks', destructive: true }),
+    mcpTool('kisama_task_status', '获取任务模块与持久化状态', {}, [], 'GET', '/api/task/status', { readonly: true }),
+    mcpTool('kisama_task_log_get', '查询任务执行日志',
+      { kind: mEnum('日志类型', ['onetime', 'cron']), limit: mInt('返回条数 1-100', 100) },
+      ['kind'], 'GET', '/api/task/log/{kind}', { queryArgs: ['limit'], readonly: true }),
+    mcpTool('kisama_task_log_clear', '清空任务执行日志 (破坏性)',
+      { kind: mEnum('日志类型', ['onetime', 'cron']) }, ['kind'], 'DELETE', '/api/task/log/{kind}', { destructive: true }),
+    mcpTool('kisama_task_log_summary', '获取任务日志统计摘要', {}, [], 'GET', '/api/task/log/summary', { readonly: true }),
+    mcpTool('kisama_argo_list', '查询 Cloudflare 临时隧道列表', {}, [], 'GET', '/api/argo', { readonly: true }),
+    mcpTool('kisama_argo_create', '创建 Cloudflare 临时隧道 (可绑定 shz.al 上报) (破坏性)',
+      { port: mInt('转发端口 (缺省 agent 端口)'), duplicate: mBool('允许同端口重复创建'), quic: mBool('使用 QUIC 边缘'),
+        shz: mBool('创建后上报 shz.al'), shz_name: mStr('shz 上报名 (可选)'), shz_key: mStr('shz 管理密钥 (可选)') },
+      [], 'POST', '/api/argo', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_argo_delete', '删除指定端口的临时隧道 (破坏性)',
+      { port: mInt('转发端口'), tunnel_domain: mStr('同端口多隧道时定位域名') },
+      ['port'], 'DELETE', '/api/argo', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_argo_bind', '给隧道绑定 shz.al 上报 (破坏性)',
+      { port: mInt('转发端口'), tunnel_domain: mStr('隧道域名 (可选)'), shz_name: mStr('shz 上报名 (可选)'), shz_key: mStr('shz 管理密钥 (可选)') },
+      ['port'], 'POST', '/api/argo/bind', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_argo_unbind', '解绑隧道的 shz.al 上报 (破坏性)',
+      { port: mInt('转发端口'), tunnel_domain: mStr('隧道域名 (可选)') },
+      ['port'], 'DELETE', '/api/argo/bind', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_hub_status', '查询 kisama-hub 中继状态与动态注册列表', {}, [], 'GET', '/api/hub', { readonly: true }),
+    mcpTool('kisama_hub_register', '动态注册到 kisama-hub (破坏性)',
+      { hub: mStr('hub 地址 (http/https)'), kname: mStr('注册名'), ports: mArr('端口列表 (可选)', { type: 'integer' }), group: mStr('节点分组 (可选)') },
+      ['hub', 'kname'], 'POST', '/api/hub', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_hub_unregister', '注销一条 kisama-hub 动态注册 (破坏性)',
+      { kname: mStr('注册名') }, ['kname'], 'DELETE', '/api/hub', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_proxy_config_get', '查询本地端口反代白名单配置', {}, [], 'GET', '/api/proxy/config', { readonly: true }),
+    mcpTool('kisama_proxy_config_set', '覆盖设置反代运行时端口白名单 (破坏性)',
+      { ports: mArr('端口列表', { type: 'integer' }), scope: mEnum('分组 (缺省 local)', ['local', 'hub']) },
+      ['ports'], 'POST', '/api/proxy/config', { bodyMode: 'args', destructive: true }),
+    mcpTool('kisama_proxy_config_clear', '清空反代运行时端口白名单并回落 env (破坏性)',
+      { scope: mEnum('分组 (缺省全部)', ['local', 'hub']) }, [], 'DELETE', '/api/proxy/config',
+      { queryArgs: ['scope'], destructive: true })
+  ];
+  const MCP_TOOL_MAP = Object.fromEntries(MCP_TOOLS.map(t => [t.name, t]));
+  const MCP_RESOURCES = [
+    { uri: 'kisama-agent://baseinfo', name: 'baseinfo', description: '代理端基础信息 (已脱敏)', mimeType: 'application/json', _tool: 'kisama_baseinfo' },
+    { uri: 'kisama-agent://status', name: 'status', description: '代理端实时状态', mimeType: 'application/json', _tool: 'kisama_status' },
+    { uri: 'kisama-agent://task/log/summary', name: 'task-log-summary', description: '任务日志统计摘要', mimeType: 'application/json', _tool: 'kisama_task_log_summary' },
+    { uri: 'kisama-agent://argo', name: 'argo', description: '临时隧道列表', mimeType: 'application/json', _tool: 'kisama_argo_list' },
+    { uri: 'kisama-agent://hub', name: 'hub', description: 'hub 中继状态', mimeType: 'application/json', _tool: 'kisama_hub_status' },
+    { uri: 'kisama-agent://proxy/config', name: 'proxy-config', description: '反代白名单配置', mimeType: 'application/json', _tool: 'kisama_proxy_config_get' }
+  ];
+  const MCP_RESOURCE_MAP = Object.fromEntries(MCP_RESOURCES.map(r => [r.uri, r]));
+
+  function mcpValidateArgs(spec, args) {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new McpInvalidParams('arguments must be an object');
+    const props = spec.inputSchema.properties || {};
+    for (const reqKey of (spec.inputSchema.required || [])) {
+      if (args[reqKey] === undefined || args[reqKey] === null) throw new McpInvalidParams(`Missing required argument: ${reqKey}`);
+    }
+    for (const [key, value] of Object.entries(args)) {
+      if (!props[key] || value === undefined || value === null) continue;
+      const schema = props[key];
+      const expected = schema.type;
+      let ok = true;
+      if (expected === 'string') ok = typeof value === 'string';
+      else if (expected === 'boolean') ok = typeof value === 'boolean';
+      else if (expected === 'integer') ok = typeof value === 'number' && Number.isInteger(value);
+      else if (expected === 'number') ok = typeof value === 'number';
+      else if (expected === 'array') ok = Array.isArray(value);
+      else if (expected === 'object') ok = typeof value === 'object' && !Array.isArray(value);
+      if (!ok) throw new McpInvalidParams(`Invalid type for argument: ${key}`);
+      if (Array.isArray(schema.enum) && !schema.enum.includes(value)) throw new McpInvalidParams(`Invalid value for argument: ${key}`);
+    }
+  }
+
+  function mcpLoopbackCall(method, reqPath, query, bodyObj) {
+    return new Promise((resolve, reject) => {
+      const srv = mcpServer;
+      if (!srv || typeof srv.address !== 'function' || !srv.address()) {
+        return reject(new Error('MCP internal loopback unavailable'));
+      }
+      const addr = srv.address();
+      let host = '127.0.0.1';
+      if (addr && addr.address && addr.address !== '0.0.0.0' && addr.address !== '::' && addr.address !== '127.0.0.1') host = addr.address;
+      if (addr && addr.family === 'IPv6' && addr.address === '::') host = '::1';
+      const port = addr.port;
+      const publicRead = method === 'GET' && (reqPath === '/api/baseinfo' || reqPath === '/api/status');
+      let bodyStr = '';
+      if (bodyObj !== undefined && bodyObj !== null) bodyStr = JSON.stringify(bodyObj);
+      const headers = {};
+      if (bodyStr !== '') {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = Buffer.byteLength(bodyStr, 'utf8');
+      }
+      if (!publicRead) {
+        const grant = tempKeyManager.getActiveGrant();
+        if (!grant) return reject(new Error('No active temp key grant'));
+        const timestamp = Math.floor(Date.now() / 1000).toString();
+        const nonce = crypto.randomBytes(16).toString('hex');
+        const bodyBuf = Buffer.from(bodyStr, 'utf8');
+        const bodyHash = bodyBuf.length > 0 ? crypto.createHash('sha256').update(bodyBuf).digest('hex') : '';
+        const message = BuildSignatureMessage(method, reqPath, bodyHash, nonce, timestamp);
+        const signer = crypto.createSign('SHA256');
+        signer.update(message);
+        headers['x-nonce'] = nonce;
+        headers['x-timestamp'] = timestamp;
+        headers['x-auth-token'] = signer.sign(grant.ecdsa_private_key).toString('base64');
+      }
+      let fullPath = reqPath;
+      if (query && Object.keys(query).length) {
+        fullPath += '?' + new URLSearchParams(query).toString();
+      }
+      const req = http.request({ host, port, method, path: fullPath, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            let raw = Buffer.concat(chunks);
+            let text = raw.toString('utf8');
+            const encrypted = String(res.headers['x-encrypted'] || '').toLowerCase() === 'true';
+            if (encrypted) {
+              text = cryptoManager.decryptData(text, Buffer.from(Config.SESSION_KEY, 'base64'));
+              raw = Buffer.from(text, 'utf8');
+            }
+            const contentType = String(res.headers['content-type'] || '');
+            let data;
+            if (contentType.includes('application/json')) {
+              try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { raw: text }; }
+            } else {
+              data = {
+                status: res.statusCode >= 200 && res.statusCode < 300 ? 'ok' : 'error',
+                http_status: res.statusCode,
+                content_type: contentType,
+                encoding: 'base64',
+                content: raw.toString('base64'),
+                size: raw.length
+              };
+            }
+            resolve({ statusCode: res.statusCode, data });
+          } catch (e) { reject(e); }
+        });
+      });
+      req.on('error', reject);
+      if (bodyStr !== '') req.write(bodyStr);
+      req.end();
+    });
+  }
+
+  async function mcpCallTool(name, args) {
+    const spec = MCP_TOOL_MAP[name];
+    if (!spec) throw new McpInvalidParams(`Unknown tool: ${name}`);
+    mcpValidateArgs(spec, args);
+    const props = spec.inputSchema.properties || {};
+    let reqPath = spec._path;
+    reqPath = reqPath.replace(/\{(\w+)\}/g, (_, key) => String(args[key]));
+    const query = {};
+    for (const q of spec._queryArgs) {
+      if (args[q] !== undefined && args[q] !== null) query[q] = String(args[q]);
+    }
+    let body;
+    if (spec._bodyMode === 'args') {
+      body = {};
+      for (const [k, v] of Object.entries(args)) {
+        if (props[k] && v !== undefined) body[k] = v;
+      }
+    } else if (spec._bodyMode === 'raw') {
+      body = args[spec._bodyField];
+      const expected = props[spec._bodyField].type;
+      if (expected === 'object' && (typeof body !== 'object' || Array.isArray(body) || body === null)) {
+        throw new McpInvalidParams(`Invalid type for argument: ${spec._bodyField}`);
+      }
+      if (expected === 'array' && !Array.isArray(body)) {
+        throw new McpInvalidParams(`Invalid type for argument: ${spec._bodyField}`);
+      }
+    }
+    const { statusCode, data } = await mcpLoopbackCall(spec._method, reqPath, query, body);
+    if (name === 'kisama_baseinfo' && data && typeof data === 'object') {
+      delete data.session_key;
+      delete data.noise_key;
+    }
+    return { data, isError: statusCode >= 400 };
+  }
+
+  function mcpToolResult(data, isError = false) {
+    let text = JSON.stringify(data);
+    if (text === undefined) text = 'null';
+    let truncated = false;
+    if (Buffer.byteLength(text, 'utf8') > MCP_MAX_OUTPUT_BYTES) {
+      text = Buffer.from(text, 'utf8').subarray(0, MCP_MAX_OUTPUT_BYTES).toString('utf8') + '\n...[truncated]';
+      truncated = true;
+    }
+    const result = {
+      content: [{ type: 'text', text }],
+      isError: !!isError
+    };
+    if (truncated) {
+      result.truncated = true;
+      result.structuredContent = { truncated: true };
+    } else {
+      result.structuredContent = data;
+    }
+    return result;
+  }
+
+  function mcpServerCapabilities() {
+    return {
+      tools: { listChanged: false },
+      resources: { subscribe: false, listChanged: false }
+    };
+  }
+  function mcpServerInfo() {
+    return { name: 'kisama-agent', version: Config.AGENT_VERSION };
+  }
+
+  const mcpHandler = async (req, res) => {
+    const sendError = (id, code, message, httpStatus = 200) =>
+      res.status(httpStatus).json({ jsonrpc: '2.0', id: id === undefined ? null : id, error: { code, message } });
+    const sendSuccess = (id, result, modern) => {
+      if (modern) result = Object.assign({}, result, { resultType: result.resultType || 'complete' });
+      return res.json({ jsonrpc: '2.0', id, result });
+    };
+    let raw;
+    if (Buffer.isBuffer(req.body)) raw = req.body.toString('utf8');
+    else if (typeof req.body === 'string') raw = req.body;
+    else if (req.body && typeof req.body === 'object') raw = JSON.stringify(req.body);
+    else raw = '';
+    // express.text 对空请求体可能给 {}; 空请求体按 Invalid Request (-32600)，非空非法 JSON 按 Parse error (-32700)
+    if (raw && Buffer.byteLength(raw, 'utf8') > MCP_MAX_REQUEST_BYTES) {
+      return sendError(null, -32600, 'Request body too large', 413);
+    }
+    if (typeof req.body === 'object' && req.body !== null && !Buffer.isBuffer(req.body) && Object.keys(req.body).length === 0) raw = '';
+    if (raw === '') return sendError(null, -32600, 'Invalid Request', 400);
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch (_) {
+      return sendError(null, -32700, 'Parse error', 400);
+    }
+    if (Array.isArray(payload)) return sendError(null, -32600, 'Batch requests are not supported', 400);
+    if (!payload || typeof payload !== 'object') return sendError(null, -32600, 'Invalid Request', 400);
+    const isNotification = !Object.prototype.hasOwnProperty.call(payload, 'id');
+    const reqId = payload.id === undefined ? null : payload.id;
+    const method = payload.method;
+    if (payload.jsonrpc !== '2.0' || typeof method !== 'string' || !method) {
+      return sendError(reqId, -32600, 'Invalid Request', 400);
+    }
+    if (isNotification) return res.status(202).end();
+    const protoHeader = String(req.headers['mcp-protocol-version'] || '');
+    if (protoHeader && !MCP_PROTOCOL_VERSIONS.includes(protoHeader)) {
+      return sendError(reqId, -32000, `Unsupported protocol version: ${protoHeader}`, 400);
+    }
+    let modern = protoHeader === MCP_MODERN_VERSION;
+    const mcpMethodHeader = req.headers['mcp-method'];
+    if (mcpMethodHeader && String(mcpMethodHeader) !== method) {
+      return sendError(reqId, -32020, 'HeaderMismatch', 400);
+    }
+    const params = (payload.params === undefined || payload.params === null) ? {} : payload.params;
+    if (typeof params !== 'object' || Array.isArray(params)) return sendError(reqId, -32602, 'Invalid params');
+    const mcpNameHeader = req.headers['mcp-name'];
+    if (mcpNameHeader) {
+      const expectedName = method === 'tools/call' ? params.name : (method === 'resources/read' ? params.uri : undefined);
+      if (expectedName !== undefined && String(mcpNameHeader) !== expectedName) {
+        return sendError(reqId, -32020, 'HeaderMismatch', 400);
+      }
+    }
+    try {
+      if (method === 'initialize') {
+        const requested = params.protocolVersion || MCP_PROTOCOL_VERSIONS[MCP_PROTOCOL_VERSIONS.length - 1];
+        const negotiated = MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_PROTOCOL_VERSIONS[MCP_PROTOCOL_VERSIONS.length - 1];
+        if (requested === MCP_MODERN_VERSION) modern = true;
+        return sendSuccess(reqId, {
+          protocolVersion: negotiated,
+          capabilities: mcpServerCapabilities(),
+          serverInfo: mcpServerInfo()
+        }, modern);
+      }
+      if (method === 'server/discover') {
+        return sendSuccess(reqId, {
+          protocolVersions: MCP_PROTOCOL_VERSIONS.slice(),
+          capabilities: mcpServerCapabilities(),
+          serverInfo: mcpServerInfo()
+        }, true);
+      }
+      if (method === 'ping') return sendSuccess(reqId, {}, modern);
+      if (method === 'tools/list') {
+        return sendSuccess(reqId, {
+          tools: MCP_TOOLS.map(t => {
+            const pub = {};
+            for (const [k, v] of Object.entries(t)) if (!k.startsWith('_')) pub[k] = v;
+            return pub;
+          }),
+          ttlMs: 0,
+          cacheScope: 'private'
+        }, modern);
+      }
+      if (method === 'tools/call') {
+        if (typeof params.name !== 'string' || !params.name) throw new McpInvalidParams('Missing tool name');
+        const argumentsObj = params.arguments === undefined || params.arguments === null ? {} : params.arguments;
+        const { data, isError } = await mcpCallTool(params.name, argumentsObj);
+        return sendSuccess(reqId, mcpToolResult(data, isError), modern);
+      }
+      if (method === 'resources/list') {
+        return sendSuccess(reqId, {
+          resources: MCP_RESOURCES.map(r => {
+            const pub = {};
+            for (const [k, v] of Object.entries(r)) if (!k.startsWith('_')) pub[k] = v;
+            return pub;
+          }),
+          ttlMs: 0,
+          cacheScope: 'private'
+        }, modern);
+      }
+      if (method === 'resources/read') {
+        const uri = params.uri;
+        const resource = typeof uri === 'string' ? MCP_RESOURCE_MAP[uri] : null;
+        if (!resource) throw new McpInvalidParams(`Unknown resource: ${uri}`);
+        const { data, isError } = await mcpCallTool(resource._tool, {});
+        if (isError) return sendError(reqId, -32603, 'Resource read failed');
+        return sendSuccess(reqId, {
+          contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(data) }]
+        }, modern);
+      }
+      return sendError(reqId, -32601, `Method not found: ${method}`);
+    } catch (e) {
+      if (e instanceof McpInvalidParams) return sendError(reqId, -32602, e.message);
+      Logger.error(`[MCP] 工具调用异常: ${e.message}`);
+      return sendError(reqId, -32603, 'Internal error');
+    }
+  };
+  app.post('/mcp', mcpHandler);
+  app.post('/api/mcp', mcpHandler);
 
   Logger.debug('Middleware applied, setting up routes...');
 
@@ -11080,6 +11613,8 @@ async function main(options = {}) {
       ttl_seconds: key.ttl_seconds,
       created_at: iso(key.created_at),
       expires_at: iso(key.expires_at),
+      mcp_token: key.mcp_token,
+      mcp_expires_at: iso(key.expires_at),
       ecdsa: keyFormat === 'short' ? {
         private_key: key.ecdsa_private_hex,
         public_key: key.ecdsa_public_b64
@@ -11887,6 +12422,7 @@ async function main(options = {}) {
   // 启动服务器
   Logger.debug('Starting HTTP server...');
   const server = app.listen(Config.PORT, Config.HOST, () => {
+    mcpServer = server;
     Logger.debug(`🚀 Kisama Agent Node.js v${Config.AGENT_VERSION} started on ${Config.HOST}:${Config.PORT}`);
     Logger.debug('Server listening successfully');
     // KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报 (docs/API.MD 第九节)

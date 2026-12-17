@@ -17,7 +17,7 @@ const {
 const configKeys = [
   'DEBUG', 'LOG_LEVEL', 'FILE_ROOT', 'PORT', 'HOST', 'KMODE', 'KMODE_QUIC',
   'ECDSA_PUBLIC_KEY_PEM', 'ECIES_PUBLIC_KEY_PEM', 'SESSION_KEY', 'DNS_MODE',
-  'onetasks', 'crontasks', 'InitTask', 'cronloop'
+  'onetasks', 'crontasks', 'cronloop'
 ];
 const savedConfig = Object.fromEntries(configKeys.map(key => [key, Config[key]]));
 const savedTaskState = TaskStore.state;

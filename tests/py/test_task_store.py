@@ -131,7 +131,7 @@ class TaskStoreRoundTripTest(unittest.TestCase):
 
 
 class TaskManagerRestoreTest(unittest.TestCase):
-    """TaskManager 构造时恢复持久化任务 + onetime 单次执行标记"""
+    """TaskManager 构造时恢复持久化任务 + onetime 变更触发执行语义 (docs/API.MD 7.1.5)"""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="kisama_store_tm_")
@@ -140,12 +140,13 @@ class TaskManagerRestoreTest(unittest.TestCase):
             "KSTORE_KEY": TEST_KEY_HEX,
         }, clear=False)
         self._env.start()
+        agent.Config.onetasks = []
+        agent.Config.crontasks = {}
 
     def tearDown(self):
         import shutil
         agent.Config.onetasks = []
         agent.Config.crontasks = {}
-        agent.Config.InitTask = True
         self._env.stop()
         shutil.rmtree(self.dir, ignore_errors=True)
 
@@ -166,16 +167,104 @@ class TaskManagerRestoreTest(unittest.TestCase):
         self.assertIsNotNone(agent.TaskManager._parse_task_meta(onetasks[0]))
         self.assertEqual(agent.TaskManager._strip_task_meta(onetasks[0]), "echo new")
 
-    def test_init_task_marker_consumed_by_run(self):
-        # 单次执行语义: run_onetime_tasks 执行完置 InitTask=False,
-        # 之后 POST (路由层 if Config.InitTask and tasks) 不再自动触发
-        agent.Config.onetasks = ["echo once"]
-        agent.Config.InitTask = True
+    def test_onetime_change_trigger_and_idempotent(self):
         tm = agent.TaskManager()
-        first = tm.run_onetime_tasks()
-        self.assertEqual(len(first), 1)
-        self.assertFalse(agent.Config.InitTask)
-        self.assertEqual(tm.run_onetime_tasks(), [], "标记已消费, 不得二次触发")
+        # 首次非空 POST: 新身份 → 执行整表
+        r1 = tm.set_onetime_tasks(["echo first"])
+        self.assertEqual(len(r1["executed"]), 1)
+        self.assertTrue(r1["persisted"])
+        first = list(agent.Config.onetasks)
+        self.assertIsNotNone(agent.TaskManager._parse_task_meta(first[0]))
+        # 同表重推: 幂等不执行, executed 恒为数组 []
+        r2 = tm.set_onetime_tasks(first)
+        self.assertEqual(r2["executed"], [])
+        self.assertEqual(agent.Config.onetasks, first)
+        # 仅元数据 updated 变化: 规范化保留原 id/updated, 不触发执行
+        tampered = [agent.re.sub(r"updated=\d+", "updated=9999999999999", first[0])]
+        r3 = tm.set_onetime_tasks(tampered)
+        self.assertEqual(r3["executed"], [])
+        self.assertEqual(agent.Config.onetasks, first)
+
+    def test_onetime_reorder_delete_no_launch_content_change_launches_all(self):
+        tm = agent.TaskManager()
+        # 分两次创建以保证两条任务元数据 id 不同 (同批新建共享毫秒时间戳是既有语义)
+        tm.set_onetime_tasks(["echo a"])
+        agent.time.sleep(0.003)
+        tm.set_onetime_tasks(["echo a", "echo b"])
+        table = list(agent.Config.onetasks)
+        self.assertNotEqual(
+            agent.TaskManager._parse_task_meta(table[0])[0],
+            agent.TaskManager._parse_task_meta(table[1])[0],
+        )
+        # 仅重排: 不触发
+        r = tm.set_onetime_tasks([table[1], table[0]])
+        self.assertEqual(r["executed"], [])
+        self.assertEqual(agent.Config.onetasks, [table[1], table[0]])
+        # 仅删除: 不触发
+        r = tm.set_onetime_tasks([table[1]])
+        self.assertEqual(r["executed"], [])
+        self.assertEqual(agent.Config.onetasks, [table[1]])
+        # 内容变化 (保留原 id): 触发执行整张新表 (两条, 非仅变更那条)
+        tm.set_onetime_tasks(["echo c"])
+        agent.time.sleep(0.003)
+        tm.set_onetime_tasks(["echo c", "echo d"])
+        two = list(agent.Config.onetasks)
+        old_id = agent.TaskManager._parse_task_meta(two[0])[0]
+        changed = agent.re.sub(r"echo c$", "echo c-changed", two[0])
+        r = tm.set_onetime_tasks([changed, two[1]])
+        self.assertEqual(len(agent.Config.onetasks), 2)
+        self.assertEqual(agent.TaskManager._parse_task_meta(agent.Config.onetasks[0])[0], old_id)
+        self.assertGreaterEqual(agent.TaskManager._parse_task_meta(agent.Config.onetasks[0])[1],
+                                agent.TaskManager._parse_task_meta(two[0])[1])
+        self.assertEqual(len(r["executed"]), 2, "触发时必须执行整张新表")
+        # 仅删除到一条: 不触发
+        r = tm.set_onetime_tasks([agent.Config.onetasks[0]])
+        self.assertEqual(r["executed"], [])
+
+    def test_onetime_empty_clear_persists_no_exec(self):
+        tm = agent.TaskManager()
+        tm.set_onetime_tasks(["echo clear-me"])
+        r = tm.set_onetime_tasks([])
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["count"], 0)
+        self.assertEqual(r["tasks"], [])
+        self.assertEqual(r["executed"], [])
+        self.assertTrue(r["persisted"])
+        fresh = agent.TaskStore()
+        onetasks, _ = fresh.load()
+        self.assertEqual(onetasks, [])
+        self.assertEqual(agent.Config.onetasks, [])
+
+    def test_run_onetime_tasks_unconditional_rerun(self):
+        tm = agent.TaskManager()
+        tm.set_onetime_tasks(["echo once"])
+        self.assertEqual(len(tm.run_onetime_tasks()), 1)
+        self.assertEqual(len(tm.run_onetime_tasks()), 1, "手动 execute 无条件整表重跑")
+
+    def test_onetime_pending_flag_reflects_running(self):
+        import threading
+        tm = agent.TaskManager()
+        tm.set_onetime_tasks(["echo flag"])
+        started = threading.Event()
+        release = threading.Event()
+
+        class _FakeResult:
+            returncode = 0
+            stdout = "ok\n"
+
+        def fake_run(*args, **kwargs):
+            started.set()
+            release.wait(timeout=5)
+            return _FakeResult()
+
+        with mock.patch.object(agent.subprocess, "run", side_effect=fake_run):
+            t = threading.Thread(target=tm.run_onetime_tasks)
+            t.start()
+            self.assertTrue(started.wait(timeout=5))
+            self.assertTrue(tm.get_status()["onetime"]["pending"])
+            release.set()
+            t.join(timeout=5)
+        self.assertFalse(tm.get_status()["onetime"]["pending"])
 
 
 if __name__ == "__main__":

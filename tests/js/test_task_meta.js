@@ -84,33 +84,37 @@ assert.deepStrictEqual(TaskManager.normalizeCronTasks({}, { '0 8 * * *': 'a' }),
 console.log('✅ cron 规范化');
 
 // ---------- setter 端到端 ----------
-const savedOt = Config.onetasks;
-const savedCt = Config.crontasks;
-const savedLoop = Config.cronloop;
-Config.onetasks = [];
-Config.crontasks = {};
-try {
-  TaskManager.setOnetimeTasks(['echo hi']);
-  assert.strictEqual(Config.onetasks.length, 1);
-  assert.ok(TaskManager.parseTaskMeta(Config.onetasks[0]));
-  const first = [...Config.onetasks];
-  TaskManager.setOnetimeTasks(first); // 同内容重推: 幂等
-  assert.deepStrictEqual(Config.onetasks, first);
-
+(async () => {
+  const savedOt = Config.onetasks;
+  const savedCt = Config.crontasks;
+  const savedLoop = Config.cronloop;
+  Config.onetasks = [];
   Config.crontasks = {};
-  TaskManager.setCronTasks({ '0 8 * * *': 'work' });
-  const cronFirst = { ...Config.crontasks };
-  const cronId = TaskManager.parseTaskMeta(cronFirst['0 8 * * *']).id;
-  TaskManager.setCronTasks({ '0 9 * * *': cronFirst['0 8 * * *'] }); // 改调度时间: id 不变
-  assert.deepStrictEqual(Object.keys(Config.crontasks), ['0 9 * * *']);
-  assert.strictEqual(TaskManager.parseTaskMeta(Config.crontasks['0 9 * * *']).id, cronId);
-  console.log('✅ setter 端到端');
-} finally {
-  Config.onetasks = savedOt;
-  Config.crontasks = savedCt;
-  Config.cronloop = savedLoop;
-  TaskManager.cronJobs?.forEach(job => { try { job.stop?.(); job.destroy?.(); } catch { /* noop */ } });
-  TaskManager.cronJobs?.clear();
-}
+  try {
+    await TaskManager.setOnetimeTasks(['echo hi']);
+    assert.strictEqual(Config.onetasks.length, 1);
+    assert.ok(TaskManager.parseTaskMeta(Config.onetasks[0]));
+    const first = [...Config.onetasks];
+    await TaskManager.setOnetimeTasks(first); // 同内容重推: 幂等
+    assert.deepStrictEqual(Config.onetasks, first);
 
-console.log('🎉 全部通过');
+    Config.crontasks = {};
+    TaskManager.setCronTasks({ '0 8 * * *': 'work' });
+    const cronFirst = { ...Config.crontasks };
+    const cronId = TaskManager.parseTaskMeta(cronFirst['0 8 * * *']).id;
+    TaskManager.setCronTasks({ '0 9 * * *': cronFirst['0 8 * * *'] }); // 改调度时间: id 不变
+    assert.deepStrictEqual(Object.keys(Config.crontasks), ['0 9 * * *']);
+    assert.strictEqual(TaskManager.parseTaskMeta(Config.crontasks['0 9 * * *']).id, cronId);
+    console.log('✅ setter 端到端');
+  } finally {
+    Config.onetasks = savedOt;
+    Config.crontasks = savedCt;
+    Config.cronloop = savedLoop;
+    TaskManager.cronJobs?.forEach(job => { try { job.stop?.(); job.destroy?.(); } catch { /* noop */ } });
+    TaskManager.cronJobs?.clear();
+  }
+  console.log('🎉 全部通过');
+})().catch(e => {
+  console.error('❌ TEST FAILED:', e);
+  process.exit(1);
+});

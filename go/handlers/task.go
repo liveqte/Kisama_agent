@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -18,6 +19,8 @@ import (
 // TaskManager manages one-time and cron tasks
 type TaskManager struct {
 	mu                sync.RWMutex
+	launchMu          sync.Mutex // 启动任务执行串行锁 (boot/POST/manual 互斥)
+	onetimeLaunching  atomic.Bool
 	oneTimeTasks      []string
 	cronTasks         map[string]string
 	cronEntries       map[string]cron.EntryID
@@ -56,12 +59,11 @@ func InitTaskManager(maxLogSize int) {
 		taskManager.registerCronEntries()
 	}
 
-	// 恢复出的启动任务后台执行一次 (不阻塞 HTTP 就绪); 完成后消费 InitTask 标记,
-	// 远端再 POST /api/task/onetime 不会二次触发 (单次执行语义)
-	if len(taskManager.oneTimeTasks) > 0 && config.Get().InitTask {
+	// 恢复出的启动任务后台执行一次 (不阻塞 HTTP 就绪); 后续 POST 按
+	// "新表出现新身份才执行整表" 语义决定是否触发 (docs/API.MD 7.1.5)
+	if len(taskManager.oneTimeTasks) > 0 {
 		go func() {
 			taskManager.runOnetimeTasksOnce()
-			config.Get().InitTask = false
 		}()
 	}
 }
@@ -88,46 +90,88 @@ func SetOneTimeTasks(c *gin.Context) {
 		return
 	}
 
+	// 串行锁覆盖: 旧表副本→规范化→身份差集→替换当前表→落盘→条件执行整表
+	taskManager.launchMu.Lock()
+	defer taskManager.launchMu.Unlock()
+
 	taskManager.mu.Lock()
+	oldTasks := append([]string{}, taskManager.oneTimeTasks...)
 	// 🪪 0.6.2: 身份感知规范化盖章 (响应回显规范化后的表, 面板以回显为准)
-	normalizedOne := normalizeOnetimeTasks(req, taskManager.oneTimeTasks, time.Now().UnixMilli())
+	normalizedOne := []string{}
+	if len(req) > 0 {
+		normalizedOne = normalizeOnetimeTasks(req, oldTasks, time.Now().UnixMilli())
+	}
+	needsLaunch := len(normalizedOne) > 0 && onetimeNeedsLaunch(oldTasks, normalizedOne)
 	taskManager.oneTimeTasks = models.OneTimeTaskSetRequest(normalizedOne)
-	req = models.OneTimeTaskSetRequest(normalizedOne)
+	curOne := append([]string{}, taskManager.oneTimeTasks...)
+	curCron := make(map[string]string, len(taskManager.cronTasks))
+	for k, v := range taskManager.cronTasks {
+		curCron[k] = v
+	}
 	taskManager.mu.Unlock()
 
-	// 💾 单次执行语义 (0.5.7, docs/API.MD 7.1): InitTask 已消费 (boot 恢复执行过
-	// 或本生命周期已执行过) 则只更新列表+落盘, 不再自动触发; 空列表不消费标记
-	var executed []models.ExecutedTask
-	cfg := config.Get()
-	if cfg.InitTask && len(req) > 0 {
-		executed = taskManager.runOnetimeTasksOnce()
-		cfg.InitTask = false
+	// 💾 先落盘, 再按需执行整张新表 (docs/API.MD 7.1.5)
+	persisted := taskManager.store.save(curOne, curCron)
+	executed := make([]models.ExecutedTask, 0)
+	if needsLaunch {
+		executed = taskManager.runOnetimeTasksLocked()
 	}
-
-	taskManager.mu.RLock()
-	curOne, curCron := taskManager.oneTimeTasks, taskManager.cronTasks
-	taskManager.mu.RUnlock()
 
 	response := models.OneTimeTaskSetResponse{
 		BaseResponse: models.BaseResponse{Status: "ok"},
-		Count:        len(req),
-		Tasks:        req,
+		Count:        len(normalizedOne),
+		Tasks:        normalizedOne,
 		Executed:     executed,
-		Persisted:    taskManager.store.save(curOne, curCron),
+		Persisted:    persisted,
 	}
 
 	c.JSON(http.StatusOK, response)
 }
 
-// runOnetimeTasksOnce 执行当前全部启动任务并写日志, 返回执行结果
+// runOnetimeTasksOnce 执行当前全部启动任务并写日志 (获取串行锁)
 func (tm *TaskManager) runOnetimeTasksOnce() []models.ExecutedTask {
+	tm.launchMu.Lock()
+	defer tm.launchMu.Unlock()
+	return tm.runOnetimeTasksLocked()
+}
+
+// runOnetimeTasksLocked 在已持有 launchMu 的前提下执行当前整张启动任务表
+func (tm *TaskManager) runOnetimeTasksLocked() []models.ExecutedTask {
 	tm.mu.RLock()
 	tasks := make([]string, len(tm.oneTimeTasks))
 	copy(tasks, tm.oneTimeTasks)
 	tm.mu.RUnlock()
 
-	results := make([]models.ExecutedTask, 0, len(tasks))
-	for i, cmd := range tasks {
+	raw := tm.executeOnetimeSnapshot(tasks)
+	results := make([]models.ExecutedTask, 0, len(raw))
+	for i, r := range raw {
+		results = append(results, models.ExecutedTask{
+			Index:    i,
+			Cmd:      r.cmd,
+			ExitCode: r.exitCode,
+			Output:   r.output,
+			Status:   r.status,
+		})
+	}
+	return results
+}
+
+// onetimeRunResult 内部共享执行结果 (含 timeout 字段供手动触发映射)
+type onetimeRunResult struct {
+	cmd      string
+	exitCode int
+	output   string
+	timeout  bool
+	status   string
+}
+
+// executeOnetimeSnapshot 逐条执行启动任务快照并写日志环; 调用方须持有 launchMu
+func (tm *TaskManager) executeOnetimeSnapshot(tasks []string) []onetimeRunResult {
+	tm.onetimeLaunching.Store(true)
+	defer tm.onetimeLaunching.Store(false)
+
+	results := make([]onetimeRunResult, 0, len(tasks))
+	for _, cmd := range tasks {
 		result := executeTask(cmd)
 		status := "error"
 		if result.Timeout {
@@ -135,12 +179,12 @@ func (tm *TaskManager) runOnetimeTasksOnce() []models.ExecutedTask {
 		} else if result.ExitCode == 0 {
 			status = "ok"
 		}
-		results = append(results, models.ExecutedTask{
-			Index:    i,
-			Cmd:      cmd,
-			ExitCode: result.ExitCode,
-			Output:   result.Output,
-			Status:   status,
+		results = append(results, onetimeRunResult{
+			cmd:      cmd,
+			exitCode: result.ExitCode,
+			output:   result.Output,
+			timeout:  result.Timeout,
+			status:   status,
 		})
 		tm.logTask(models.TaskLogEntry{
 			Timestamp: time.Now().Format(time.RFC3339),
@@ -264,7 +308,7 @@ func GetTaskStatus(c *gin.Context) {
 		BaseResponse: models.BaseResponse{Status: "ok"},
 	}
 
-	response.OneTime.Pending = len(taskManager.oneTimeTasks) > 0
+	response.OneTime.Pending = taskManager.onetimeLaunching.Load()
 	response.OneTime.Count = len(taskManager.oneTimeTasks)
 	response.Cron.Active = taskManager.cronActive
 	response.Cron.Count = len(taskManager.cronTasks)
@@ -390,28 +434,22 @@ func GetTaskLogSummary(c *gin.Context) {
 
 // ExecuteOneTimeTasks forcefully executes all one-time tasks
 func ExecuteOneTimeTasks(c *gin.Context) {
+	taskManager.launchMu.Lock()
+	defer taskManager.launchMu.Unlock()
+
 	taskManager.mu.RLock()
-	tasks := taskManager.oneTimeTasks
+	tasks := append([]string{}, taskManager.oneTimeTasks...)
 	taskManager.mu.RUnlock()
 
-	var results []ExecutedTask
-	for _, cmd := range tasks {
-		result := executeTask(cmd)
-		// 📝 S3 修复 (0.6.2, waveC): 手动触发与生命周期首跑同样落任务日志环。
-		// 旧实现只响应返回、不落 /api/task/log/onetime, 用户无法回看手动触发结果;
-		// py/js/java 三端均落环, Go 对齐 (响应结构与字段零变化)
-		taskManager.logTask(models.TaskLogEntry{
-			Timestamp: time.Now().Format(time.RFC3339),
-			Cmd:       cmd,
-			Output:    result.Output,
-			ExitCode:  result.ExitCode,
-			Type:      "onetime",
-		})
+	// 无条件执行整表; 执行结果落 /api/task/log/onetime 日志环 (S3 0.6.2)
+	raw := taskManager.executeOnetimeSnapshot(tasks)
+	results := make([]ExecutedTask, 0, len(raw))
+	for _, r := range raw {
 		results = append(results, ExecutedTask{
-			Cmd:      cmd,
-			ExitCode: result.ExitCode,
-			Output:   result.Output,
-			Timeout:  result.Timeout,
+			Cmd:      r.cmd,
+			ExitCode: r.exitCode,
+			Output:   r.output,
+			Timeout:  r.timeout,
 		})
 	}
 

@@ -346,7 +346,7 @@ type OneTimeTaskSetResponse struct {
 	BaseResponse
 	Count     int            `json:"count"`
 	Tasks     []string       `json:"tasks"`
-	Executed  []ExecutedTask `json:"executed,omitempty"`
+	Executed  []ExecutedTask `json:"executed"`
 	Persisted bool           `json:"persisted"` // 是否已持久化落盘 (0.5.7, docs/API.MD 7.1)
 }
 

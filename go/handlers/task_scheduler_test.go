@@ -88,7 +88,7 @@ func TestTaskSchedulerCronReplaceRebuilds(t *testing.T) {
 func TestTaskSchedulerExecuteLogsToRing(t *testing.T) {
 	r := setupTaskTest(t, t.TempDir())
 
-	// 首跑 (InitTask 门控内): 环内 1 条
+	// 首跑 (新增身份触发): 环内 1 条
 	code, resp := doTaskJSON(t, r, http.MethodPost, "/api/task/onetime", []string{"echo s3-mark"})
 	if code != http.StatusOK {
 		t.Fatalf("onetime POST 应 200, got %d: %v", code, resp)

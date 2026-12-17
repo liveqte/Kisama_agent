@@ -22,7 +22,7 @@ from typing import Union,List, Dict, Any, Optional
 from fastapi import FastAPI, Request, Response, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlsplit, urlencode
 # 加密相关
 from ecdsa import SigningKey, VerifyingKey, BadSignatureError, NIST256p
 from ecdsa.util import sigdecode_der, sigdecode_string
@@ -302,6 +302,8 @@ class TempKeyResponse(BaseModel):
     expires_at: str = Field(..., description="过期时间 (UTC ISO8601)", examples=["2026-08-09T10:00:00Z"])
     ecdsa: TempKeyEcdsaPair
     ecies: TempKeyEciesPair
+    mcp_token: str = Field(..., description="MCP Streamable HTTP Bearer Token (仅 /mcp 与 /api/mcp 有效)", examples=["<base64url 43 chars>"])
+    mcp_expires_at: str = Field(..., description="MCP Token 过期时间 (与 expires_at 同值, UTC ISO8601)", examples=["2026-08-09T10:00:00Z"])
 
 # --- 请求模型 (兼容 JSON 和 纯文本) ---
 class ExecRequestJSON(BaseModel):
@@ -504,7 +506,7 @@ class OneTimeTaskRequest(RootModel):
 # --- 响应模型 ---
 class OneTimeTaskResponse(CountResponse):
     tasks: List[str]
-    executed: Optional[List[Any]] = None
+    executed: List[Any] = Field(default_factory=list, description="本次触发执行的结果；未触发时为 []")
     persisted: Optional[bool] = Field(None, description="是否已持久化落盘 (docs/API.MD 7.1)", examples=[True])
 
 # --- 响应模型 (GET/POST 共用) ---
@@ -545,8 +547,8 @@ class LogSummaryResponse(BaseModel):
 
 # --- 子模型：启动任务状态 ---
 class OnetimeStatus(BaseModel):
-    pending: bool = Field(..., description="是否有待执行的任务", examples=[False])
-    count: int = Field(..., description="待执行任务数量", examples=[3])
+    pending: bool = Field(..., description="启动任务当前是否正在执行", examples=[False])
+    count: int = Field(..., description="当前配置的启动任务数量", examples=[3])
 
 # --- 子模型：定时任务状态 ---
 class CronStatus(BaseModel):
@@ -826,9 +828,6 @@ class Config:
     FILE_AUDIT_LOG = os.getenv("FILE_AUDIT_LOG", "true").lower() == "true"
     # ================= 新增：任务模块配置 =================
     
-    # 启动任务标记: True=待执行, False=已执行/无任务
-    InitTask: bool = True
-    
     # 启动任务列表 (内存存储)
     onetasks: List[str] = []
     
@@ -1009,7 +1008,7 @@ class Config:
     DOH_SERVERS = os.getenv("KISAMA_DOH_SERVERS", "").strip()
 
     # 代理版本信息
-    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.1-python")
+    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.2-python")
     
     # ================= 启动校验 =================
     
@@ -1878,6 +1877,18 @@ class TempKeyManager:
                 return self._key.get("ecies_pub")
             return None
 
+    def validate_mcp_token(self, token: str) -> bool:
+        """校验 MCP Bearer Token (与临时密钥共用生命周期, 常量时间比较)。
+        过期时走与临时密钥相同的过期处理 (触发 on_expired 轮换)。"""
+        if not token or not isinstance(token, str):
+            return False
+        with self._lock:
+            self._expire_current_locked()
+            if not self._key:
+                return False
+            expected = self._key.get("mcp_token") or ""
+            return bool(expected) and hmac.compare_digest(expected, token)
+
     # ================= 内部实现 =================
 
     def _expire_current_locked(self):
@@ -1928,6 +1939,8 @@ class TempKeyManager:
             "ecdsa_private_hex": sk.to_string().hex(),
             "ecdsa_public_b64": base64.b64encode(_compress_point65(ecdsa_pub65)).decode("ascii"),
             "ecies_public_b64": base64.b64encode(_compress_point65(ecies_pub)).decode("ascii"),
+            # MCP Streamable HTTP Bearer Token (与临时密钥共用 TTL/生命周期; 扁平字段下发)
+            "mcp_token": secrets.token_urlsafe(32),
             # 内存字段 (不下发)
             "ecdsa_vk": sk.get_verifying_key(),
             "ecies_pub": ecies_pub,
@@ -1937,6 +1950,15 @@ class TempKeyManager:
 # ============================================================================
 # 🛡️ 认证中间件: 请求签名验证 + 响应加密 (逻辑解耦修复版)
 # ============================================================================
+# 🔌 MCP 专用 CORS 响应头 (docs/API.MD 14.1): 精确四头, 不含凭证/Expose 语义
+_MCP_CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
+    "Access-Control-Max-Age": "600",
+}
+
+
 class AuthEncryptMiddleware(BaseHTTPMiddleware):
     """
     认证 + 加密中间件
@@ -1948,6 +1970,43 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
         headers = request.headers
         path = request.url.path  # 获取当前请求路径
         bypass_paths = ["/api/baseinfo", "/api/status"]
+
+        # 🔌 MCP 内部工具调用 (进程内 ASGI 重入, 外部无法构造 scope 内的内部标记):
+        # 复用原有路由处理函数/校验逻辑, 响应保持明文由 MCP 层包装。
+        if request.scope.get("kisama_internal_mcp") is True:
+            request.state.is_authenticated = True
+            request.state.key_source = "temp"
+            return await call_next(request)
+
+        # 🔌 MCP Streamable HTTP (docs/mcp.MD): Bearer Token 仅在 /mcp 与 /api/mcp 有效。
+        # 不进入原有 ECDSA 验签 / AES 请求解密 / 响应加密链路; DEBUG 下同样要求有效 Token。
+        if path in ("/mcp", "/api/mcp"):
+            if request.method == "OPTIONS":
+                return Response(status_code=204, headers=dict(_MCP_CORS_HEADERS))
+            if request.method != "POST":
+                return JSONResponse(
+                    status_code=405,
+                    content={"error": "Method Not Allowed"},
+                    headers={"Allow": "POST, OPTIONS", **_MCP_CORS_HEADERS},
+                )
+            auth_header = headers.get("authorization", "")
+            scheme, _, bearer_token = auth_header.partition(" ")
+            tkm = getattr(request.app.state, "temp_key_manager", None)
+            valid = (scheme.lower() == "bearer" and tkm is not None
+                     and tkm.validate_mcp_token(bearer_token.strip()))
+            if not valid:
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "Unauthorized: invalid or expired MCP bearer token"},
+                    headers={"WWW-Authenticate": 'Bearer realm="kisama-mcp"', **_MCP_CORS_HEADERS},
+                )
+            request.state.is_authenticated = True
+            request.state.key_source = "temp"
+            request.state.mcp_authenticated = True
+            response = await call_next(request)
+            for k, v in _MCP_CORS_HEADERS.items():
+                response.headers[k] = v
+            return response
 
         # 📡 /api/proxy/* 本地端口反代 (0.6.7): 白名单唯一门禁 (Owner 拍板 2026-11-18,
         # 与 hub 公开模型一致) —— 匿名放行不验签; 端口白名单校验在路由/共享核心内
@@ -9863,12 +9922,12 @@ async def lifespan(app: FastAPI):
 
     # 💾 任务持久化恢复 (0.5.7, docs/API.MD 7.1): 离线自治
     # - 恢复出的定时任务非空则启动既有调度循环
-    # - 恢复出的启动任务在后台执行一次 (不阻塞 HTTP 就绪), 执行后 run_onetime_tasks
-    #   置 InitTask=False, 远端再 POST /api/task/onetime 不会二次触发 (单次执行语义)
+    # - 恢复出的启动任务在后台执行一次 (不阻塞 HTTP 就绪); 后续 POST 按
+    #   "新表出现新身份才执行整表" 语义决定是否触发 (docs/API.MD 7.1.5)
     _tm = app.state.task_manager
     if Config.crontasks and not Config.cronloop:
         _tm.start_cron_loop()
-    if Config.InitTask and Config.onetasks:
+    if Config.onetasks:
         async def _run_restored_onetime():
             try:
                 await asyncio.to_thread(_tm.run_onetime_tasks)
@@ -10035,16 +10094,31 @@ app = FastAPI(
     lifespan=lifespan  # 🔧 添加这行!
 )
 from fastapi.middleware.cors import CORSMiddleware
+
+
+class _McpBypassCORSMiddleware(CORSMiddleware):
+    """MCP 路径 (/mcp, /api/mcp) 绕过全局宽松 CORS: 预检与响应头由
+    AuthEncryptMiddleware 按 docs/API.MD 14.1 的 MCP 专用口径统一输出
+    (204 + 精确四头, 不覆盖为全局 Allow-Methods/Expose-Headers)。"""
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("path") in ("/mcp", "/api/mcp"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 # 🔐 认证中间件先 add → 内层; CORS 后 add → 最外层 (0.6.7 续批五): 401/400 等错误响应
 # 也统一盖 CORS 头 —— 此前 AuthEncrypt 最外层短路, 错误响应无 ACAO, 浏览器只见 Failed
 # to fetch、错误详情不可读。安全口径: CORS 仅是浏览器展示层策略, 不是认证边界 —— agent
 # 认证为每请求 ECDSA 签名头 (无 cookie 类环境凭据, 未启用 allow_credentials), 未认证方在
 # 浏览器外本就能直接构造请求取得同样的错误体, 错误文案不含密钥材料; 带预检特征 (Origin+
 # Access-Control-Request-Method) 的 OPTIONS 由本层本地应答, 普通 OPTIONS 仍穿透反代路由
-# (20.4 差异记录的 py 语义与场景 11l 不变)。
+# (20.4 差异记录的 py 语义与场景 11l 不变)。MCP 路径由 _McpBypassCORSMiddleware 直通,
+# 其严格预检与响应头由 AuthEncryptMiddleware 单独负责。
 app.add_middleware(AuthEncryptMiddleware)
 app.add_middleware(
-    CORSMiddleware,
+    _McpBypassCORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
@@ -10725,14 +10799,17 @@ async def get_tempkey(
             public_key=key["ecies_public_key"]
         )
 
+    expires_iso = datetime.utcfromtimestamp(key["expires_at"]).isoformat() + "Z"
     return TempKeyResponse(
         status="ok",
         key_id=key["key_id"],
         ttl_seconds=key["ttl_seconds"],
         created_at=datetime.utcfromtimestamp(key["created_at"]).isoformat() + "Z",
-        expires_at=datetime.utcfromtimestamp(key["expires_at"]).isoformat() + "Z",
+        expires_at=expires_iso,
         ecdsa=ecdsa_pair,
-        ecies=ecies_pair
+        ecies=ecies_pair,
+        mcp_token=key["mcp_token"],
+        mcp_expires_at=expires_iso
     )
 
 
@@ -11025,7 +11102,7 @@ class TaskStore:
 class TaskManager:
     """
     任务管理器 - 内存存储 + 加密持久化 (0.5.7, docs/API.MD 7.1), 动态执行
-    - 启动任务: 一次性执行，执行后自动清除
+    - 启动任务: 新表出现旧表没有的任务身份时执行整张新表; 执行串行化
     - 定时任务: Crontab 表达式调度，后台循环检查
     """
     
@@ -11042,6 +11119,9 @@ class TaskManager:
         self._cron_task: Optional[asyncio.Task] = None
         self._running = False
         self._executed_crons: set = set()
+        # 启动任务执行串行锁与"执行进行中"标志 (docs/API.MD 7.1.5)
+        self._onetime_lock = threading.Lock()
+        self._onetime_launching = False
 
         # 💾 持久化恢复 (0.5.7): 文件缺失/损坏一律安全降级为空表, 绝不影响启动
         self.store = TaskStore()
@@ -11185,89 +11265,122 @@ class TaskManager:
 
     # ================= 启动任务 (One-time) =================
 
+    @classmethod
+    def _onetime_task_key(cls, script: str) -> tuple:
+        """启动任务身份: (元数据 id 或空串, 剥掉元数据行后的有效脚本)"""
+        meta = cls._parse_task_meta(script)
+        return (meta[0] if meta else "", cls._strip_task_meta(script).strip())
+
+    @classmethod
+    def _onetime_needs_launch(cls, old_tasks: List[str], new_tasks: List[str]) -> bool:
+        """新表中是否存在旧表没有的任务身份 (多重集差集); 仅删除/重排/元数据 updated 变化不触发"""
+        old_counts: Dict[tuple, int] = {}
+        for s in (old_tasks or []):
+            key = cls._onetime_task_key(s)
+            old_counts[key] = old_counts.get(key, 0) + 1
+        for s in (new_tasks or []):
+            key = cls._onetime_task_key(s)
+            if old_counts.get(key, 0) <= 0:
+                return True
+            old_counts[key] -= 1
+        return False
+
     def set_onetime_tasks(self, tasks: List[str]) -> dict:
-        """设置启动任务列表"""
-        # 🪪 0.6.2: 身份感知规范化盖章 (空表=清空, 不经规范化)
-        Config.onetasks = self._normalize_onetime_tasks(tasks, Config.onetasks) if tasks else []
-        result = {"status": "ok", "count": len(Config.onetasks), "tasks": Config.onetasks}
-        # 💾 持久化 (0.5.7): 设置/清空后落盘
-        result["persisted"] = self.store.save(Config.onetasks, Config.crontasks)
-        return result
+        """设置启动任务列表: 规范化→整表替换→先落盘→新表出现新身份时执行整张新表"""
+        with self._onetime_lock:
+            old_tasks = list(Config.onetasks or [])
+            normalized = self._normalize_onetime_tasks(tasks, old_tasks) if tasks else []
+            needs_launch = bool(normalized) and self._onetime_needs_launch(old_tasks, normalized)
+            Config.onetasks = normalized
+            # 💾 持久化 (0.5.7): 设置/清空后先落盘, 再按需执行
+            persisted = self.store.save(Config.onetasks, Config.crontasks)
+            executed = self._execute_onetime_list(list(normalized)) if needs_launch else []
+            return {
+                "status": "ok",
+                "count": len(normalized),
+                "tasks": list(normalized),
+                "executed": executed,
+                "persisted": persisted,
+            }
     
     def get_onetime_tasks(self) -> dict:
         """获取启动任务列表"""
         return {"status": "ok", "count": len(Config.onetasks), "tasks": Config.onetasks}
     
-        # ================= 启动任务 (带日志) =================
-    
-    def run_onetime_tasks(self) -> List[dict]:
-        """执行启动任务并记录日志"""
-        if not Config.InitTask or not Config.onetasks:
-            return []
-        
+    # ================= 启动任务 (带日志) =================
+
+    def _execute_onetime_list(self, tasks: List[str]) -> List[dict]:
+        """执行给定启动任务快照并记录日志; 调用方须持有 _onetime_lock"""
         results = []
-        tasks_to_run = Config.onetasks.copy()
-        for i, cmd in enumerate(tasks_to_run):
-            start_time = datetime.utcnow()
-            try:
-                if Config.DEBUG:
-                    Logger.debug(f"🚀 [OneTime-{i+1}] Executing: {cmd[:100]}...")
-                
-                result = subprocess.run(
-                    cmd, shell=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    timeout=self.timeout, text=True, errors="replace"
-                )
-                
-                output = result.stdout[:2000]  # 限制输出长度防日志爆炸
-                exitcode = result.returncode
-                
-                # 📝 记录日志
-                log_entry = self._format_log_entry(cmd, output, exitcode, "onetime")
-                Config.onetimetasks_log = self._append_task_log(
-                    Config.onetimetasks_log, log_entry, self.max_log_size
-                )
-                
-                results.append({
-                    "index": i, "cmd": cmd[:200], "exitcode": exitcode,
-                    "output": output[:500], "status": "ok"
-                })
-                
-            except subprocess.TimeoutExpired as e:
-                output = f"[TIMEOUT] {e.output[:500] if e.output else ''}"
-                exitcode = 124
-                
-                log_entry =  self._format_log_entry(cmd, output, exitcode, "onetime")
-                Config.onetimetasks_log = self._append_task_log(
-                    Config.onetimetasks_log, log_entry, self.max_log_size
-                )
-                
-                results.append({
-                    "index": i, "cmd": cmd[:200], "exitcode": exitcode,
-                    "output": output[:500], "status": "timeout"
-                })
-            except Exception as e:
-                output = f"[ERROR] {type(e).__name__}: {str(e)}"
-                exitcode = -1
-                
-                log_entry =  self._format_log_entry(cmd, output, exitcode, "onetime")
-                Config.onetimetasks_log = self._append_task_log(
-                    Config.onetimetasks_log, log_entry, self.max_log_size
-                )
-                
-                results.append({
-                    "index": i, "cmd": cmd[:200], "exitcode": exitcode,
-                    "output": output, "status": "error"
-                })
-        
-        # ✅ 执行完成后清除任务
-        Config.InitTask = False
+        self._onetime_launching = True
+        try:
+            for i, cmd in enumerate(list(tasks or [])):
+                try:
+                    if Config.DEBUG:
+                        Logger.debug(f"🚀 [OneTime-{i+1}] Executing: {cmd[:100]}...")
+                    
+                    result = subprocess.run(
+                        cmd, shell=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        timeout=self.timeout, text=True, errors="replace"
+                    )
+                    
+                    output = result.stdout[:2000]  # 限制输出长度防日志爆炸
+                    exitcode = result.returncode
+                    
+                    # 📝 记录日志
+                    log_entry = self._format_log_entry(cmd, output, exitcode, "onetime")
+                    Config.onetimetasks_log = self._append_task_log(
+                        Config.onetimetasks_log, log_entry, self.max_log_size
+                    )
+                    
+                    results.append({
+                        "index": i, "cmd": cmd[:200], "exitcode": exitcode,
+                        "output": output[:500], "status": "ok"
+                    })
+                    
+                except subprocess.TimeoutExpired as e:
+                    output = f"[TIMEOUT] {e.output[:500] if e.output else ''}"
+                    exitcode = 124
+                    
+                    log_entry =  self._format_log_entry(cmd, output, exitcode, "onetime")
+                    Config.onetimetasks_log = self._append_task_log(
+                        Config.onetimetasks_log, log_entry, self.max_log_size
+                    )
+                    
+                    results.append({
+                        "index": i, "cmd": cmd[:200], "exitcode": exitcode,
+                        "output": output[:500], "status": "timeout"
+                    })
+                except Exception as e:
+                    output = f"[ERROR] {type(e).__name__}: {str(e)}"
+                    exitcode = -1
+                    
+                    log_entry =  self._format_log_entry(cmd, output, exitcode, "onetime")
+                    Config.onetimetasks_log = self._append_task_log(
+                        Config.onetimetasks_log, log_entry, self.max_log_size
+                    )
+                    
+                    results.append({
+                        "index": i, "cmd": cmd[:200], "exitcode": exitcode,
+                        "output": output, "status": "error"
+                    })
+        finally:
+            self._onetime_launching = False
         
         if Config.DEBUG:
             Logger.debug(f"✅ [OneTime] Completed {len(results)} tasks, logged to onetimetasks_log")
         
         return results
+
+    def run_onetime_tasks(self) -> List[dict]:
+        """无条件执行当前整张启动任务表并记录日志 (手动触发/重启恢复入口)"""
+        with self._onetime_lock:
+            tasks_to_run = list(Config.onetasks or [])
+            if not tasks_to_run:
+                return []
+            return self._execute_onetime_list(tasks_to_run)
     
     # ================= 定时任务 (带日志) =================
     
@@ -11513,7 +11626,7 @@ class TaskManager:
         """获取任务模块状态"""
         return {
             "onetime": {
-                "pending": Config.InitTask and len(Config.onetasks) > 0,
+                "pending": self._onetime_launching,
                 "count": len(Config.onetasks)
             },
             "cron": {
@@ -11880,20 +11993,8 @@ async def set_onetime_tasks(
     设置启动任务列表
     请求体必须是: ["cmd1", "cmd2"]
     """
-    # 1. 写入任务 (返回值含 persisted 字段, 0.5.7 docs/API.MD 7.1)
-    result_tm = request.app.state.task_manager.set_onetime_tasks(tasks)
-    # 2. 构建基础返回
-    res = {
-        "status": "ok",
-        "count": len(tasks),
-        "tasks": tasks,
-        "persisted": result_tm.get("persisted", False)
-    }
-    # 3. 触发立即执行逻辑
-    if Config.InitTask and tasks:
-        # 🚀 性能: 任务为阻塞 subprocess 循环, 移入线程池避免冻结事件循环
-        res["executed"] = await asyncio.to_thread(request.app.state.task_manager.run_onetime_tasks)
-    return res
+    # 规范化、落盘与按需整表执行在串行锁内完成; 阻塞执行移入线程池避免冻结事件循环
+    return await asyncio.to_thread(request.app.state.task_manager.set_onetime_tasks, tasks)
 
 
 # --- GET /api/task/cron : 获取定时任务 ---
@@ -11943,8 +12044,6 @@ async def execute_onetime_tasks(request: Request):
             "results": []
         }
     
-    # 临时标记为待执行
-    Config.InitTask = True
     # 🚀 性能: 任务为阻塞 subprocess 循环, 移入线程池避免冻结事件循环
     results = await asyncio.to_thread(request.app.state.task_manager.run_onetime_tasks)
     return {"status": "ok", "executed": len(results), "results": results}
@@ -12004,6 +12103,475 @@ async def get_log_summary(request: Request):
         "onetime": calc_stats(Config.onetimetasks_log),
         "cron": calc_stats(Config.crontasks_log)
     }
+
+
+# ============================================================================
+# 🔌 MCP (Model Context Protocol) Streamable HTTP 适配 (docs/mcp.MD)
+# - 认证复用 /api/tempkey 的扁平字段 mcp_token (Bearer, 仅 /mcp 与 /api/mcp 有效)
+# - 无状态 JSON-RPC 2.0, application/json, 兼容 2026-07-28 与 2025-11-25
+# - 工具调用经进程内 ASGI 重入复用既有 /api/* 业务处理函数 (无需签名/加密/回环网络)
+# - 不暴露 /api/tempkey (防自我续期) 与终端 WS / 反代数据面
+# ============================================================================
+MCP_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25")
+MCP_MODERN_VERSION = "2026-07-28"
+MCP_MAX_REQUEST_BYTES = 8 * 1024 * 1024
+MCP_MAX_OUTPUT_BYTES = 1024 * 1024
+
+
+class _McpInvalidParams(Exception):
+    pass
+
+
+def _mcp_schema(properties=None, required=None):
+    schema = {"type": "object", "properties": properties or {}}
+    if required:
+        schema["required"] = list(required)
+    return schema
+
+
+def _mcp_tool(name, description, properties, required, method, path, *,
+              body_mode=None, body_field=None, query_args=(), readonly=False,
+              destructive=False):
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": _mcp_schema(properties, required),
+        "annotations": {
+            "title": name,
+            "readOnlyHint": bool(readonly),
+            "destructiveHint": bool(destructive),
+            "openWorldHint": False,
+        },
+        "_method": method,
+        "_path": path,
+        "_body_mode": body_mode,
+        "_body_field": body_field,
+        "_query_args": tuple(query_args),
+    }
+
+
+_MCP_TOOLS = [
+    _mcp_tool("kisama_baseinfo", "获取代理端基础信息 (已剥离 session_key/noise_key)",
+              {}, [], "GET", "/api/baseinfo", readonly=True),
+    _mcp_tool("kisama_status", "获取代理端实时监控状态 (CPU/内存/磁盘/网络)",
+              {}, [], "GET", "/api/status", readonly=True),
+    _mcp_tool("kisama_exec", "在代理端执行一条非交互式系统命令 (破坏性)",
+              {"cmd": {"type": "string", "description": "要执行的命令"},
+               "cwd": {"type": "string", "description": "工作目录 (可选)"},
+               "env": {"type": "object", "additionalProperties": {"type": "string"},
+                       "description": "额外环境变量 (可选)"}},
+              ["cmd"], "POST", "/api/exec", body_mode="args", destructive=True),
+    _mcp_tool("kisama_file_list", "列出远程目录文件",
+              {"path": {"type": "string", "description": "目录路径", "default": "."},
+               "recursive": {"type": "boolean", "description": "是否递归", "default": False}},
+              [], "POST", "/api/file/list", body_mode="args", readonly=True),
+    _mcp_tool("kisama_file_cat", "查看远程文本文件内容",
+              {"path": {"type": "string", "description": "文件路径"}},
+              ["path"], "POST", "/api/file/cat", body_mode="args", readonly=True),
+    _mcp_tool("kisama_file_authority_get", "查询远程路径权限",
+              {"paths": {"type": "array", "items": {"type": "string"}, "description": "路径列表"}},
+              ["paths"], "POST", "/api/file/authority", body_mode="args", readonly=True),
+    _mcp_tool("kisama_file_authority_set", "设置远程路径权限 (破坏性)",
+              {"permissions": {"type": "object", "additionalProperties": {"type": "string"},
+                               "description": "路径到权限模式 (如 644) 的映射"},
+               "recursive": {"type": "boolean", "description": "是否递归", "default": False}},
+              ["permissions"], "PUT", "/api/file/authority", body_mode="args", destructive=True),
+    _mcp_tool("kisama_file_mkdir", "新建远程目录 (写入)",
+              {"path": {"type": "string", "description": "新目录路径"}},
+              ["path"], "POST", "/api/file/new", body_mode="args", destructive=True),
+    _mcp_tool("kisama_file_move", "移动/重命名远程文件或目录 (破坏性)",
+              {"mapping": {"type": "object", "additionalProperties": {"type": "string"},
+                           "description": "源路径到目标路径的映射"}},
+              ["mapping"], "PUT", "/api/file", body_mode="raw", body_field="mapping", destructive=True),
+    _mcp_tool("kisama_file_copy", "复制远程文件或目录 (写入)",
+              {"mapping": {"type": "object", "additionalProperties": {"type": "string"},
+                           "description": "源路径到目标路径的映射"}},
+              ["mapping"], "POST", "/api/file/cp", body_mode="raw", body_field="mapping", destructive=True),
+    _mcp_tool("kisama_file_delete", "删除远程文件或目录 (破坏性)",
+              {"paths": {"type": "array", "items": {"type": "string"}, "description": "待删除路径列表"}},
+              ["paths"], "DELETE", "/api/file", body_mode="args", destructive=True),
+    _mcp_tool("kisama_file_upload", "上传文件内容 (base64, 支持分块) (破坏性)",
+              {"path": {"type": "string", "description": "目标目录或文件路径"},
+               "filename": {"type": "string", "description": "文件名 (path 为目录时必填)"},
+               "content": {"type": "string", "description": "文件内容 base64"},
+               "chunk_id": {"type": "integer", "description": "分块索引 (可选)"},
+               "total_chunks": {"type": "integer", "description": "总分块数 (可选)"}},
+              ["path", "content"], "POST", "/api/file", body_mode="args", destructive=True),
+    _mcp_tool("kisama_file_download", "下载远程文件 (返回 base64 内容)",
+              {"path": {"type": "string", "description": "文件路径"}},
+              ["path"], "POST", "/api/file/download", body_mode="args", readonly=True),
+    _mcp_tool("kisama_file_zip", "创建或覆盖 ZIP 压缩包 (写入)",
+              {"path": {"type": "string", "description": "目标 zip 路径"},
+               "items": {"type": "array", "items": {"type": "string"}, "description": "待压缩条目"},
+               "flat": {"type": "boolean", "description": "目录内容不带顶层前缀", "default": False}},
+              ["path", "items"], "POST", "/api/file/zip", body_mode="args", destructive=True),
+    _mcp_tool("kisama_file_unzip", "解压 ZIP 压缩包 (破坏性)",
+              {"path": {"type": "string", "description": "zip 路径"},
+               "dest_path": {"type": "string", "description": "解压目标目录 (可选)"},
+               "overwrite": {"type": "boolean", "description": "是否覆盖已有文件", "default": True},
+               "entries": {"type": "array", "items": {"type": "string"}, "description": "仅解压匹配条目"}},
+              ["path"], "POST", "/api/file/unzip", body_mode="args", destructive=True),
+    _mcp_tool("kisama_task_onetime_get", "获取启动任务列表",
+              {}, [], "GET", "/api/task/onetime", readonly=True),
+    _mcp_tool("kisama_task_onetime_set", "设置启动任务整表 (破坏性)",
+              {"tasks": {"type": "array", "items": {"type": "string"}, "description": "启动任务脚本列表"}},
+              ["tasks"], "POST", "/api/task/onetime", body_mode="raw", body_field="tasks", destructive=True),
+    _mcp_tool("kisama_task_onetime_execute", "手动触发启动任务执行 (破坏性)",
+              {}, [], "POST", "/api/task/onetime/execute", destructive=True),
+    _mcp_tool("kisama_task_cron_get", "获取定时任务映射",
+              {}, [], "GET", "/api/task/cron", readonly=True),
+    _mcp_tool("kisama_task_cron_set", "设置定时任务整表 (破坏性)",
+              {"tasks": {"type": "object", "additionalProperties": {"type": "string"},
+                         "description": "Cron 表达式到命令的映射"}},
+              ["tasks"], "POST", "/api/task/cron", body_mode="raw", body_field="tasks", destructive=True),
+    _mcp_tool("kisama_task_status", "获取任务模块与持久化状态",
+              {}, [], "GET", "/api/task/status", readonly=True),
+    _mcp_tool("kisama_task_log_get", "查询任务执行日志",
+              {"kind": {"type": "string", "enum": ["onetime", "cron"], "description": "日志类型"},
+               "limit": {"type": "integer", "description": "返回条数 1-100", "default": 100}},
+              ["kind"], "GET", "/api/task/log/{kind}", query_args=("limit",), readonly=True),
+    _mcp_tool("kisama_task_log_clear", "清空任务执行日志 (破坏性)",
+              {"kind": {"type": "string", "enum": ["onetime", "cron"], "description": "日志类型"}},
+              ["kind"], "DELETE", "/api/task/log/{kind}", destructive=True),
+    _mcp_tool("kisama_task_log_summary", "获取任务日志统计摘要",
+              {}, [], "GET", "/api/task/log/summary", readonly=True),
+    _mcp_tool("kisama_argo_list", "查询 Cloudflare 临时隧道列表",
+              {}, [], "GET", "/api/argo", readonly=True),
+    _mcp_tool("kisama_argo_create", "创建 Cloudflare 临时隧道 (可绑定 shz.al 上报) (破坏性)",
+              {"port": {"type": "integer", "description": "转发端口 (缺省 agent 端口)"},
+               "duplicate": {"type": "boolean", "description": "允许同端口重复创建"},
+               "quic": {"type": "boolean", "description": "使用 QUIC 边缘"},
+               "shz": {"type": "boolean", "description": "创建后上报 shz.al"},
+               "shz_name": {"type": "string", "description": "shz 上报名 (可选)"},
+               "shz_key": {"type": "string", "description": "shz 管理密钥 (可选)"}},
+              [], "POST", "/api/argo", body_mode="args", destructive=True),
+    _mcp_tool("kisama_argo_delete", "删除指定端口的临时隧道 (破坏性)",
+              {"port": {"type": "integer", "description": "转发端口"},
+               "tunnel_domain": {"type": "string", "description": "同端口多隧道时定位域名"}},
+              ["port"], "DELETE", "/api/argo", body_mode="args", destructive=True),
+    _mcp_tool("kisama_argo_bind", "给隧道绑定 shz.al 上报 (破坏性)",
+              {"port": {"type": "integer", "description": "转发端口"},
+               "tunnel_domain": {"type": "string", "description": "隧道域名 (可选)"},
+               "shz_name": {"type": "string", "description": "shz 上报名 (可选)"},
+               "shz_key": {"type": "string", "description": "shz 管理密钥 (可选)"}},
+              ["port"], "POST", "/api/argo/bind", body_mode="args", destructive=True),
+    _mcp_tool("kisama_argo_unbind", "解绑隧道的 shz.al 上报 (破坏性)",
+              {"port": {"type": "integer", "description": "转发端口"},
+               "tunnel_domain": {"type": "string", "description": "隧道域名 (可选)"}},
+              ["port"], "DELETE", "/api/argo/bind", body_mode="args", destructive=True),
+    _mcp_tool("kisama_hub_status", "查询 kisama-hub 中继状态与动态注册列表",
+              {}, [], "GET", "/api/hub", readonly=True),
+    _mcp_tool("kisama_hub_register", "动态注册到 kisama-hub (破坏性)",
+              {"hub": {"type": "string", "description": "hub 地址 (http/https)"},
+               "kname": {"type": "string", "description": "注册名"},
+               "ports": {"type": "array", "items": {"type": "integer"}, "description": "端口列表 (可选)"},
+               "group": {"type": "string", "description": "节点分组 (可选)"}},
+              ["hub", "kname"], "POST", "/api/hub", body_mode="args", destructive=True),
+    _mcp_tool("kisama_hub_unregister", "注销一条 kisama-hub 动态注册 (破坏性)",
+              {"kname": {"type": "string", "description": "注册名"}},
+              ["kname"], "DELETE", "/api/hub", body_mode="args", destructive=True),
+    _mcp_tool("kisama_proxy_config_get", "查询本地端口反代白名单配置",
+              {}, [], "GET", "/api/proxy/config", readonly=True),
+    _mcp_tool("kisama_proxy_config_set", "覆盖设置反代运行时端口白名单 (破坏性)",
+              {"ports": {"type": "array", "items": {"type": "integer"}, "description": "端口列表"},
+               "scope": {"type": "string", "enum": ["local", "hub"], "description": "分组 (缺省 local)"}},
+              ["ports"], "POST", "/api/proxy/config", body_mode="args", destructive=True),
+    _mcp_tool("kisama_proxy_config_clear", "清空反代运行时端口白名单并回落 env (破坏性)",
+              {"scope": {"type": "string", "enum": ["local", "hub"], "description": "分组 (缺省全部)"}},
+              [], "DELETE", "/api/proxy/config", query_args=("scope",), destructive=True),
+]
+_MCP_TOOL_MAP = {t["name"]: t for t in _MCP_TOOLS}
+_MCP_RESOURCES = [
+    {"uri": "kisama-agent://baseinfo", "name": "baseinfo", "description": "代理端基础信息 (已脱敏)",
+     "mimeType": "application/json", "_tool": "kisama_baseinfo"},
+    {"uri": "kisama-agent://status", "name": "status", "description": "代理端实时状态",
+     "mimeType": "application/json", "_tool": "kisama_status"},
+    {"uri": "kisama-agent://task/log/summary", "name": "task-log-summary", "description": "任务日志统计摘要",
+     "mimeType": "application/json", "_tool": "kisama_task_log_summary"},
+    {"uri": "kisama-agent://argo", "name": "argo", "description": "临时隧道列表",
+     "mimeType": "application/json", "_tool": "kisama_argo_list"},
+    {"uri": "kisama-agent://hub", "name": "hub", "description": "hub 中继状态",
+     "mimeType": "application/json", "_tool": "kisama_hub_status"},
+    {"uri": "kisama-agent://proxy/config", "name": "proxy-config", "description": "反代白名单配置",
+     "mimeType": "application/json", "_tool": "kisama_proxy_config_get"},
+]
+_MCP_RESOURCE_MAP = {r["uri"]: r for r in _MCP_RESOURCES}
+
+
+def _mcp_validate_args(spec, args):
+    if not isinstance(args, dict):
+        raise _McpInvalidParams("arguments must be an object")
+    props = spec["inputSchema"].get("properties", {})
+    for req in spec["inputSchema"].get("required", []):
+        if req not in args or args[req] is None:
+            raise _McpInvalidParams(f"Missing required argument: {req}")
+    for key, value in args.items():
+        if key not in props or value is None:
+            continue
+        schema = props[key]
+        expected = schema.get("type")
+        ok = True
+        if expected == "string":
+            ok = isinstance(value, str)
+        elif expected == "boolean":
+            ok = isinstance(value, bool)
+        elif expected == "integer":
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        elif expected == "number":
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        elif expected == "array":
+            ok = isinstance(value, list)
+        elif expected == "object":
+            ok = isinstance(value, dict)
+        if not ok:
+            raise _McpInvalidParams(f"Invalid type for argument: {key}")
+        if "enum" in schema and value not in schema["enum"]:
+            raise _McpInvalidParams(f"Invalid value for argument: {key}")
+
+
+async def _mcp_internal_request(method, path, query=None, body=None):
+    """进程内 ASGI 分发: 复用既有路由业务处理函数, 绕过签名/加密但不暴露为外部入口。"""
+    raw_body = b""
+    hdrs = [(b"host", b"127.0.0.1"), (b"user-agent", b"kisama-mcp-internal")]
+    if body is not None:
+        raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        hdrs.append((b"content-type", b"application/json"))
+        hdrs.append((b"content-length", str(len(raw_body)).encode("ascii")))
+    qs = urlencode({k: v for k, v in (query or {}).items() if v is not None})
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": qs.encode("ascii"),
+        "root_path": "",
+        "headers": hdrs,
+        "client": ("127.0.0.1", 0),
+        "server": ("127.0.0.1", int(getattr(Config, "PORT", 8000) or 8000)),
+        "kisama_internal_mcp": True,
+    }
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    status_code = 500
+    resp_headers = []
+    chunks = []
+
+    async def send(message):
+        nonlocal status_code, resp_headers
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            resp_headers = message.get("headers") or []
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in resp_headers}
+    return status_code, header_map, b"".join(chunks)
+
+
+async def _mcp_call_tool(name, args):
+    spec = _MCP_TOOL_MAP.get(name)
+    if spec is None:
+        raise _McpInvalidParams(f"Unknown tool: {name}")
+    _mcp_validate_args(spec, args)
+    props = spec["inputSchema"].get("properties", {})
+    path = spec["_path"]
+    for placeholder in re.findall(r"\{(\w+)\}", path):
+        path = path.replace("{" + placeholder + "}", str(args[placeholder]))
+    query = {}
+    for q in spec["_query_args"]:
+        if q in args and args[q] is not None:
+            query[q] = args[q]
+    body = None
+    mode = spec["_body_mode"]
+    if mode == "args":
+        body = {k: args[k] for k in args if k in props}
+    elif mode == "raw":
+        field = spec["_body_field"]
+        body = args[field]
+        expected = props[field].get("type")
+        if expected == "object" and not isinstance(body, dict):
+            raise _McpInvalidParams(f"Invalid type for argument: {field}")
+        if expected == "array" and not isinstance(body, list):
+            raise _McpInvalidParams(f"Invalid type for argument: {field}")
+    status_code, header_map, raw = await _mcp_internal_request(
+        spec["_method"], path, query=query, body=body)
+    content_type = header_map.get("content-type", "")
+    if "application/json" in content_type:
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            data = {"raw": raw.decode("utf-8", errors="replace")}
+    else:
+        data = {
+            "status": "ok" if 200 <= status_code < 300 else "error",
+            "http_status": status_code,
+            "content_type": content_type,
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode("ascii"),
+            "size": len(raw),
+        }
+    if name == "kisama_baseinfo" and isinstance(data, dict):
+        data.pop("session_key", None)
+        data.pop("noise_key", None)
+    return data, status_code >= 400
+
+
+def _mcp_tool_result(data, is_error=False):
+    text = json.dumps(data, ensure_ascii=False, default=str)
+    truncated = False
+    if len(text.encode("utf-8")) > MCP_MAX_OUTPUT_BYTES:
+        text = (text.encode("utf-8")[:MCP_MAX_OUTPUT_BYTES]
+                .decode("utf-8", errors="ignore") + "\n...[truncated]")
+        truncated = True
+    result = {
+        "content": [{"type": "text", "text": text}],
+        "isError": bool(is_error),
+    }
+    if truncated:
+        result["truncated"] = True
+        result["structuredContent"] = {"truncated": True}
+    else:
+        result["structuredContent"] = data
+    return result
+
+
+def _mcp_error(req_id, code, message, http_status=200):
+    return JSONResponse(status_code=http_status, content={
+        "jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
+def _mcp_success(req_id, result, modern=False):
+    if modern:
+        result = dict(result)
+        result.setdefault("resultType", "complete")
+    return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def _mcp_server_capabilities():
+    return {
+        "tools": {"listChanged": False},
+        "resources": {"subscribe": False, "listChanged": False},
+    }
+
+
+def _mcp_server_info():
+    return {"name": "kisama-agent", "version": Config.AGENT_VERSION}
+
+
+def _mcp_public_tools():
+    return [{k: v for k, v in t.items() if not k.startswith("_")} for t in _MCP_TOOLS]
+
+
+def _mcp_public_resources():
+    return [{k: v for k, v in r.items() if not k.startswith("_")} for r in _MCP_RESOURCES]
+
+
+@app.post("/mcp")
+@app.post("/api/mcp")
+async def mcp_endpoint(request: Request):
+    body = await request.body()
+    if len(body) > MCP_MAX_REQUEST_BYTES:
+        return _mcp_error(None, -32600, "Request body too large", 413)
+    try:
+        payload = json.loads(body.decode("utf-8")) if body else None
+    except Exception:
+        return _mcp_error(None, -32700, "Parse error", 400)
+    if isinstance(payload, list):
+        return _mcp_error(None, -32600, "Batch requests are not supported", 400)
+    if not isinstance(payload, dict):
+        return _mcp_error(None, -32600, "Invalid Request", 400)
+    is_notification = "id" not in payload
+    req_id = payload.get("id")
+    method = payload.get("method")
+    if payload.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
+        return _mcp_error(req_id, -32600, "Invalid Request", 400)
+    if is_notification:
+        # JSON-RPC 通知不回响应体 (含 notifications/initialized) -> HTTP 202 空体
+        return Response(status_code=202)
+
+    proto_header = request.headers.get("mcp-protocol-version", "")
+    if proto_header and proto_header not in MCP_PROTOCOL_VERSIONS:
+        return _mcp_error(req_id, -32000, f"Unsupported protocol version: {proto_header}", 400)
+    modern = proto_header == MCP_MODERN_VERSION
+    mcp_method_header = request.headers.get("mcp-method")
+    if mcp_method_header and mcp_method_header != method:
+        return _mcp_error(req_id, -32020, "HeaderMismatch", 400)
+    params = payload.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _mcp_error(req_id, -32602, "Invalid params", 200)
+    mcp_name_header = request.headers.get("mcp-name")
+    if mcp_name_header:
+        expected_name = params.get("name") if method == "tools/call" else (
+            params.get("uri") if method == "resources/read" else None)
+        if expected_name is not None and mcp_name_header != expected_name:
+            return _mcp_error(req_id, -32020, "HeaderMismatch", 400)
+
+    try:
+        if method == "initialize":
+            requested = params.get("protocolVersion") or MCP_PROTOCOL_VERSIONS[-1]
+            negotiated = requested if requested in MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSIONS[-1]
+            if requested == MCP_MODERN_VERSION:
+                modern = True
+            result = {
+                "protocolVersion": negotiated,
+                "capabilities": _mcp_server_capabilities(),
+                "serverInfo": _mcp_server_info(),
+            }
+            return _mcp_success(req_id, result, modern)
+        if method == "server/discover":
+            result = {
+                "protocolVersions": list(MCP_PROTOCOL_VERSIONS),
+                "capabilities": _mcp_server_capabilities(),
+                "serverInfo": _mcp_server_info(),
+            }
+            return _mcp_success(req_id, result, True)
+        if method == "ping":
+            return _mcp_success(req_id, {}, modern)
+        if method == "tools/list":
+            result = {"tools": _mcp_public_tools(), "ttlMs": 0, "cacheScope": "private"}
+            return _mcp_success(req_id, result, modern)
+        if method == "tools/call":
+            name = params.get("name")
+            if not isinstance(name, str) or not name:
+                raise _McpInvalidParams("Missing tool name")
+            arguments = params.get("arguments")
+            if arguments is None:
+                arguments = {}
+            data, is_error = await _mcp_call_tool(name, arguments)
+            return _mcp_success(req_id, _mcp_tool_result(data, is_error), modern)
+        if method == "resources/list":
+            result = {"resources": _mcp_public_resources(), "ttlMs": 0, "cacheScope": "private"}
+            return _mcp_success(req_id, result, modern)
+        if method == "resources/read":
+            uri = params.get("uri")
+            resource = _MCP_RESOURCE_MAP.get(uri) if isinstance(uri, str) else None
+            if resource is None:
+                raise _McpInvalidParams(f"Unknown resource: {uri}")
+            data, is_error = await _mcp_call_tool(resource["_tool"], {})
+            if is_error:
+                return _mcp_error(req_id, -32603, "Resource read failed")
+            text = json.dumps(data, ensure_ascii=False, default=str)
+            result = {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
+            return _mcp_success(req_id, result, modern)
+        return _mcp_error(req_id, -32601, f"Method not found: {method}", 200)
+    except _McpInvalidParams as exc:
+        return _mcp_error(req_id, -32602, str(exc), 200)
+    except Exception as exc:
+        Logger.error(f"[MCP] 工具调用异常: {exc}")
+        return _mcp_error(req_id, -32603, "Internal error", 200)
 
 
 @app.get("/health")

@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/liveqte/kisama_agent/go/config"
@@ -186,7 +188,6 @@ func setupTaskTest(t *testing.T, storeDir string) *gin.Engine {
 	if _, err := config.New(); err != nil {
 		t.Fatalf("config.New() error: %v", err)
 	}
-	config.Get().InitTask = true
 	InitTaskManager(100)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -214,36 +215,194 @@ func doTaskJSON(t *testing.T, r *gin.Engine, method, url string, body any) (int,
 	return w.Code, resp
 }
 
-func TestTaskOnetimeGateConsumesMarker(t *testing.T) {
+func TestTaskOnetimeChangeTriggerSemantics(t *testing.T) {
 	r := setupTaskTest(t, t.TempDir())
 
-	// 首次 POST: 标记未消费 → 执行
-	code, resp := doTaskJSON(t, r, http.MethodPost, "/api/task/onetime", []string{"echo gate"})
-	if code != http.StatusOK {
-		t.Fatalf("首次 POST 应 200, got %d: %v", code, resp)
+	respTasks := func(resp map[string]any) []string {
+		t.Helper()
+		raw, ok := resp["tasks"].([]any)
+		if !ok {
+			t.Fatalf("tasks 应为数组, resp=%v", resp)
+		}
+		out := make([]string, 0, len(raw))
+		for _, v := range raw {
+			out = append(out, v.(string))
+		}
+		return out
 	}
-	executed, ok := resp["executed"].([]any)
-	if !ok || len(executed) != 1 {
-		t.Fatalf("首次 POST 应执行, got %#v", resp["executed"])
+	executedLen := func(resp map[string]any) int {
+		t.Helper()
+		raw, present := resp["executed"]
+		if !present {
+			t.Fatalf("executed 字段必须恒存在 (未触发为 []), resp=%v", resp)
+		}
+		arr, ok := raw.([]any)
+		if !ok {
+			t.Fatalf("executed 应为数组, got %#v", raw)
+		}
+		return len(arr)
 	}
-	if persisted, _ := resp["persisted"].(bool); !persisted {
-		t.Fatalf("首次 POST 应落盘, resp=%v", resp)
+	postOnetime := func(body []string) map[string]any {
+		t.Helper()
+		code, resp := doTaskJSON(t, r, http.MethodPost, "/api/task/onetime", body)
+		if code != http.StatusOK {
+			t.Fatalf("POST /api/task/onetime 应 200, got %d: %v", code, resp)
+		}
+		if status, _ := resp["status"].(string); status != "ok" {
+			t.Fatalf("status 应为 ok, resp=%v", resp)
+		}
+		return resp
 	}
 
-	// 二次 POST: 标记已消费 → 只更新+落盘, 不执行
-	code, resp = doTaskJSON(t, r, http.MethodPost, "/api/task/onetime", []string{"echo again"})
-	if code != http.StatusOK {
-		t.Fatalf("二次 POST 应 200, got %d: %v", code, resp)
+	// 首次非空 POST: 新身份 → 执行整表
+	r1 := postOnetime([]string{"echo first"})
+	if got := executedLen(r1); got != 1 {
+		t.Fatalf("首次非空 POST 应执行 1 条, got %d", got)
 	}
-	if _, present := resp["executed"]; present {
-		t.Fatalf("标记已消费时不得再次执行, resp=%v", resp)
+	if persisted, _ := r1["persisted"].(bool); !persisted {
+		t.Fatalf("首次 POST 应落盘, resp=%v", r1)
+	}
+	first := respTasks(r1)
+	if len(first) != 1 || parseTaskMeta(first[0]) == nil || stripTaskMetaLine(first[0]) != "echo first" {
+		t.Fatalf("响应 tasks 应回显规范化表, got %#v", first)
 	}
 
-	// 落盘内容应为最新列表 (🪪 0.6.2: 带 任务元数据行, 有效脚本不变)
+	// 同表重推: 幂等不执行, executed=[]
+	r2 := postOnetime([]string{"echo first"})
+	if got := executedLen(r2); got != 0 {
+		t.Fatalf("同表重推不触发, got %d", got)
+	}
+	if got := respTasks(r2); len(got) != 1 || got[0] != first[0] {
+		t.Fatalf("同表重推应保持 id/updated 稳定, got %#v want %#v", got, first)
+	}
+
+	// 仅元数据 updated 变化: 保留原 id/updated, 不触发
+	tampered := regexp.MustCompile(`updated=\d+`).ReplaceAllString(first[0], "updated=9999999999999")
+	r3 := postOnetime([]string{tampered})
+	if got := executedLen(r3); got != 0 {
+		t.Fatalf("仅 updated 变化不触发, got %d", got)
+	}
+	if got := respTasks(r3); len(got) != 1 || got[0] != first[0] {
+		t.Fatalf("仅 updated 变化应保留原元数据, got %#v", got)
+	}
+
+	// 建两条任务 (分两次创建以保证元数据 id 不同) → 仅重排/仅删除不触发
+	postOnetime([]string{"echo c"})
+	time.Sleep(3 * time.Millisecond)
+	rTwo := postOnetime([]string{"echo c", "echo d"})
+	if got := executedLen(rTwo); got != 2 {
+		t.Fatalf("整表新身份应执行 2 条, got %d", got)
+	}
+	two := respTasks(rTwo)
+	rReorder := postOnetime([]string{two[1], two[0]})
+	if got := executedLen(rReorder); got != 0 {
+		t.Fatalf("仅重排不触发, got %d", got)
+	}
+	reordered := respTasks(rReorder)
+	if reordered[0] != two[1] || reordered[1] != two[0] {
+		t.Fatalf("重排应保留各任务元数据, got %#v", reordered)
+	}
+	rDelete := postOnetime([]string{reordered[0]})
+	if got := executedLen(rDelete); got != 0 {
+		t.Fatalf("仅删除不触发, got %d", got)
+	}
+
+	// 内容变化 (保留原 id): 触发执行整张新表 (2 条)
+	postOnetime([]string{"echo c"})
+	time.Sleep(3 * time.Millisecond)
+	rCD := postOnetime([]string{"echo c", "echo d"})
+	if got := executedLen(rCD); got != 2 {
+		t.Fatalf("准备两任务应执行 2 条, got %d", got)
+	}
+	cd := respTasks(rCD)
+	oldID := parseTaskMeta(cd[0]).id
+	changed := strings.Replace(cd[0], "echo c", "echo c-changed", 1)
+	rChanged := postOnetime([]string{changed, cd[1]})
+	if got := executedLen(rChanged); got != 2 {
+		t.Fatalf("内容变化触发时必须执行整张新表 (2 条), got %d", got)
+	}
+	afterChanged := respTasks(rChanged)
+	if parseTaskMeta(afterChanged[0]).id != oldID {
+		t.Fatalf("内容变化应保留原 id: got %s want %s", parseTaskMeta(afterChanged[0]).id, oldID)
+	}
+	if strings.TrimSpace(stripTaskMetaLine(afterChanged[0])) != "echo c-changed" {
+		t.Fatalf("内容变化后有效脚本不符: %q", stripTaskMetaLine(afterChanged[0]))
+	}
+	rDeleteOne := postOnetime([]string{afterChanged[0]})
+	if got := executedLen(rDeleteOne); got != 0 {
+		t.Fatalf("仅删除到一条不触发, got %d", got)
+	}
+
+	// POST []: 清空落盘不执行, executed=[]
+	rEmpty := postOnetime([]string{})
+	if got := executedLen(rEmpty); got != 0 {
+		t.Fatalf("清空不应执行, got %d", got)
+	}
+	if count, _ := rEmpty["count"].(float64); count != 0 {
+		t.Fatalf("清空后 count 应为 0, resp=%v", rEmpty)
+	}
+	if got := respTasks(rEmpty); len(got) != 0 {
+		t.Fatalf("清空后 tasks 应为空数组, got %#v", got)
+	}
+	if persisted, _ := rEmpty["persisted"].(bool); !persisted {
+		t.Fatalf("清空应落盘, resp=%v", rEmpty)
+	}
 	fresh := initTaskStore()
-	one, _ := fresh.load()
-	if len(one) != 1 || stripTaskMetaLine(one[0]) != "echo again" || parseTaskMeta(one[0]) == nil {
-		t.Fatalf("落盘内容应为最新列表(含元数据行), got %#v", one)
+	if one, _ := fresh.load(); len(one) != 0 {
+		t.Fatalf("清空后落盘应为空, got %#v", one)
+	}
+
+	// 手动 execute: 无条件整表重跑
+	postOnetime([]string{"echo manual"})
+	for i := 0; i < 2; i++ {
+		code, execResp := doTaskJSON(t, r, http.MethodPost, "/api/task/onetime/execute", nil)
+		if code != http.StatusOK {
+			t.Fatalf("手动触发应 200, got %d: %v", code, execResp)
+		}
+		if got, _ := execResp["executed"].(float64); got != 1 {
+			t.Fatalf("手动触发第 %d 次应执行 1 条, got %v", i+1, execResp["executed"])
+		}
+	}
+
+	// status.pending = 启动任务执行进行中标志 (非 count>0)
+	taskManager.onetimeLaunching.Store(true)
+	code, statusResp := doTaskJSON(t, r, http.MethodGet, "/api/task/status", nil)
+	if code != http.StatusOK {
+		t.Fatalf("status 应 200, got %d", code)
+	}
+	oneStatus, _ := statusResp["onetime"].(map[string]any)
+	if pending, _ := oneStatus["pending"].(bool); !pending {
+		t.Fatalf("执行中 pending 应为 true, got %v", oneStatus)
+	}
+	taskManager.onetimeLaunching.Store(false)
+	_, statusResp = doTaskJSON(t, r, http.MethodGet, "/api/task/status", nil)
+	oneStatus, _ = statusResp["onetime"].(map[string]any)
+	if pending, _ := oneStatus["pending"].(bool); pending {
+		t.Fatalf("空闲时 pending 应为 false (即使任务表非空), got %v", oneStatus)
+	}
+}
+
+func TestTaskOnetimeNeedsLaunchMultiset(t *testing.T) {
+	a := "rem kisama-task: id=1 updated=10\necho a"
+	b := "rem kisama-task: id=2 updated=10\necho b"
+	aUpd := "rem kisama-task: id=1 updated=20\necho a"
+	if onetimeNeedsLaunch([]string{a}, []string{aUpd}) {
+		t.Fatalf("仅 updated 变化不应触发")
+	}
+	if onetimeNeedsLaunch([]string{a, b}, []string{b, a}) {
+		t.Fatalf("仅重排不应触发")
+	}
+	if onetimeNeedsLaunch([]string{a, b}, []string{a}) {
+		t.Fatalf("仅删除不应触发")
+	}
+	if !onetimeNeedsLaunch([]string{a}, []string{a, a}) {
+		t.Fatalf("重复新增同一身份应按多重集差集触发")
+	}
+	if onetimeNeedsLaunch([]string{a, a}, []string{a}) {
+		t.Fatalf("减少一份重复身份不应触发")
+	}
+	if !onetimeNeedsLaunch([]string{a}, []string{"rem kisama-task: id=1 updated=10\necho changed"}) {
+		t.Fatalf("同 id 内容变化应触发")
 	}
 }
 
