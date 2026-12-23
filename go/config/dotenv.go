@@ -20,8 +20,14 @@ func init() {
 	LoadDotEnv()
 }
 
-// LoadDotEnv 把可执行文件同目录 .env 中尚未设置的环境变量并入进程环境。
+// LoadDotEnv 把 .env 中尚未设置的环境变量并入进程环境。
+// 查找目录: 由管理器拉起时为 KISAMA_HOME (启动文件所在目录 —— 实际执行的载荷是数据目录子目录里的
+// 副本, 其自身目录不是配置基准, docs/API.MD 十五); 其余情况为可执行文件同目录。
 func LoadDotEnv() {
+	if home := os.Getenv("KISAMA_HOME"); home != "" {
+		loadDotEnvFrom(filepath.Join(home, ".env"))
+		return
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return

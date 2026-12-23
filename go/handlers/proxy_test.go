@@ -293,19 +293,61 @@ func TestProxyGETNoBodySent(t *testing.T) {
 		t.Errorf("upstream body = %q, want empty for GET", up.rec.body)
 	}
 }
+// TestProxyAllowsOpenAICompatibleV1Paths 验证 OpenAI 兼容 API 的 /v1 路径被白名单放行：
+// Chat Completions（/v1/chat/completions）、Responses（/v1/responses）、Models（/v1/models）
+// 以及带厂商前缀的 /.../v1/... 形态（上游地址本身不含 "api" 子串）。
+func TestProxyAllowsOpenAICompatibleV1Paths(t *testing.T) {
+	up := newUpstream(t, false)
+	r := newProxyRouter()
+
+	cases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/v1/chat/completions"},
+		{http.MethodPost, "/v1/responses"},
+		{http.MethodGet, "/v1/models"},
+		{http.MethodPost, "/compatible-mode/v1/chat/completions"},
+	}
+	for _, tc := range cases {
+		var body io.Reader
+		if tc.method == http.MethodPost {
+			body = strings.NewReader(`{"model":"test"}`)
+		}
+		resp, respBody := doProxyRequest(t, r, tc.method, "/kisamaproxy/"+up.server.URL+tc.path, body, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s %s: expected 200, got %d body=%s", tc.method, tc.path, resp.StatusCode, respBody)
+			continue
+		}
+		up.rec.mu.Lock()
+		gotPath := up.rec.path
+		up.rec.mu.Unlock()
+		if gotPath != tc.path {
+			t.Errorf("%s %s: upstream path = %q, want %q", tc.method, tc.path, gotPath, tc.path)
+		}
+	}
+}
+
 // TestProxyRejectsUnauthorizedTraffic 验证不在白名单内的普通请求被 403 拒绝
 func TestProxyRejectsUnauthorizedTraffic(t *testing.T) {
 	r := newProxyRouter()
-	
-	// 既不含 "api"，也不含 "dav"，也没有 WebDAV 头部
-	target := "https://example.com/some/random/file.txt"
-	resp, respBody := doProxyRequest(t, r, http.MethodGet, "/kisamaproxy/"+target, nil, nil)
 
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden, got %d body=%s", resp.StatusCode, respBody)
+	// 仅 /v1 路径段命中白名单；v10、not-v1、查询串中的 v1 均不应放行
+	rejected := []string{
+		"https://example.com/some/random/file.txt",
+		"https://example.com/files/v10/notes.txt",
+		"https://example.com/files/not-v1/notes.txt",
+		"https://example.com/files/read?version=v1",
 	}
-	if !strings.Contains(respBody, "Forbidden: Unauthorized traffic type") {
-		t.Errorf("unexpected body: %q", respBody)
+	for _, target := range rejected {
+		resp, respBody := doProxyRequest(t, r, http.MethodGet, "/kisamaproxy/"+target, nil, nil)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: expected 403 Forbidden, got %d body=%s", target, resp.StatusCode, respBody)
+			continue
+		}
+		if !strings.Contains(respBody, "Forbidden: Unauthorized traffic type") {
+			t.Errorf("%s: unexpected body: %q", target, respBody)
+		}
 	}
 }
 

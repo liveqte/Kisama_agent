@@ -221,7 +221,12 @@ func (s *Service) Run() error {
 	if err := s.Start(); err != nil {
 		return err
 	}
+	return s.Wait()
+}
 
+// Wait blocks until an interrupt signal or server error arrives, then stops the service.
+// 与 Start 拆开 (0.7.3): main 在监听建立后先向管理器报到就绪, 再进入等待 (docs/API.MD 十五)。
+func (s *Service) Wait() error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
@@ -243,6 +248,11 @@ func (s *Service) Addr() string {
 	return fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
 }
 
+// AgentVersion returns the version string reported by this agent.
+func (s *Service) AgentVersion() string {
+	return s.cfg.AgentVersion
+}
+
 // Handler returns the configured Kisama HTTP handler without starting a listener.
 func (s *Service) Handler() http.Handler {
 	return s.router
@@ -261,6 +271,10 @@ func newRouter(cfg *config.Config, cm *crypto.CryptoManager, tk *tempkey.Manager
 	}
 
 	router := gin.New()
+	// 🛡 0.7.3 扫描面收敛: 未挂载路由的路径 RST 断开、不回任何 HTTP 字节 (含 /),
+	// 已挂载路由放行原链路 (401/404/301/CORS 语义零变化); 必须先于 Logging/CORS/Auth,
+	// 避免在 RST 连接上继续写响应或日志。详见 middleware.RouteGuardMiddleware。
+	router.Use(middleware.RouteGuardMiddleware(router))
 	router.Use(middleware.LoggingMiddleware())
 	router.Use(middleware.CORSMiddleware())
 	if cfg != nil && cm != nil {
@@ -281,6 +295,11 @@ func registerRoutes(router *gin.Engine, tk *tempkey.Manager, cfg *config.Config)
 	api.GET("/baseinfo", handlers.GetBaseInfo)
 	api.GET("/status", handlers.GetStatus)
 	api.GET("/tempkey", handlers.GetTempKey(tk, cfg))
+
+	// 🔄 动态升级与重启 (0.7.3, docs/API.MD 十五): 需验签 (非白名单), POST 仅接受控制端静态密钥
+	api.GET("/upgrade", handlers.GetUpgradeStatus(cfg.AgentVersion))
+	api.POST("/upgrade", handlers.PostUpgrade(cfg.AgentVersion))
+	api.POST("/restart", handlers.PostRestart())
 
 	// 🔌 MCP Streamable HTTP (docs/mcp.MD): /mcp 与 KMODE=3 hub 转发形态 /api/mcp 等价别名
 	mcpHandler := handlers.NewMCPHandler(cfg, router)

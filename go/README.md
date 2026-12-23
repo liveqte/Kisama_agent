@@ -4,12 +4,19 @@
 
 ```
 go/
-├── main.go                 # 主程序入口
+├── main.go                 # 主程序入口（最早分流：不带 --alone 即管理器模式）
 ├── go.mod / go.sum         # Go模块定义
 ├── exports_cgo.go          # CGO导出接口（供C/其他语言嵌入调用）
 ├── exports_nocgo.go        # 无CGO时的空实现
+├── manager/                # 管理器（0.7.3 起，docs/API.MD 十五）：仅标准库
+│   ├── manager.go          # 协议定义、agent 侧升级暂存、看护状态机
+│   ├── proc_unix.go        # 类 Unix 子进程拉起 / 进程身份
+│   ├── proc_windows.go     # Windows 子进程拉起 / 进程身份
+│   ├── rename_unix.go      # rename 瞬时占用判定（类 Unix）
+│   └── rename_windows.go   # rename 瞬时占用判定（Windows）
 ├── config/
-│   └── config.go           # 配置管理模块
+│   ├── config.go           # 配置管理模块
+│   └── dotenv.go           # .env 自举（管理器模式下读 KISAMA_HOME 所指目录）
 ├── crypto/
 │   └── crypto.go           # 加密/解密模块
 ├── middleware/
@@ -22,6 +29,7 @@ go/
 │   ├── download.go         # 文件下载接口
 │   ├── task.go             # 任务管理接口
 │   ├── tempkey.go          # 临时密钥下发接口
+│   ├── upgrade.go          # 动态升级 / 重启路由（0.7.3 起，逻辑在 manager 包）
 │   ├── proxy.go            # /kisamaproxy 纯转发路由
 │   ├── terminal.go         # 终端会话管理（PTY抽象层）
 │   ├── terminal_unix.go    # Unix PTY实现
@@ -111,7 +119,7 @@ API端点的实现，分为多个文件按功能模块划分:
 
 #### proxy.go
 - `ANY /kisamaproxy/*path` - 纯转发路由（对齐kpng的nginx/worker实现：合规检查/CORS/OPTIONS预检/WebSocket隧道/502兜底）
-- 白名单机制：仅放行含 `api` 的路由、WebDAV请求（专有方法/请求头/URL特征）及WebSocket握手，其余流量403拒绝
+- 白名单机制：仅放行含 `api` 的路由、OpenAI 兼容 API 的 `/v1` 路径段（`/v1/chat/completions`、`/v1/responses` 等）、WebDAV请求（专有方法/请求头/URL特征）及WebSocket握手，其余流量403拒绝
 - 不参与本Agent的认证体系（纯转发语义）
 - 上游 TLS：按**透明中转**定位默认**不校验**上游证书——自签、已过期、主机名不匹配的上游一律放行（与 kpng 的 `proxy_ssl_verify off` 一致）。中转只负责把请求原样送达，证书可信与否属调用方与目标之间的事务；需要"上游必须是受信CA签发且未过期"时显式设 `KISAMA_PROXY_TLS_VERIFY=true`
 
@@ -134,8 +142,8 @@ API端点的实现，分为多个文件按功能模块划分:
 - **关键类型**: `Service`, `Options`
 - **主要功能**:
   - 组合 config/crypto/middleware/handlers，提供完整的Service生命周期管理
-  - 路由注册（`registerRoutes`），含 `/kisamaproxy` 转发路由与 `/api/tempkey`
-  - 优雅关停（信号处理）
+  - 路由注册（`registerRoutes`），含 `/kisamaproxy` 转发路由与 `/api/tempkey`、`/api/upgrade`、`/api/restart`
+  - 优雅关停（信号处理）；`Run()` = `Start()` + `Wait()`，管理器模式下 main 在 `Start()` 之后、`Wait()` 之前向管理器报到就绪
 
 ### 7. tempkey (临时密钥)
 - **关键类型**: `Manager`, `Entry`
@@ -153,6 +161,15 @@ API端点的实现，分为多个文件按功能模块划分:
 - `GetSystemStatus()` - 获取实时系统状态
 - `GetPublicIPv4()` / `GetPublicIPv6()` - 获取IP地址
 - 文件和网络工具函数
+
+### 10. manager (管理器，0.7.3 起)
+- **关键函数**: `Run`（管理器主循环）、`Stage`（升级校验与暂存）、`NotifyReady`、`RequestExit`、`Status`
+- **主要功能**:
+  - 不带 `--alone` 启动时由 `main.go` 分流进入：单实例锁、清理遗留子进程、准备载荷副本、看护子进程（崩溃退避重启、120 秒未就绪判失败）
+  - 退出码 80 / 81 协议：健康门控的版本切换（就绪并稳定 30 秒才算成功）与失败回滚
+  - agent 一侧：`GET/POST /api/upgrade`、`POST /api/restart` 的校验、下载与暂存逻辑
+  - 数据目录 = `KSTORE` 所在目录；载荷副本为 `<DATA>/kisama-agent-go/agent[.exe]`，`.env` 经 `KISAMA_HOME` 回到启动文件目录
+  - 只依赖标准库，不 import 任何业务包；与 py / js / java / java11 的同名实现逐项对齐（协议见 `docs/API.MD` 十五）
 
 ## 环境变量配置
 
@@ -192,6 +209,10 @@ KISAMA_PROXY_INSECURE=false   # 0.4.8 起的既有变量（反向语义），=fa
 KISAMA_DNS=off          # off=系统解析(缺省,零行为变化)；on=全部出站域名解析走 DoH 防污染
 KISAMA_DOH_SERVERS=     # 逗号分隔 DoH JSON API 基地址链；空=缺省链(阿里223.5.5.5→Cloudflare1.1.1.1→Google8.8.8.8)
 
+# 管理器模式（0.7.3 起，docs/API.MD 十五；均由管理器注入给子进程，勿手工设置）
+KISAMA_HOME=<启动文件所在目录>   # 子进程据此找到 .env
+KISAMA_MANAGED=<DATA>            # 协议目录 = KSTORE 所在目录；存在即 managed 语义
+
 # 加密
 ECDSA_PUBKEY=...        # ECDSA公钥(可选，或从文件读取)
 ECIES_PUBKEY=...        # ECIES公钥(可选，或从文件读取)
@@ -216,10 +237,13 @@ docker-compose up -d
 
 ### 运行
 ```bash
-./agent
+./agent                        # 管理器模式（0.7.3 起缺省）：本进程是管理器，实际服务进程是数据目录里的载荷副本
+./agent --alone                # 单进程模式（与 0.7.2 及以前一致）
 # 或带参数
 DEBUG=true LOG_LEVEL=0 ./agent
 ```
+
+管理器模式下二进制运行期间被系统锁住，所以升级（`POST /api/upgrade`）只替换载荷副本 `<KSTORE 所在目录>/kisama-agent-go/agent`，启动文件保持原样；手工替换启动文件后重启管理器即可刷新副本（按 mtime 判定）。服务脚本 `kisama_service.sh` / `kisama_service.ps1` 的 `stop` / `status` 已按载荷进程识别。cgo 库形态（`exports_cgo.go`）不经 `main`，恒为单进程语义（升级 / 重启路由返回 409）。
 
 ## API调用示例
 

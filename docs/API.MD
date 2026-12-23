@@ -1,12 +1,12 @@
 # Kisama Agent API 完整接口文档
 
-> **文档组织说明**：本文档按功能域分章组织——接入约定（一）、认证与加密协议（二）、运行时配置（三）、业务端点按功能分布（四~十二）、控制端契约（十三）、MCP 接入（十四）与附录。端点编号（端点 1~32）为全局稳定标识，跨章引用一律以「端点 N」为准；版本信息以行内「0.6.x 起」标注表达兼容性，不以版本演进组织章节。旧版章节号到本章结构的映射见附录 B。
+> **文档组织说明**：本文档按功能域分章组织——接入约定（一）、认证与加密协议（二）、运行时配置（三）、业务端点按功能分布（四~十二）、控制端契约（十三）、MCP 接入（十四）、动态升级与管理器模式（十五）与附录。端点编号（端点 1~35）为全局稳定标识，跨章引用一律以「端点 N」为准；版本信息以行内「0.6.x 起」标注表达兼容性，不以版本演进组织章节。旧版章节号到本章结构的映射见附录 B。
 
 ## 一、总览与接入约定
 
 ### 1.1 阅读指引与编号约定
 
-- **端点编号**：`端点 1`~`端点 32`（含历史子编号 `11.1`/`12.1`/`12.2`）为全局唯一稳定标识，章节重组不改变端点编号；各端点条目标题即「### 端点 N · 名称」。
+- **端点编号**：`端点 1`~`端点 35`（含历史子编号 `11.1`/`12.1`/`12.2`）为全局唯一稳定标识，章节重组不改变端点编号；各端点条目标题即「### 端点 N · 名称」。
 - **章节内小节编号**（如 4.3、12.9）为本文档结构编号，仅用于章内导航；外部引用请优先使用端点编号或附录 B 的对照表。
 - **行内版本标注**：`（0.6.8 起）`表示该契约自该版本引入；旧版代理缺该字段/行为时按对应条目的兼容性说明处理。
 - **字段缺失语义（通用条款）**：响应 JSON 中字段缺失 = 未实现或未知，客户端按缺失处理，不得臆造默认值（java/java11 的 Gson 默认序列化会省略 null 字段，与"字段缺失=未知"口径一致）。
@@ -30,8 +30,9 @@
 | 本地端口反代（11.2，/api/proxy 家族） | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |
 | 内置加密 DNS KISAMA_DNS（3.5） | ✅ | ✅ | ✅ | ✅ | ❌（无 DoH 子系统） | —（不在本仓） |
 | baseinfo marks（4.3） | ✅ | ✅ | ✅ | ✅ | ✅ | 完整副本 ✅ / emulator 缺失 |
+| 动态升级 / 重启（十五，端点 33~35，管理器模式） | ✅ | ✅ | ✅ | ✅ | ✅ | ❌（0.7.3 未纳入） |
 
-> php 端不在本仓（独立仓库 `kisamaphp`，四个交付副本：两个完整版 + 两个 emulator 低权限副本）；上表 php 列以分发 dist 实测口径为准。
+> php 端不在本仓（独立仓库 `kisamaphp`，四个交付副本：两个完整版 + 两个 emulator 低权限副本）；上表 php 列以分发 dist 实测口径为准。**自 0.7.3 起五端缺省以管理器模式启动**（不带 `--alone`），见十五。
 
 ### 1.3 默认端口
 
@@ -93,6 +94,9 @@
 | **hub 中继状态** | GET | `/api/hub` | KMODE=3 kisama-hub 隧道状态（Py/Js/Java/Java11，0.6.6 起，见 12.8） | ✅ | ✅ |
 | **hub 动态注册** | POST | `/api/hub` | 动态注册到 kisama-hub（Py/Js/Java/Java11，0.6.6 续批起，见 12.9） | ✅ | ✅ |
 | **hub 注销** | DELETE | `/api/hub` | 注销一条 hub 注册（Py/Js/Java/Java11，0.6.6 续批起，见 12.9） | ✅ | ✅ |
+| **升级状态** | GET | `/api/upgrade` | 升级状态查询：运行模式 / 版本 / 进行中的切换 / 最近结果 / 数据目录与暂存路径（Py/Js/Go/Java/Java11，0.7.3 起，见十五） | ✅ | ✅ |
+| **动态升级** | POST | `/api/upgrade` | 切换到新版本（`path` 已上传 / `url` 由代理下载；**仅控制端静态密钥**，tempkey → 403；需管理器模式，0.7.3 起，见十五） | ✅ | ✅ |
+| **重启** | POST | `/api/restart` | 请求管理器重启代理进程（**仅控制端静态密钥**；需管理器模式，0.7.3 起，见十五） | ✅ | ✅ |
 
 > 注：上表「认证/加密」为常规生产模式（`DEBUG=false, PLAIN_MODE=false`）语义。PHP 版配置 `PLAIN_MODE=true` 后，全部接口**认证列不变**（ECDSA 签名照常强制），**加密列改为明文直发**（请求体明文 JSON、响应明文 + `x-encrypted: plain`，且 `/api/baseinfo` 不下发 `session_key`）；`DEBUG=true` 时认证与加密均豁免（详见 2.3/2.5/2.6）。**MCP 路由（`/mcp`、`/api/mcp`）例外**：认证恒为临时 Bearer Token（`DEBUG=true` 与 PHP `PLAIN_MODE=true` 下仍强制校验），响应恒为明文 JSON 且不发送 `x-encrypted` / `x-agent-version`（详见 2.3、2.4、十四）。
 
@@ -254,14 +258,16 @@ PHP 版本专属的特殊模式：代理端配置 `PLAIN_MODE=true` 后，请求
 | `KISAMA_EDGE_INSECURE` | `false` | edge 证书软校验豁免（QUIC/h2 共用） | 3.3.5 |
 | `KISAMA_PROXY_TLS_VERIFY` | `false` | /kisamaproxy 上游 TLS 校验开关（仅 Go） | 11.1 |
 | `KISAMA_PROXY_INSECURE` | — | /kisamaproxy 上游校验的反向语义兼容变量（0.4.8 起，仅 Go） | 11.1 |
+| `KISAMA_HOME` | （管理器注入） | 管理器模式下启动文件所在目录：go/java/java11 的 `.env` 自举目录（py/js 不消费；0.7.3 起） | 十五 |
+| `KISAMA_MANAGED` | （管理器注入） | 管理器数据目录 `<DATA>`，存在即 managed 语义。**由管理器维护，勿手工设置**（0.7.3 起） | 十五 |
 | `SHZAL_DEBUG` | `false` | shz.al 上报过程日志开关 | 3.3.4 / 十（动态绑定） |
 | `PLAIN_MODE` | `false` | 生产明文认证模式（**仅 PHP**） | 2.5 |
 
-> 🏷️ **java/java11 宿主烘焙构造实参**：KPORT/KMODE 家族（0.7.1 起 `q`/`quic` 后缀 `1q`/`1quic`/`2q`/`2quic` 一并纳入宿主构建期白名单，`setup.sh` 整体小写归一并对旧上游 parseKmode 不识别 `1q` 的情况构建期响亮拒绝）、KSTORE 家族（0.6.5 起）、KHUB 家族与 `KISAMA_HUB_*`（0.6.8 起，烘焙设置 Map `bakedSettings`）支持在 Bukkit 插件等宿主构建期把配置烘焙进产物；运行期优先级恒为 真实环境变量 > `.env` > 烘焙值 > 内置缺省（`resolveSetting`）。烘焙入口清单与宿主仓适配见各小节标注。
+> 🏷️ **java/java11 宿主烘焙构造实参**：KPORT/KMODE 家族（0.7.1 起 `q`/`quic` 后缀 `1q`/`1quic`/`2q`/`2quic` 一并纳入宿主构建期白名单，`setup.sh` 整体小写归一并对旧上游 parseKmode 不识别 `1q` 的情况构建期响亮拒绝）、KSTORE 家族（0.6.5 起）、KHUB 家族与 `KISAMA_HUB_*`（0.6.8 起，烘焙设置 Map `bakedSettings`）支持在 Bukkit 插件等宿主构建期把配置烘焙进产物；运行期优先级恒为 真实环境变量 > `.env` > 烘焙值 > 内置缺省（`resolveSetting`）。烘焙入口清单与宿主仓适配见各小节标注。**不纳入烘焙**：`KISAMA_HOME` / `KISAMA_MANAGED`（0.7.3 起管理器运行期注入的路径变量，jplugin 内嵌形态不经 `main`、恒为 alone 语义，宿主无构建期固定需求，见十五）；`LOG_LEVEL`、`DEBUG` 与 marks 探测类运行调优变量维持原有不纳入口径。
 
 ### 3.2 `.env` 自举文件（五语言统一；py/js/java/java11 既有，0.6.2 起 Go 补齐）
 
-agent 启动时自动读取**可执行文件同目录**（py/js 为脚本同目录，java/java11 为 jar/class 同目录，与 keys/ 同路径约定）下的 `.env`，对全部环境变量生效（`DEBUG`/`HOST`/`KPORT`/`KMODE`/`KSTORE`/`KSTORE_KEY`/`LOG_LEVEL`/`KISAMA_ARGO_*` 等）：**真实环境变量优先，`.env` 只填补空缺**（setdefault 语义）。解析规则四份实现逐条一致：UTF-8 按行；跳过空行与 `#` 开头行；支持 `export ` 前缀；按首个 `=` 切分、键值两侧 trim；成对单/双引号剥离；**不处理行内注释**（保护含 `#` 的值，如域名 x-target-host 反代语法）；文件不存在或解析异常静默跳过，绝不影响启动。典型用途：容器/托管环境不便注入环境变量时，将 `.env` 与二进制同目录放置即可完成全部配置（含任务持久化密钥 `KSTORE_KEY`，威胁模型见 7.1）。
+agent 启动时自动读取**可执行文件同目录**（py/js 为脚本同目录，java/java11 为 jar/class 同目录，与 keys/ 同路径约定；**管理器模式下的 go/java/java11 为 `KISAMA_HOME` 所指的启动文件目录**，见十五）下的 `.env`，对全部环境变量生效（`DEBUG`/`HOST`/`KPORT`/`KMODE`/`KSTORE`/`KSTORE_KEY`/`LOG_LEVEL`/`KISAMA_ARGO_*` 等）：**真实环境变量优先，`.env` 只填补空缺**（setdefault 语义）。解析规则四份实现逐条一致：UTF-8 按行；跳过空行与 `#` 开头行；支持 `export ` 前缀；按首个 `=` 切分、键值两侧 trim；成对单/双引号剥离；**不处理行内注释**（保护含 `#` 的值，如域名 x-target-host 反代语法）；文件不存在或解析异常静默跳过，绝不影响启动。典型用途：容器/托管环境不便注入环境变量时，将 `.env` 与二进制同目录放置即可完成全部配置（含任务持久化密钥 `KSTORE_KEY`，威胁模型见 7.1）。
 
 ### 3.3 KMODE 启动模式家族
 
@@ -980,7 +986,7 @@ PHP 端（`kisamaphp` 四个副本）每次请求一个生命周期，4.4.1 的 
 
 ## 六、文件管理
 
-**路径边界**：本仓五端以 `FILE_ROOT` 为沙箱；对尚不存在的目标校验最深已存在祖先的 realpath。守卫使用 `lstat`/`NOFOLLOW_LINKS` 识别悬空符号链接，不得把它当作可覆盖的新文件或可跟随的父目录。目录复制与递归 ZIP 不跟随嵌套符号链接：复制原样保留链接，ZIP 将实际遇到的嵌套链接计为失败项；解压同时检查词法 zip-slip 与真实路径 containment。
+**路径边界（2026-12-23 起）**：`py` / `js` / `java` / `java11` 与 PHP 四副本的 `FILE_ROOT` 仅作相对路径基准，不再作为文件访问沙箱——相对路径以 `FILE_ROOT` 为根解析，`../` 可越出访问上级或根外路径；`py` / `js` / `java` / `java11` 的绝对路径沿用系统绝对路径语义，PHP 四副本保留前导 `/` 拼接在 `FILE_ROOT` 下、`../` 可弹出根外的既有解析口径。`go` 端本批未改动，其文件接口仍以 `FILE_ROOT` 为访问边界（越界返回 403 或逐项 `denied`）。放宽后访问控制依赖认证与签名（持有有效签名者可 `/api/exec`，定性见 `docs/SECURITY-AUDIT.md` F26 / B-23）。以下安全行为不变：解压同时检查词法 zip-slip 与相对目标目录的真实路径 containment；目录复制与递归 ZIP 不跟随嵌套符号链接（复制原样保留链接，ZIP 将实际遇到的嵌套链接计为失败项）；目录复制拒绝把目标放在源目录内部（go / py / js / java / java11；PHP 保留既有行为）。
 
 **写失败稳定映射（`reason`，端点 8/12/12.1/12.2 共用）**：`EROFS → read_only_file_system`、`EACCES/EPERM → permission_denied`、`ENOTDIR → not_a_directory`、`EEXIST → file_exists`、`ENOENT → not_found`、`ENOSPC → no_space`；无法归类为 `unknown`。`error`/`message` 保留可供排障的原始错误文本。
 
@@ -1221,8 +1227,8 @@ X-Total-Chunks: 1
 **批量三态与逐项契约（五端统一）**：
 
 - `results[].status`：`ok` / `failed` / `denied` / `skipped`。只有 `ok` 计入 `success`。
-- 目标父目录不存在时自动递归创建；缺源：`skipped`，`error:"source not found"`；越界：`denied`，`error:"path outside file root"`；目标父路径存在但不是目录：`denied`，`error:"destination parent is not a directory"`；实际文件系统操作失败：`failed`，`error` 保留原始错误（含 `EROFS`/`EACCES`/`EXDEV` 等）。
-- `copy` 支持真实目录递归；嵌套符号链接原样复制而不跟随，目标位于源目录内部时拒绝。悬空符号链接目标本身按越界拒绝，不能用来在沙箱外创建文件。
+- 目标父目录不存在时自动递归创建；缺源：`skipped`，`error:"source not found"`；目标父路径存在但不是目录：`denied`，`error:"destination parent is not a directory"`；实际文件系统操作失败：`failed`，`error` 保留原始错误（含 `EROFS`/`EACCES`/`EXDEV` 等）。`py` / `js` / `java` / `java11` 与 PHP 副本不再因路径位于 `FILE_ROOT` 之外而拒绝；`go` 端仍保留 `FILE_ROOT` 边界（越界项为 `denied`，`error:"path outside file root"`）。
+- `copy` 支持真实目录递归；嵌套符号链接原样复制而不跟随，目标位于源目录内部时拒绝（`go` / `py` / `js` / `java` / `java11`；PHP 保留既有行为）。
 - 外层 `status`：非空且全部成功 → `ok`；部分成功 → `partial`；零成功 → `error`；空批次 → `error`。`message` 给出失败条数汇总，空批次为 `No operations requested`。
 - 逐项失败时 HTTP 仍为 **200**，兼容既有按 HTTP 码解析的客户端；**判定成功必须同时检查外层 `status=="ok"` 与每个 `results[].status=="ok"`**，不能只看 HTTP 200。
 - `results` 始终为数组（空批次为 `[]`）。`total` 为请求操作数，`success` 仅计 `ok` 项；`partial/error` 均表示本次批次未全部完成。
@@ -1254,7 +1260,7 @@ X-Total-Chunks: 1
 
 | 字段 | 类型 | 必填 | 说明 |
 | :--- | :--- | :---: | :--- |
-| path | string | 是 | zip 压缩包路径（安全沙箱内） |
+| path | string | 是 | zip 压缩包路径（相对路径以 `FILE_ROOT` 为基准，根外访问与各端路径语义见本章开篇「路径边界」） |
 | dest_path | string | 否 | 解压目标目录，缺省为 zip 所在目录（"解压到此处"）；目录不存在自动创建 |
 | overwrite | boolean | 否 | 目标文件已存在时是否覆盖，默认 `true`；`false` 时跳过并计入 skipped |
 | entries | array | 否 | 仅解压匹配条目（精确名或不带路径匹配），缺省解压全部 |
@@ -1263,7 +1269,7 @@ X-Total-Chunks: 1
 ```
 { "status": "ok", "path": "tmp/archive.zip", "dest": "tmp/extract", "extracted": 5, "skipped": 1, "files": ["tmp/extract/a.txt", "tmp/extract/sub/b.txt"], "files_truncated": false }
 ```
-字段说明：dest 为解压目标目录（显示相对路径，沙箱根显示为 `.`）；files 为解压出的路径（显示相对路径），最多返回 500 条，超出时 files_truncated=true；zip-slip 条目（归一化后逃出目标目录）或真实路径越界不报错，计入 skipped；限额 20000 条目 / 512MB，超出部分计入 skipped。512MB 上限按**实际写入字节数**累计，不以 ZIP 声明尺寸替代。
+字段说明：dest 为解压目标目录（以 `FILE_ROOT` 为基准的相对显示路径，根外带 `../`，根显示为 `.`）；files 为解压出的路径（相对显示路径），最多返回 500 条，超出时 files_truncated=true；zip-slip 条目（归一化后或经真实路径逃出解压目标目录）不报错，计入 skipped；限额 20000 条目 / 512MB，超出部分计入 skipped。512MB 上限按**实际写入字节数**累计，不以 ZIP 声明尺寸替代。
 错误：400（path 缺失 / zip 文件不存在 / 非 zip 打不开 / 主机缺 zip 扩展）。目录创建、entry 读取、目标创建、写入或关闭失败时返回 **500** + `reason`（写失败稳定映射），不得把这些真实写错误静默计入 `skipped`；复制/关闭失败会删除不完整目标文件。
 
 ### 端点 12.2 · 压缩 ZIP 文件
@@ -1961,7 +1967,11 @@ MCP 扁平字段生命周期测试见十四末节：`tests/py/test_mcp.py`、`te
 GET /kisamaproxy/http://host:8000/api/baseinfo
 GET /kisamaproxy/https://host:8443/api/exec
 ```
-- **合规检查**：URI（路径 + 查询串）必须包含 `api`，否则直接返回 `444`（与 kpng 行为一致）；
+- **合规检查（白名单）**：仅放行以下流量，其余返回 `403 Forbidden: Unauthorized traffic type`：
+  - URI（路径 + 查询串）含 `api` 子串；
+  - 目标 URL 路径含独立 `v1` 路径段（`/v1/chat/completions`、`/v1/responses`、`/v1/models` 等 OpenAI 兼容 API，也兼容 `/compatible-mode/v1/...` 厂商前缀；仅匹配路径段，不匹配 `v10` / `not-v1` 或查询串中的 `v1`）；
+  - WebDAV 特征：专有方法（`PROPFIND`/`MKCOL`/`COPY`/`MOVE`/`LOCK` 等）、专有请求头（`Depth`/`Destination`/`Lock-Token`/`Overwrite`/`If`）或 URI 含 `dav`；
+  - WebSocket 协议升级握手（`Upgrade: websocket`）；
 - URI 中未出现 `/kisamaproxy/` 标志位时返回 `400 Invalid Proxy URL Structure`；
 - 兼容被压缩的单斜杠路径：`https:/host/..` 自动修复为 `https://host/..`；
 - 无协议前缀时自动补全为 `https://`。
@@ -2507,6 +2517,186 @@ MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，*
 - 自动化测试：`tests/py/test_mcp.py`、`tests/js/test_mcp.js`、`go/kisama/mcp_test.go`、`go/middleware/mcp_auth_test.go`（`go test ./...`），以及 Java/Java11/PHP 本地功能 harness（覆盖扁平字段幂等与轮换、Bearer 作用域与别名、405/OPTIONS 严格 CORS 头、协议新旧版本与错误矩阵、工具/资源清单、文件/执行/远程工具、1 MiB 截断、8 MiB 请求体上限、baseinfo 脱敏、DEBUG 下 Bearer 强制）；`tools/verify_all.py`（未跟踪本地验收工具）`[4.5/6]` MCP 场景 46 项/端，五端（go 工具 24/资源 3）均 `✅46/❌0`。
 - 文档：本文件（契约权威）、`docs/mcp.MD`（使用者手册与客户端配置示例）、`README.md`（入口概览）、`docs/SECURITY-AUDIT.md`（F24 / B-21 / 附记二十五）。
 
+## 十五、动态升级与管理器模式（0.7.3 起，py/js/go/java/java11）
+
+> **定位**：控制端经签名路由把代理切到新版本或原地重启，代理端不再是一个"替换自己必须停机、坏了就再也连不上"的单进程。落地形态是**管理器-agent 双进程**：不带 `--alone` 启动时，入口在最早期分流为一个只用标准库的管理器，由它拉起真正的 agent 子进程（`<载荷> --alone`）并看护；业务逻辑、第三方依赖、路由一概只在子进程里。带 `--alone` 则与 0.7.2 及以前完全一致（单进程、无看护，升级 / 重启路由返回 409）。**管理器协议 v1 自本节发布后冻结**：文件名、退出码、环境变量即协议，五端同名实现逐项对齐，改动即协议变更。php 端不在本批范围；`/api/config`（配置管理）另批评估。
+
+### 15.1 启动模式与载荷位置
+
+| 启动方式 | 进程形态 | `GET /api/upgrade` 的 `mode` | 端点 34 / 35 |
+| :--- | :--- | :---: | :--- |
+| 不带 `--alone` | 管理器 + agent 子进程 | `managed` | 可用 |
+| 带 `--alone` | 单进程（既有行为） | `alone` | 409 `unsupported_mode` |
+
+- **py / js：载荷就是启动文件本身**（纯文本，运行期无写保护），升级时**原地覆盖**。子进程命令为 `python agent.py --alone …` / `node agent.js --alone …`，`.env`、`keys/`、`node_modules` 解析与 KMODE=1 的 stdin 监听全部不变。
+- **go / java / java11：载荷是数据目录子目录里的副本**——二进制 / jar 运行期间被系统占用，不能原地替换。实际执行的是 `<DATA>/kisama-agent-<端>/agent`（Windows 为 `agent.exe`）或 `<DATA>/kisama-agent-<端>/agent.jar`；管理器启动时若副本缺失、或启动文件比副本新（mtime，对应"手工替换二进制后重启"），把启动文件复制过去。热升级只替换副本，**启动文件保持原样**。
+- **`KISAMA_HOME`**（管理器注入，= 启动文件所在目录）：go/java/java11 的子进程不在启动文件目录里运行，`.env` 自举改从该目录读取（3.2）。py/js 的子进程运行的就是启动文件，不消费该变量。
+- **`KISAMA_MANAGED`**（管理器注入，= `<DATA>`）：子进程据此进入 managed 语义。**由管理器维护，不要手工设置**——手工设置后 `--alone` 进程会自认被看护，调用端点 34 / 35 时直接退出而无人拉起。
+- 管理器代码就是启动文件里的那一份，热升级**不刷新启动文件**：go/java/java11 要更新管理器自身，需替换启动文件后重启管理器（冷启动时副本按 mtime 规则刷新）。cgo 库、Bukkit 插件等不经 `main` 启动的内嵌形态没有管理器，恒为 alone 语义。
+- **数据目录 `<DATA>` = KSTORE 文件所在目录**（与 7.1 的 TaskStore 生效路径同口径）：`KSTORE` 取真实环境变量 → 启动文件同目录 `.env`；真实环境变量**存在即以其为准**（哪怕为空，此时 `.env` 不填补）；`off`/`0`/`none`/`false` 或未设置时取 `$HOME/.tmp`（HOME 不可用时降级为当前工作目录）。目录不存在时创建；不可用时管理器以退出码 2 结束并提示改用 `--alone`。同一 `<DATA>` 下各端文件名带端后缀，互不冲突；**同一端同一 `<DATA>` 只允许一个管理器**（第二个立即以退出码 2 退出）。
+
+### 15.2 管理器协议 v1：文件、退出码与环境变量
+
+| 路径（相对 `<DATA>`） | 内容 | 写入方 |
+| :--- | :--- | :--- |
+| `kisama-agent-<端>.pid` | `{"manager_pid","manager_start","agent_pid","agent_start"}`，兼单实例锁 | 管理器 |
+| `kisama-agent-<端>.ready` | `{"version","pid"}`，子进程监听建立后写出 | agent |
+| `kisama-agent-<端>.switch` | `{"from","to","at"}`，**存在即处于切换窗口** | agent |
+| `kisama-agent-<端>.last` | `{"result":"ok"｜"rolled_back"｜"failed","from","to","at","reason"?}` | 管理器 |
+| `kisama-agent-<端>.new` | 待安装的新版本（端点 34 的 path 模式上传落点 / url 模式下载落点） | agent |
+| `kisama-agent-<端>.bak` | 上一版载荷，回滚用 | 管理器 |
+| `kisama-agent-<端>/agent`｜`agent.exe`｜`agent.jar` | 实际执行的载荷副本（仅 go/java/java11） | 管理器 |
+
+- `<端>` 取值：`python`、`node`、`go`、`java`、`java11`。`manager_start` / `agent_start` 是进程创建标识（防 pid 复用误判；py/go/java/java11 提供，js 不写这两项，改以"命令行含载荷路径"识别进程）。
+- 协议文件一律**原子写**（同目录临时文件 + rename 覆盖），权限 0600（go 载荷副本 0700）。Windows 上目标文件恰被读方打开时 rename 会瞬时失败（控制端轮询端点 33 时 agent 就在读这些文件），写入方退避重试约 1 秒，用尽仍失败才视为写失败。
+- 管理器向进程发信号只有一个出口且带校验（go `signalPid`、py `_mgr_kill`、js `killPid`）：`pid <= 1` 一律拒绝——POSIX `kill(-1 / 0, sig)` 的对象是"全体进程"，一个算错的 pid 就等于向整机发信号；pid 1 永远不是管理器该杀的对象。java 走 `ProcessHandle.of(pid)`，非法 pid 自然落空。
+- **子进程退出码**：`80` = 请求重启；`81` = 请求切换版本（此时 `.new` 与 `.switch` 已写好）。其余退出码一律按崩溃处理。
+- **管理器日志**：恒输出到 stderr，前缀 `[kisama-manager]`，不受 `LOG_LEVEL` 控制。
+
+### 15.3 看护行为
+
+1. **启动**：加单实例锁 → 清理上一任管理器遗留的子进程（pid + 创建标识 / 命令行双重确认，pid 已被别的进程复用则不动）→ 准备载荷 → 拉起子进程。子进程拉起后 **120 秒**内没写出 `.ready`（或先退出）视为启动失败：终止该子进程，按第 4 条退避重试。监听失败（端口被占）因此不再表现为"进程挂着却连不上"。
+2. **重启（退出码 80）**：0.3 秒后立即重新拉起，不计入崩溃。
+3. **切换（退出码 81，或冷启动时发现 `.switch` 仍在）**：现载荷 → `.bak`，`.new` → 载荷，然后拉起并做**健康门控**——新版本就绪且存活满 **30 秒**才算切换成功：删除 `.switch`，`.last` 记 `ok`。期间退出、或 120 秒内未就绪 → 还原 `.bak`，`.last` 记 `rolled_back`（`reason` 写明原因），1 秒后按普通启动拉回原版本。`.switch` 在而 `.new` 缺失时视同安装失败：`.last` 记 `failed`，清除标记，按普通启动处理（不会带着切换标记启动旧版本再误记成一次成功）。
+4. **崩溃退避**：其余退出码按 1 → 2 → 4 → … → 60 秒指数退避重启；子进程就绪并存活满 60 秒后清零计数。
+5. **停止**：管理器收到 `TERM` / `INT` / `HUP` 后终止子进程，**10 秒**宽限仍未退出则强杀，随后管理器自身退出并清除 `.pid`。
+6. **异常兜底**：看护循环内的任何异常都不会让管理器退出——收回可能在跑的子进程；若正处切换窗口则回滚（保证在役的仍是经过验证的版本）；随后按崩溃退避重来。
+7. **管理器自身被杀**：子进程成为孤儿继续服务（Windows 上实测 Node 的子进程随管理器一同结束，属平台行为）；下一任管理器启动时识别并清理该孤儿后重新拉起。
+
+### 端点 33 · GET `/api/upgrade`（升级状态）
+
+认证与响应加密沿用既有 `/api/*` 链路（2.2 / 2.4）；只读，不另设静态密钥门禁。
+
+```json
+{
+  "status": "ok",
+  "mode": "managed",
+  "version": "0.7.3-go",
+  "pid": 4242,
+  "pending": null,
+  "last": {"result": "ok", "from": "0.7.2-go", "to": "0.7.3-go", "at": 1797685665},
+  "data_dir": "/srv/kisama",
+  "staging": "/srv/kisama/kisama-agent-go.new"
+}
+```
+
+| 字段 | 含义 |
+| :--- | :--- |
+| `mode` | `managed`（管理器拉起）/ `alone`（`--alone` 单进程） |
+| `version` | 当前运行版本（即 `baseinfo` 的 agent 版本） |
+| `pid` | agent 进程自身的 pid（与 `.ready` 记录的一致）；alone 模式为 `null`。供控制端确认"进程确实换过了"——重启 / 切换的下线窗口可能不足一秒，靠轮询连通性未必观测得到 |
+| `pending` | 切换窗口内为 `.switch` 的内容 `{"from","to","at"}`；否则 `null` |
+| `last` | 最近一次切换的结果 `.last`；从未切换过为 `null`。`result`：`ok` 切换成功 / `rolled_back` 新版本未通过健康门控、已回滚 / `failed` 新版本未能落位；后两者带 `reason` |
+| `data_dir` / `staging` | `<DATA>` 绝对路径 / 端点 34 path 模式的上传落点（`<DATA>/kisama-agent-<端>.new`）；alone 模式为 `null` |
+| `message` | 仅 alone 模式：说明不支持在线升级 / 重启 |
+
+alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":null,"pending":null,"last":null,"data_dir":null,"staging":null,"message":"当前为 --alone 单进程模式, 不支持在线升级/重启"}`。java/java11 的 Gson 省略值为 null 的字段（见 1.1 字段缺失语义）。
+
+### 端点 34 · POST `/api/upgrade`（触发升级）
+
+**仅接受控制端静态密钥签名**：tempkey / MCP 持有者调用一律 **403**（`static_key_required`）——升级即替换运行代码，权限对齐 `exec`。`DEBUG=true` 下不标验签来源，视同静态。门禁次序五端一致：静态密钥（403）→ 运行模式（409）→ 入参（422）。
+
+请求体（`path` 与 `url` **必须且只能提供一个**）：
+
+```json
+{"version": "0.7.3-go", "sha256": "<升级包原始字节的 SHA-256，64 位十六进制>", "path": "/srv/kisama/kisama-agent-go.new"}
+{"version": "0.7.3-go", "sha256": "<同上>", "url": "https://example.com/agent-0.7.3", "env": {"ECDSA_PUBKEY": "<压缩公钥>"}}
+```
+
+| 字段 | 必填 | 说明 |
+| :--- | :---: | :--- |
+| `version` | 是 | 目标版本号，`^[0-9A-Za-z._-]{1,32}$`；只作标识与升降级判定，agent 不校验包内真实版本 |
+| `sha256` | 是 | 升级包**原始字节**的 SHA-256（py/js 在文件头注入**之前**校验），大小写不敏感。请求体已被签名覆盖，不另设发布签名 |
+| `path` | 二选一 | 已上传到 `<DATA>` 内的文件绝对路径（先用端点 6 `/api/fileraw` 上传到端点 33 给出的 `staging`）。必须是 `<DATA>` 内的普通文件（按真实路径判定，拒绝符号链接逃逸） |
+| `url` | 二选一 | 由 agent 自行下载：仅 `http` / `https`，跟随跳转 ≤ 5 次，TLS 校验保持默认开启，总超时 600 秒 |
+| `env` | 否 | 仅 py/js：写入新载荷文件头的环境变量（键限白名单，见 15.7）。go/java/java11 忽略该字段 |
+| `allow_downgrade` | 否 | 缺省 `false`：`version` 低于当前版本时拒绝 |
+
+成功响应（HTTP 200）：
+
+- `{"status":"ok","mode":"managed","result":"switching","from":"0.7.2-go","to":"0.7.3-go"}` —— 新版本已落到 `.new` 并写好 `.switch`，**约 1.5 秒后 agent 以退出码 81 交棒**；落位、健康门控与失败回滚由管理器异步完成，结果查端点 33 的 `pending` / `last`。
+- `{"status":"ok","mode":"managed","result":"already_current","version":"0.7.3-go"}` —— 目标与当前版本相同，空操作，不退出。
+
+同步拒绝（响应体一律 `{"status":"error","code":"<code>","message":"<原因>"}`）：
+
+| 场景 | HTTP | `code` |
+| :--- | :---: | :--- |
+| 以 tempkey / MCP 密钥签名 | 403 | `static_key_required` |
+| `--alone` 单进程模式 | 409 | `unsupported_mode` |
+| 请求体不是 JSON 对象（畸形 JSON / 数组 / 缺字段 / 类型不符） | 422 | `invalid_request` |
+| `version` 不符合格式 | 422 | `invalid_version` |
+| `sha256` 不是 64 位十六进制 | 422 | `invalid_sha256` |
+| `path` 与 `url` 未恰给其一 | 422 | `invalid_request` |
+| `env` 含白名单外的键（仅 py/js） | 422 | `invalid_env` |
+| 目标版本低于当前且未带 `allow_downgrade` | 422 | `downgrade_not_allowed` |
+| `path` 非绝对路径 / 不在 `<DATA>` 内 / 不是普通文件 | 422 | `invalid_path` |
+| `url` 非 http/https | 422 | `invalid_url` |
+| 实际 SHA-256 与 `sha256` 不符 | 422 | `sha256_mismatch` |
+| 升级包不是 UTF-8 文本（仅 py/js） | 422 | `invalid_payload` |
+| 超过大小上限（py/js 64 MiB；go/java/java11 256 MiB） | 413 | `too_large` |
+| 下载失败（非 200 / 跳转超限 / 跳到非 http(s) / 连接或超时失败） | 502 | `download_failed` |
+| 写 `.new` / `.switch` 失败、读取上传文件失败 | 500 | `stage_failed` |
+
+版本比较规则：按 `.` 分段，纯数字段按整数比较（`0.7.10` > `0.7.9`），端后缀（`-go`、`-python`…）与 `+` 之后的内容不参与；相等即 `already_current`。被拒的请求不改变运行状态：不写 `.new` / `.switch`，进程不退出。
+
+### 端点 35 · POST `/api/restart`（请求重启）
+
+门禁同端点 34（403 `static_key_required` / 409 `unsupported_mode`）。无请求体。成功响应 HTTP 200 `{"status":"ok","mode":"managed","result":"restarting"}`，约 1.5 秒后 agent 以退出码 80 交棒，管理器随即重新拉起（重新读取 `.env`、重新注册 KMODE 隧道）。切换瞬间在途请求与终端会话（端点 24）会中断，控制端应按既有重连逻辑处理。
+
+### 15.7 py / js 的文件头注入（url 模式）
+
+部署定制包的 py / js 文件头部带有环境变量注入行（控制端 `agent-source.ts` 的 `buildPyEnvHeader` / `buildJsEnvHeader` 生成），热升级不能把它丢掉：
+
+- **格式与控制端逐字一致**：js 为 `#!/usr/bin/env node` 之后一行 `process.env["K"]="V";…`（多条串在同一行）；py 为 shebang 之后 `import os as _os` 与逐行 `_os.environ["K"] = "V"`。
+- **传入文件已含文件头 → 原样使用**（path 模式：控制端部署时已注入，不会二次注入）。
+- **不含文件头 → agent 补**（url 模式的原始产物）：从**当前运行文件头部**（前 16 KiB）提取条目（整行形态匹配、键限白名单、同键取首次出现），再叠加请求里的 `env`（同名覆盖）。控制端只需在 `env` 里带上当前两个公钥，换钥后升级也不会丢。
+- **键白名单**（`env` 可用键，也是可被提取的键）：`ECDSA_PUBKEY`、`ECIES_PUBKEY`、`KMODE`、`KPATH`、`KNAME`、`KNAME_KEY`、`KHUB`、`KHUB_PORTS`、`KHUB_GROUP`、`KSTORE_KEY`、`KSTORE`。
+- 顺序固定：先按**原始字节**校验 `sha256` → 再注入文件头 → 写 `.new`。
+
+### 15.8 安全边界与取舍（安全定性与拍板见 `docs/SECURITY-AUDIT.md`）
+
+- **权限面等同远程代码替换**：端点 34 让控制端把代理换成任意程序并执行。缓解为既有防线叠加：请求体被 ECDSA 签名覆盖（2.2）、仅静态控制端密钥可调（tempkey / MCP → 403，与 `exec` 同级但**不向临时凭据开放**）、`sha256` 必填且按原始字节校验、`path` 必须真实落在 `<DATA>` 内、`url` 仅 http/https 且 TLS 校验不可关闭。
+- **没有发布签名**：`sha256` 来自同一请求体，证明的是"控制端给的字节原样落位"，不证明"字节来自官方发布"。发布完整性依赖控制端私钥与下载源；后续建议 CI 在 `release` 分支产出 `SHA256SUMS`，供控制端以不依赖下载源的方式取校验值。
+- **回滚是可用性兜底，不是安全兜底**：健康门控只判定"能监听并存活 30 秒"，不判定新版本是否可信。
+- **暴露面零新增**：无新监听地址、无新 CORS、无新认证体系；不新增下发敏感字段的接口（端点 33 回报数据目录与暂存路径，信息量低于 `baseinfo`）。MCP 工具目录不纳入端点 34 / 35。
+- **java/java11 烘焙决策**：`KISAMA_HOME` / `KISAMA_MANAGED` **不纳入烘焙**——二者是管理器与载荷之间的运行期路径，jplugin 内嵌形态不经 `main`、恒为 alone 语义，宿主无构建期固定需求。
+
+### 15.9 各端实现差异
+
+| 项 | py | js | go | java / java11 |
+| :--- | :--- | :--- | :--- | :--- |
+| 管理器代码位置 | `py/agent.py` 顶部、第三方 import 之前的 `_mgr_*` 段 | `js/agent.js` 顶部的 `__kisamaMgr` 对象；其余代码整体包在 `__kisamaLoadAgent()` 里，管理器模式不加载 | 独立包 `go/manager`（仅标准库），`main.go` 最早分流 | `kisama.java` 内嵌静态类 `kisama.Manager`（仅 JDK 标准库） |
+| 载荷上限 | 64 MiB | 64 MiB | 256 MiB | 256 MiB |
+| 进程身份识别 | pid + 创建时间 | 命令行含载荷路径 | pid + 创建时间 | pid + 启动时刻 |
+| 就绪点 | uvicorn 监听建立后 | `app.listen` 回调首行 | `service.Start()` 返回后 | `Spark.awaitInitialization()` 之后（端口被占时 Spark 默认以退出码 100 结束进程，管理器按未就绪重试） |
+| `.env` 基准 | 启动文件目录（不变） | 启动文件目录（不变） | `KISAMA_HOME` | `KISAMA_HOME` |
+| `env` 字段 | 文件头注入 | 文件头注入 | 忽略 | 忽略 |
+| null 字段 | 输出 `null` | 输出 `null` | 输出 `null` | Gson 省略 null 字段 |
+| 子进程启动命令 | `python <文件> --alone` | `node <文件> --alone`（不带 `--inspect*`） | `<DATA>/kisama-agent-go/agent[.exe] --alone` | `<java.home>/bin/java <父进程 JVM 参数> -jar <载荷> --alone`（需以 `java -jar` 启动；无法确定 jar 时退出码 2） |
+
+### 15.10 已知限制
+
+- **热升级不安装依赖**：py / js 新版本若引入新的第三方包，需事先在宿主装好；缺依赖导致启动失败由回滚兜底，但不会自动升级成功。
+- **path 模式与 FILE_ROOT**：path 模式上传走端点 6。`py` / `js` / `java` / `java11` 与 PHP 副本自 2026-12-23 起不再以 `FILE_ROOT` 限制文件访问，<DATA> 位于 `FILE_ROOT` 之外时可用 `../` 或绝对路径访问（PHP 以前导 `/` 拼接 `FILE_ROOT` 为准）；`go` 端文件接口仍以 `FILE_ROOT` 为边界，`<DATA>` 不在 `FILE_ROOT` 之内时需改用 url 模式。
+- **js 需在有 `node_modules` 的目录运行**（既有行为）：管理器不改变启动文件位置，热升级同理。
+- **孤儿进程回收**：py / go 的管理器在类 Unix 上一并回收被托管到本进程的孤儿僵尸；Node / Java 的管理器作为容器 PID 1 运行时不回收非亲生子进程，建议容器加 `--init` / tini，或改用 `--alone`。
+- **KMODE=1/2/3 下重启会重新注册隧道**（域名可能变化）；退避上限 60 秒意味着持续崩溃时最长每分钟注册一次。
+- **go / java / java11 手工替换启动文件时须让 mtime 更新**：保留旧 mtime 的覆盖不会触发副本刷新，此时可删除 `<DATA>/kisama-agent-<端>/` 下的载荷副本再重启。
+- **go / java / java11 的数据目录要放得下两份载荷**：切换期间 `<DATA>` 内同时存在当前载荷与 `.new`（落位后为 `.bak`），java / java11 的 fat jar 约 18 MB；`<DATA>` 落在小容量 tmpfs 上时准备载荷会以 `No space left on device` 失败（管理器报出原因后退出，不影响启动文件）。
+- **升级瞬间在途请求与终端会话中断**；控制端应把端点 34 的 `switching` 视为"已受理"，以轮询端点 33 的结果为准（`last` 变化；端点 33 的 `pid` 可用于确认进程已更换）。
+- **go 端 `/api/fileraw` 恒按"相对 FILE_ROOT"解释 `X-File-Path`**（既有行为；`py` / `js` / `java` / `java11` 另接受系统绝对路径与 `../` 根外访问，PHP 副本保留前导 `/` 拼接在 `FILE_ROOT` 下的既有解析）：`--file` 式上传到 `staging` 绝对路径在 go 端需换算为相对路径，数据目录不在 FILE_ROOT 之内时只能走 url 模式。
+- 控制端（kisama-panel）的升级入口改动登记在 panel 仓；`kisama-skill` 自 0.7.3 提供 `upgrade` / `upgrade-status` / `restart` 子命令。
+
+### 15.11 测试覆盖与文档
+
+- 跨端 e2e（同一驱动跑五端，另加 py / js 混淆体）：`tests/manager/e2e_manager.py`——alone 模式 409、数据目录口径（`KSTORE` 仅在 `.env` / `KSTORE=off`）、冷启动就绪、重启、强杀自愈、坏版本回滚、好版本切换、url 模式（302 跳转 + `env` 覆盖 + 文件头注入）、入参校验矩阵、管理器被杀后的孤儿清理、单实例、收尾无残留。
+- 单元测试：`tests/py/test_manager.py`、`tests/js/test_manager.js`（版本比较、数据目录与 TaskStore 对账、文件头与控制端格式互认、载荷准备、路径边界、门禁与错误体、原子写重试）；`go/manager/manager_test.go`（数据目录、版本比较、状态与暂存校验、url 模式，以及以测试二进制自扮子进程的完整状态机：冷启停、重启、崩溃退避、未就绪超时、切换成功、回滚、冷启动待处理切换、安装失败记录、遗留清理、单实例、看护循环异常兜底、原子写重试）。
+- 服务脚本：`go/kisama_service.sh` / `go/kisama_service.ps1` 已识别数据目录内的载荷副本进程（stop / status / remove）。
+- 验证范围（如实记录）：五端 e2e 与 py / js 单测在 Windows 实机完成；**Linux 实机**上 go 管理器单测全套 20 项通过（Alpine 3.20 / 6.18 内核），**py e2e 51/51、java11 e2e 48/48（OpenJDK 11.0.15，java11 jar 首次在目标 JDK 上运行）**（Ubuntu 20.04 / 6.8 内核 / 非 root 用户），**java e2e 48/48 两轮（OpenJDK 21.0.12.1 与 Temurin 17.0.21.1）、js e2e 51/51（Node 22.23.3）**（Debian 13 / 6.18 内核 / KVM），**js e2e 51/51（Node 26.13.0）**（Debian 13 容器 / 非 root 用户）；go 另做 linux（amd64 / arm64）与 darwin（arm64）交叉编译与 `go vet`。至此五端的类 Unix 运行时全部有 e2e 覆盖。
+- 仍待 Linux 实机验证（遗留，见 `UPDATE.MD` 0.7.3 条目）：`kisama_service.sh` 的 systemd / OpenRC / oneshot 回归；管理器自身作为容器 PID 1 的僵尸回收；各端管理器 RSS；Ctrl+C 行为。
+- 实测旁证：被杀掉的孤儿子进程由 PID 1 收养后，PID 1 若不 `wait()`（本次为 JupyterHub 的 python 进程）即永久停留在僵尸态——管理器已正确完成"识别并终止"，回收责任在 PID 1（15.10 关于 PID 1 的说明成立；跨端 e2e 驱动据此把僵尸态判为"已结束"）。
+- 文档：本节（契约权威）、`README.md` / `go/README.md` / `java/README.MD`（启动模式说明）、`docs/SECURITY-AUDIT.md`（安全定性与拍板）。
+
 ## 附录 A：FastAPI 自动帮助页面（py）
 
 本项目使用 FastAPI 框架，自动生成并托管 OpenAPI 3.0 文档。
@@ -2561,3 +2751,5 @@ MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，*
 | 十八、DoH · 18.1~18.5 | 3.5.1~3.5.5（尾号一一对应） |
 | 十九、kisama-hub 中继 · 19.1~19.10 | 12.1~12.10（尾号一一对应；19.2.1 → 12.2.1） |
 | 二十、本地端口反代 · 20.1~20.8 | 11.2.1~11.2.8（尾号一一对应） |
+
+> 2026-12-19 新增的「十五、动态升级与管理器模式」（0.7.3，端点 33~35）是重组后的新章节，没有旧编号对应；上表中的「十五」指重组前的旧章节号。

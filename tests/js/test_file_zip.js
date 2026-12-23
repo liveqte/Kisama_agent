@@ -12,15 +12,18 @@ const { FileManager, Config, ZipArchiver } = require(path.join(__dirname, '..', 
 // Python zipfile 生成: hello.txt="hello world" (deflate) + sub/nested.txt="nested content"
 const PYTHON_ZIP_B64 = 'UEsDBBQAAAAIABVdLV2FEUoNDQAAAAsAAAAJAAAAaGVsbG8udHh0y0jNyclXKM8vykkBAFBLAwQUAAAACAAVXS1dSyqQNBAAAAAOAAAADgAAAHN1Yi9uZXN0ZWQudHh0y0stLklNUUjOzytJzSsBAFBLAQIUABQAAAAIABVdLV2FEUoNDQAAAAsAAAAJAAAAAAAAAAAAAACAAQAAAABoZWxsby50eHRQSwECFAAUAAAACAAVXS1dSyqQNBAAAAAOAAAADgAAAAAAAAAAAAAAgAE0AAAAc3ViL25lc3RlZC50eHRQSwUGAAAAAAIAAgBzAAAAcAAAAAAA';
 
+let containerRoot = '';
 let tmpRoot = '';
 
 function setup() {
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kisama-zip-'));
+  containerRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kisama-zip-'));
+  tmpRoot = path.join(containerRoot, 'root');
+  fs.mkdirSync(tmpRoot);
   Config.FILE_ROOT = tmpRoot;
 }
 
 function teardown() {
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  fs.rmSync(containerRoot, { recursive: true, force: true });
 }
 
 function makeTree() {
@@ -133,6 +136,26 @@ async function testEntriesFilter() {
   console.log('✅ entries 过滤 (精确名/不带路径匹配)');
 }
 
+async function testOutsideRootZip() {
+  const r = await FileManager.zipItems('../outside.zip', ['src']);
+  assert.strictEqual(r.status, 'ok');
+  assert.strictEqual(r.entries, 2);
+  assert.strictEqual(r.path, path.join('..', 'outside.zip'));
+  assert.strictEqual(fs.existsSync(path.join(containerRoot, 'outside.zip')), true);
+
+  const u = await FileManager.unzipArchive('../outside.zip', '../dest');
+  assert.strictEqual(u.status, 'ok');
+  assert.strictEqual(u.extracted, 2);
+  assert.strictEqual(u.skipped, 0);
+  assert.strictEqual(u.path, path.join('..', 'outside.zip'));
+  assert.strictEqual(u.dest, path.join('..', 'dest'));
+  assert.strictEqual(
+    fs.readFileSync(path.join(containerRoot, 'dest', 'src', 'a.txt'), 'utf8'), 'AAA');
+  assert.strictEqual(
+    fs.readFileSync(path.join(containerRoot, 'dest', 'src', 'sub', 'b.txt'), 'utf8'), 'BBB');
+  console.log('✅ FILE_ROOT 仅作相对基准: ../ 可压缩/解压到根外目录');
+}
+
 async function testNotAZip() {
   fs.writeFileSync(path.join(tmpRoot, 'fake.zip'), Buffer.from('this is not a zip file at all.........'));
   await assert.rejects(
@@ -160,6 +183,7 @@ async function testCrc32() {
     await testZipSlip();
     await testNoOverwriteSkips();
     await testEntriesFilter();
+    await testOutsideRootZip();
     await testNotAZip();
     console.log('ALL FILE ZIP TESTS PASSED');
   } finally {

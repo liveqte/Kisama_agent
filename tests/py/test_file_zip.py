@@ -20,12 +20,14 @@ import agent  # noqa: E402
 class FileZipTest(unittest.TestCase):
 
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="kisama_zip_"))
+        self.container = Path(tempfile.mkdtemp(prefix="kisama_zip_"))
+        self.root = self.container / "root"
+        self.root.mkdir()
         self.fm = agent.FileManager(root=str(self.root), audit=False)
 
     def tearDown(self):
         import shutil
-        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.container, ignore_errors=True)
 
     # ---------- 工具 ----------
 
@@ -104,11 +106,25 @@ class FileZipTest(unittest.TestCase):
         with self.assertRaises(HTTPException):
             self.fm.zip_items("out.zip", [])
 
-    def test_zip_outside_root_denied(self):
-        """沙箱逃逸 → 403"""
-        with self.assertRaises(HTTPException) as ctx:
-            self.fm.zip_items("../out.zip", ["src"])
-        self.assertEqual(ctx.exception.status_code, 403)
+    def test_zip_outside_root_allowed(self):
+        """FILE_ROOT 仅作相对路径基准: ../ 可把压缩包写到根外并正常解压到根外"""
+        self._make_tree()
+        r = self.fm.zip_items("../out.zip", ["src"])
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["entries"], 2)
+        self.assertEqual(r["path"], str(Path("..") / "out.zip"))
+        self.assertTrue((self.container / "out.zip").exists())
+
+        u = self.fm.unzip_archive("../out.zip", "../dest")
+        self.assertEqual(u["status"], "ok")
+        self.assertEqual(u["extracted"], 2)
+        self.assertEqual(u["skipped"], 0)
+        self.assertEqual(u["path"], str(Path("..") / "out.zip"))
+        self.assertEqual(u["dest"], str(Path("..") / "dest"))
+        self.assertEqual(
+            (self.container / "dest" / "src" / "a.txt").read_text(encoding="utf-8"), "AAA")
+        self.assertEqual(
+            (self.container / "dest" / "src" / "sub" / "b.txt").read_text(encoding="utf-8"), "BBB")
 
     # ---------- unzip 解压 ----------
 

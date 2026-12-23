@@ -18,6 +18,460 @@ import threading
 from datetime import datetime, timezone
 from typing import Union,List, Dict, Any, Optional
 
+# ============================================================================
+# 🧭 管理器 · 管理器协议 v1 (0.7.3 起, docs/API.MD 十五)
+# ----------------------------------------------------------------------------
+# 单文件双模式: `python agent.py --alone` = 既有单进程启动 (本段只定义不执行);
+# 不带 --alone = 本进程作为管理器常驻, 只做三件事 —— 看护 agent 子进程 (崩溃退避
+# 重启)、健康门控的版本切换与回滚、停止时回收子进程。业务逻辑一律在子进程里,
+# 子进程怎么坏都连累不到管理器。
+# ⚠️ 约束: 本段只允许标准库, 必须位于一切第三方依赖导入之前; 位于 panel 文件头
+#    注入行之下 (文件头紧跟 shebang, 其环境变量赋值由本进程继承给子进程)。
+#    文件名 / 退出码 / 环境变量即协议, 对 go/js/java 同名实现对齐; 改动即协议变更。
+# ============================================================================
+import shutil
+import signal
+import subprocess
+
+_MGR_END = "python"          # 协议文件名的端后缀 (同机多端共存时互不冲突)
+_MGR_EXIT_RESTART = 80       # 子进程退出码: 请求重启
+_MGR_EXIT_SWITCH = 81        # 子进程退出码: 请求切换版本 (已写 .new 与 .switch)
+_MGR_READY_TIMEOUT = 120     # 秒: 拉起后多久没写 .ready 视为启动失败
+_MGR_STABLE_WINDOW = 30      # 秒: 切换后新版本需就绪并存活多久才算切换成功
+_MGR_STABLE_RESET = 60       # 秒: 子进程就绪并存活多久后清零崩溃计数
+_MGR_BACKOFF_MAX = 60        # 秒: 崩溃重启退避上限 (1s 起倍增)
+_MGR_STOP_GRACE = 10         # 秒: 停止时给子进程的退出宽限, 超时强杀
+
+
+def _mgr_log(msg):
+    """管理器日志: 恒输出到 stderr (先于 LOG_LEVEL 解析, 不受其控制)"""
+    print(f"[kisama-manager] {msg}", file=sys.stderr, flush=True)
+
+
+def _mgr_read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _mgr_replace(src, dst):
+    """rename 覆盖。Windows 上目标文件正被别的进程打开读取时 (panel 轮询状态, agent 就在读这些协议文件)
+    os.replace 报 PermissionError, 属瞬时冲突: 退避重试约 1s, 用尽仍失败才抛出"""
+    for attempt in range(13):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if attempt == 12:
+                raise
+            time.sleep(min(0.025 * (attempt + 1), 0.1))
+
+
+def _mgr_write_json(path, obj):
+    """协议文件原子写 (同目录临时文件 + os.replace), 0600"""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+    try:
+        _mgr_replace(tmp, path)
+    except OSError:
+        _mgr_remove(tmp)
+        raise
+
+
+def _mgr_read_json(path):
+    try:
+        return json.loads(_mgr_read_text(path) or "null")
+    except ValueError:
+        return None
+
+
+def _mgr_remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _mgr_dotenv_value(self_path, key):
+    """只读启动文件同目录 .env 的单个键 (解析口径同 _load_dotenv), 供管理器定位 KSTORE 目录"""
+    try:
+        with open(os.path.join(os.path.dirname(self_path), ".env"), "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].lstrip()
+                if "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                if k.strip() == key:
+                    v = v.strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                        v = v[1:-1]
+                    return v
+    except OSError:
+        pass
+    return ""
+
+
+def _mgr_data_dir(self_path):
+    """管理器数据目录 = KSTORE 文件所在目录 (口径同 TaskStore._resolve_config):
+    KSTORE 取真实环境变量 → 启动文件同目录 .env; off/0/none/false 或未设置时取 $HOME/.tmp"""
+    # 真实环境变量"存在"即以其为准 (哪怕为空, 此时不再读 .env) —— 与 _load_dotenv 的 setdefault 语义
+    # 及 TaskStore 的生效口径一致: 面板类环境常注入空值变量, 不能把它当成"未设置"去读 .env
+    raw = (os.environ["KSTORE"] if "KSTORE" in os.environ
+           else _mgr_dotenv_value(self_path, "KSTORE")).strip()
+    if raw and raw.lower() not in ("off", "0", "none", "false"):
+        return os.path.dirname(os.path.abspath(raw))
+    for d in (os.environ.get("USERPROFILE"), os.environ.get("HOME"), os.path.expanduser("~")):
+        if d and os.path.isdir(d):
+            return os.path.join(d, ".tmp")
+    return os.path.join(os.getcwd(), ".tmp")
+
+
+def _mgr_proc_start(pid):
+    """进程创建标识, 用于识别 pid 是否已被复用: Windows 取创建时间 (FILETIME), Linux 取
+    boot_id+启动滴答数, 其余类 Unix 取 ps 启动时刻; 取不到返回 0"""
+    pid = int(pid)
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return 0
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if k32.GetProcessTimes(h, *(ctypes.byref(t) for t in times)):
+                return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            return 0
+        finally:
+            k32.CloseHandle(h)
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            # comm 可能含空格与括号: 从最后一个 ")" 起按空白切分, 下标 19 即第 22 字段 starttime
+            fields = f.read().rpartition(b")")[2].split()
+        with open("/proc/sys/kernel/random/boot_id", "rb") as f:
+            boot = f.read().strip().decode("ascii", "replace")
+        return f"{boot}:{int(fields[19])}"
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                              capture_output=True, text=True, timeout=5).stdout.strip() or 0
+    except Exception:
+        return 0
+
+
+def _mgr_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        pass
+    try:
+        return subprocess.run(["ps", "-o", "args=", "-p", str(pid)],
+                              capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return ""
+
+
+def _mgr_kill(pid, sig):
+    """向进程发信号的唯一出口 (子进程自身的终止走 Popen 方法, 不经这里)。pid <= 1 一律拒绝:
+    POSIX kill(-1/0, sig) 是"发给本进程有权限发送的 (同组) 全部进程", 一个算错的 pid 就等于向整机发信号
+    (go 端在 2026-12 的远程实测中就因 child.pid 为 -1 踩过); pid 1 永远不是管理器该杀的对象"""
+    pid = int(pid)
+    if pid <= 1:
+        _mgr_log(f"拒绝向 pid {pid} 发送信号 {sig}")
+        return
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _mgr_same_process(pid, path_hint, start):
+    """pid 是否仍是登记时的那个进程 (防 pid 复用误杀/误判): 比对创建标识, 取不到时退回比对命令行"""
+    pid = int(pid)
+    if start:
+        current = _mgr_proc_start(pid)
+        return bool(current) and str(current) == str(start)
+    return os.path.basename(path_hint) in _mgr_cmdline(pid)
+
+
+def _mgr_pid_alive(pid):
+    if not pid or int(pid) <= 0:
+        return False
+    pid = int(pid)
+    if os.name == "nt":
+        # Windows 的 os.kill(pid, 0) 实为 TerminateProcess(pid, 0), 绝不能用来探测
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not h:
+            return False
+        try:
+            return k32.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0x102  # WAIT_TIMEOUT = 仍在运行
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _mgr_reap_all():
+    """类 Unix: 回收一切已退出的子进程 (含被托管到本进程的孤儿, 容器 PID 1 场景不积压僵尸)"""
+    reaped = {}
+    if os.name == "nt":
+        return reaped
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except OSError:
+            break
+        if pid == 0:
+            break
+        reaped[pid] = os.waitstatus_to_exitcode(status)
+    return reaped
+
+
+def _mgr_poll(child):
+    """子进程是否退出: 返回 None 表示仍在运行, 否则为退出码"""
+    if os.name == "nt":
+        return child.poll()
+    if child.returncode is None:
+        reaped = _mgr_reap_all()
+        if child.pid in reaped:
+            child.returncode = reaped[child.pid]
+    return child.returncode
+
+
+def _manager_main(user_args):
+    """管理器主循环; 返回进程退出码"""
+    self_path = os.path.abspath(__file__)
+    data = _mgr_data_dir(self_path)
+    base = os.path.join(data, f"kisama-agent-{_MGR_END}")
+    pidfile, ready, switch = base + ".pid", base + ".ready", base + ".switch"
+    last, new, bak = base + ".last", base + ".new", base + ".bak"
+    try:
+        os.makedirs(data, exist_ok=True)
+    except OSError as exc:
+        _mgr_log(f"数据目录不可用: {data} ({exc}); 请检查 KSTORE 路径, 或改用 --alone 启动")
+        return 2
+
+    # ---- 单实例 + 清理上一任管理器遗留的子进程 ----
+    my_start = _mgr_proc_start(os.getpid())
+    st = _mgr_read_json(pidfile) or {}
+    other = st.get("manager_pid")
+    if other and other != os.getpid() and _mgr_pid_alive(other) \
+            and _mgr_same_process(other, self_path, st.get("manager_start")):
+        _mgr_log(f"已有管理器在运行 (pid {other}), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录")
+        return 2
+    stale = st.get("agent_pid")
+    if stale and _mgr_pid_alive(stale):
+        if _mgr_same_process(stale, self_path, st.get("agent_start")):
+            _mgr_log(f"清理上一任管理器遗留的子进程 (pid {stale})")
+            _mgr_kill(stale, signal.SIGTERM)
+            for _ in range(20):
+                if not _mgr_pid_alive(stale):
+                    break
+                time.sleep(0.25)
+            if _mgr_pid_alive(stale):
+                _mgr_kill(stale, getattr(signal, "SIGKILL", signal.SIGTERM))
+        else:
+            _mgr_log(f"登记的子进程 pid {stale} 已被其他进程复用, 不做清理")
+
+    payload = self_path
+    cmd = [sys.executable, payload, "--alone", *user_args]
+    env = dict(os.environ)
+    env["KISAMA_HOME"] = os.path.dirname(self_path)   # 启动文件所在目录 (配置基准)
+    env["KISAMA_MANAGED"] = data                      # 协议目录: 子进程据此进入 managed 语义
+    state = {"fails": 0, "stopping": False, "switch_ok": False}
+    child = None
+
+    def on_signal(signum, _frame):
+        state["stopping"] = True
+
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, on_signal)
+            except (OSError, ValueError):
+                pass
+
+    def pause(seconds):
+        end = time.monotonic() + seconds
+        while not state["stopping"] and time.monotonic() < end:
+            time.sleep(0.25)
+
+    def kill_child():
+        nonlocal child
+        if child is None:
+            return
+        try:
+            if _mgr_poll(child) is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=_MGR_STOP_GRACE)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        except Exception:
+            pass
+
+    def install_new():
+        """现文件 → .bak, .new → 现文件 (原子); 失败返回原因"""
+        try:
+            shutil.copyfile(payload, bak + f".{os.getpid()}.tmp")
+            _mgr_replace(bak + f".{os.getpid()}.tmp", bak)
+            _mgr_replace(new, payload)
+            return None
+        except PermissionError:
+            return "新版本无法落位 (原文件被占用?)"
+        except OSError as exc:
+            return str(exc)
+
+    def rollback(reason):
+        try:
+            info = _mgr_read_json(switch) or {}
+            _mgr_write_json(last, {"result": "rolled_back", "from": info.get("from"),
+                                   "to": info.get("to"), "reason": reason, "at": int(time.time())})
+            if os.path.isfile(bak):
+                try:
+                    _mgr_replace(bak, payload)
+                except OSError as exc:
+                    _mgr_log(f"⚠️ 回滚失败, 无法还原上一版: {exc}")
+            _mgr_remove(switch)
+            _mgr_log(f"⏪ 切换到 {info.get('to')} 失败 ({reason}), 已回滚到 {info.get('from')}")
+        except Exception as exc:
+            _mgr_log(f"⚠️ 回滚过程出错: {exc}")
+
+    def run_child(gated):
+        """拉起并看护一次; 返回 (outcome, 退出码), outcome ∈ exit / not_ready / rollback / stop"""
+        nonlocal child
+        state["switch_ok"] = False
+        _mgr_remove(ready)
+        try:
+            child = subprocess.Popen(cmd, env=env)   # stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
+        except OSError as exc:
+            _mgr_log(f"无法拉起子进程: {exc}")
+            return "not_ready", None
+        _mgr_write_json(pidfile, {"manager_pid": os.getpid(), "manager_start": my_start,
+                                  "agent_pid": child.pid, "agent_start": _mgr_proc_start(child.pid)})
+        started = time.monotonic()
+        ready_at = None
+        while not state["stopping"]:
+            code = _mgr_poll(child)
+            if code is not None:
+                if ready_at is None:
+                    _mgr_log(f"子进程启动失败 (未就绪即退出, code={code})")
+                    return "not_ready", code
+                if gated and not state["switch_ok"]:
+                    return "rollback", code
+                return "exit", code
+            now = time.monotonic()
+            if ready_at is None:
+                if (_mgr_read_json(ready) or {}).get("pid") == child.pid:
+                    ready_at = now
+                elif now - started > _MGR_READY_TIMEOUT:
+                    _mgr_log(f"子进程 {int(now - started)}s 内未就绪, 终止后重试")
+                    kill_child()
+                    return "not_ready", None
+            else:
+                if gated and not state["switch_ok"] and now - ready_at >= _MGR_STABLE_WINDOW:
+                    state["switch_ok"] = True
+                    info = _mgr_read_json(switch) or {}
+                    _mgr_remove(switch)
+                    _mgr_write_json(last, {"result": "ok", "from": info.get("from"),
+                                           "to": info.get("to"), "at": int(time.time())})
+                    state["fails"] = 0
+                    _mgr_log(f"✅ 已切换到 {info.get('to')} (原 {info.get('from')})")
+                if now - ready_at >= _MGR_STABLE_RESET:
+                    state["fails"] = 0
+            time.sleep(0.25)
+        kill_child()
+        return "stop", None
+
+    def iteration():
+        """一轮看护: 落位 → 拉起 → 按结果处置; 返回 True 表示应当停止"""
+        gated = os.path.isfile(switch)
+        if gated:
+            # 切换窗口: 新版本落位后拉起, 由下方 run_child 做健康门控。暂存文件缺失同样按安装失败处理 ——
+            # 否则本轮会带着切换标记启动旧文件, 稳定后被误记成一次成功的切换
+            info = _mgr_read_json(switch) or {}
+            reason = None if os.path.isfile(new) else "暂存文件 .new 缺失"
+            if reason is None:
+                reason = install_new()
+            if reason:
+                _mgr_write_json(last, {"result": "failed", "from": info.get("from"),
+                                       "to": info.get("to"), "reason": reason, "at": int(time.time())})
+                _mgr_remove(switch)
+                _mgr_log(f"❌ 安装 {info.get('to')} 失败: {reason}")
+            else:
+                _mgr_log(f"⬆️ 安装新版本 {info.get('to')} (原 {info.get('from')} 已备份)")
+        gated = os.path.isfile(switch)   # 安装失败时标记已清除, 本轮按普通启动处理
+        outcome, code = run_child(gated)
+        if outcome == "stop":
+            return True
+        if gated and not state["switch_ok"]:
+            rollback(f"新版本未能在 {_MGR_READY_TIMEOUT}s 内稳定运行" if code is None else f"新版本启动后退出 (code={code})")
+            state["fails"] = 0
+            pause(1)
+            return False
+        if code == _MGR_EXIT_SWITCH:
+            return False                                 # 子进程已备好 .new: 下一轮安装并门控
+        if code == _MGR_EXIT_RESTART:
+            state["fails"] = 0
+            pause(0.3)
+            return False
+        state["fails"] += 1
+        delay = min(_MGR_BACKOFF_MAX, 2 ** min(state["fails"] - 1, 6))
+        _mgr_log(f"子进程已退出 (code={code}), {delay}s 后重启")
+        pause(delay)
+        return False
+
+    _mgr_log(f"管理模式启动: 子进程 = {payload}; 数据目录 = {data}; 单进程启动请加 --alone")
+    try:
+        while not state["stopping"]:
+            gated = os.path.isfile(switch)
+            try:
+                if iteration():
+                    break
+            except Exception as exc:
+                # 看护循环不能被单次异常打断 (否则子进程失去看护): 收回可能在跑的子进程; 切换窗口内出错一律
+                # 回滚, 保证在役的仍是经过验证的版本; 随后按崩溃退避重来
+                _mgr_log(f"管理器异常: {exc}")
+                kill_child()
+                if gated and not state["switch_ok"]:
+                    rollback(f"管理器异常: {exc}")
+                state["fails"] += 1
+                pause(min(_MGR_BACKOFF_MAX, 2 ** min(state["fails"] - 1, 6)))
+    except KeyboardInterrupt:
+        state["stopping"] = True
+        kill_child()
+    finally:
+        state["stopping"] = True
+        kill_child()
+        _mgr_remove(pidfile)
+        _mgr_log("管理器已停止")
+    return 0
+
+
+if __name__ == "__main__" and "--alone" not in sys.argv[1:]:
+    # 管理器模式: 到此为止, 不再向下加载 agent (第三方依赖 / 配置 / 路由一概不执行)
+    sys.exit(_manager_main([a for a in sys.argv[1:] if a != "--alone"]))
+
 # FastAPI 相关
 from fastapi import FastAPI, Request, Response, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -112,7 +566,7 @@ from collections import deque
 ## 路由生命周期
 from contextlib import asynccontextmanager
 ## 数据类型
-from pydantic import BaseModel, Field, RootModel, ConfigDict
+from pydantic import BaseModel, Field, RootModel, ConfigDict, ValidationError
 from fastapi import Body,Depends,Query
 ## AES有关库 (pycryptodome 优先, 缺失时回退 cryptography 的 AES-GCM 兼容垫片;
 ## 回退 def/class 均以下划线命名, 规范名经赋值绑定, 与 import 路径同名 —— 混淆器两条路径一致)
@@ -1008,7 +1462,7 @@ class Config:
     DOH_SERVERS = os.getenv("KISAMA_DOH_SERVERS", "").strip()
 
     # 代理版本信息
-    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.2-python")
+    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.3-python")
     
     # ================= 启动校验 =================
     
@@ -3085,24 +3539,14 @@ class FileManager:
                 Logger.debug(f"📝 [AUDIT] {json.dumps(entry, ensure_ascii=False)}")
     
     def _safe_path(self, user_path: str) -> Path:
-        """路径安全校验 + 标准化 (防路径遍历)"""
+        """路径解析与标准化（FILE_ROOT 仅作相对路径基准，允许 ../ 访问上级目录）"""
         user_path = (user_path or ".").strip()
         target = Path(user_path)
         
-        # 转为绝对路径
+        # 相对路径以 FILE_ROOT 为基准; 绝对路径沿用系统绝对路径语义
         if not target.is_absolute():
             target = self.root / target
-        target = target.resolve()
-        
-        # 安全检查: 必须在 root 内
-        try:
-            target.relative_to(self.root)
-        except ValueError:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Access denied: '{user_path}' outside root '{self.root}'"
-            )
-        return target
+        return target.resolve()
 
     def _validate_parent_directory(self, target: Path):
         """父链中间存在普通文件时显式映射 ENOTDIR (Windows 否则可能报 ENOENT)。"""
@@ -3176,7 +3620,7 @@ class FileManager:
             st = path.lstat() if path.is_symlink() else path.stat()
             return {
                 "name": path.name,
-                "path": str(path.relative_to(self.root)),
+                "path": self._display_path(path),
                 "type": "directory" if path.is_dir() else "symlink" if path.is_symlink() else "file",
                 "size": st.st_size,
                 "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(),
@@ -3314,7 +3758,7 @@ class FileManager:
         self._audit("cat", file_path, "ok", {"size": target.stat().st_size, "encoding": encoding})
         return {
             "status": "ok",
-            "path": str(target.relative_to(self.root)),
+            "path": self._display_path(target),
             "content": content,
             "encoding": encoding,
             "is_binary": is_binary,
@@ -3334,8 +3778,8 @@ class FileManager:
             if not filename:
                 raise HTTPException(400, "filename required for directory upload")
             target = target / filename
-        # 🔐 A-1: filename 可能携带 ../ 或绝对路径, 拼接后必须复查
-        # (Path / "/etc/x" 会直接取绝对路径; _safe_path 用 resolve()+relative_to, 可拦截)
+        # 🔐 A-1: filename 可能携带 ../ 或绝对路径, 拼接后统一以 FILE_ROOT 为基准解析
+        # (绝对路径保持绝对语义; Path / "/etc/x" 会直接得到 "/etc/x")
         target = self._safe_path(str(target))
         
         # 完整上传模式的大小检查
@@ -3383,7 +3827,7 @@ class FileManager:
                                 
                         self._audit("upload_chunked", str(target), "merged", 
                                    {"chunks": total_chunks, "size": target.stat().st_size})
-                        return {"status": "ok", "path": str(target.relative_to(self.root)), "chunked": True}
+                        return {"status": "ok", "path": self._display_path(target), "chunked": True}
                     finally:
                         # 确保合并完成后清理锁文件
                         if lock_file.exists():
@@ -3395,7 +3839,7 @@ class FileManager:
                 # 完整上传模式（同样走临时文件 + 原子替换，避免下载读句柄看到半截文件）
                 self._replace_file_atomic(target, lambda outf: outf.write(file_content))
                 self._audit("upload", str(target), "ok", {"size": len(file_content)})
-                return {"status": "ok", "path": str(target.relative_to(self.root))}
+                return {"status": "ok", "path": self._display_path(target)}
                 
         except Exception as e:
             raise FileOperationError(f"Upload failed: {e}", e) from e
@@ -3471,8 +3915,8 @@ class FileManager:
                 shutil.move(str(src_path), str(dst_path))
                 
                 results.append({
-                    "from": str(src_path.relative_to(self.root)),
-                    "to": str(dst_path.relative_to(self.root)),
+                    "from": self._display_path(src_path),
+                    "to": self._display_path(dst_path),
                     "status": "ok"
                 })
                 self._audit("move_batch", f"{src} -> {dst}", "ok")
@@ -3542,8 +3986,8 @@ class FileManager:
                     shutil.copytree(str(src_path), str(dst_path), symlinks=True)
                 
                 results.append({
-                    "from": str(src_path.relative_to(self.root)),
-                    "to": str(dst_path.relative_to(self.root)),
+                    "from": self._display_path(src_path),
+                    "to": self._display_path(dst_path),
                     "status": "ok"
                 })
                 self._audit("copy_batch", f"{src} -> {dst}", "ok")
@@ -3631,7 +4075,7 @@ class FileManager:
                 # 获取设置后的实际权限
                 new_mode = stat.filemode(target.stat().st_mode)
                 results.append({
-                    "path": str(target.relative_to(self.root)),
+                    "path": self._display_path(target),
                     "requested": mode_str,
                     "applied": new_mode,
                     "mode_octal": oct(stat.S_IMODE(target.stat().st_mode)),
@@ -3665,7 +4109,7 @@ class FileManager:
             self._validate_parent_directory(target)
             target.mkdir(parents=True)
             self._audit("mkdir", str(target), "ok")
-            return {"status": "ok", "path": str(target.relative_to(self.root))}
+            return {"status": "ok", "path": self._display_path(target)}
         except Exception as e:
             raise FileOperationError(f"Mkdir failed: {e}", e) from e
     
@@ -3678,10 +4122,11 @@ class FileManager:
     ZIP_MAX_LISTED_FILES = 500
     
     def _display_path(self, path: Path) -> str:
-        """沙箱内相对显示路径, 沙箱根显示为 '.'"""
-        rel = path.relative_to(self.root)
-        text = str(rel)
-        return text if text else "."
+        """以 FILE_ROOT 为基准的相对显示路径 (根外带 ../, 跨盘符回退绝对路径; 根显示为 '.')"""
+        try:
+            return os.path.relpath(str(path), str(self.root))
+        except ValueError:
+            return str(path)
     
     def zip_items(self, zip_path: str, items: List[str], flat: bool = False) -> dict:
         """
@@ -11849,7 +12294,7 @@ async def file_download(
             headers={
                 "x-encrypted": "true",
                 "x-file-size": str(size),
-                "x-original-path": str(file_path.relative_to(Path(Config.FILE_ROOT))),
+                "x-original-path": fm._display_path(file_path),
             },
         )
 
@@ -11860,7 +12305,7 @@ async def file_download(
         media_type=mime_type,
         headers={
             "x-file-size": str(size),
-            "x-original-path": str(file_path.relative_to(Path(Config.FILE_ROOT)))
+            "x-original-path": fm._display_path(file_path)
         }
     )
 
@@ -12574,6 +13019,278 @@ async def mcp_endpoint(request: Request):
         return _mcp_error(req_id, -32603, "Internal error", 200)
 
 
+# ============================================================================
+# 🔄 动态升级与重启 (0.7.3 起, docs/API.MD 十五) —— 管理器协议 · agent 侧
+# ----------------------------------------------------------------------------
+# 仅 KISAMA_MANAGED 存在 (由管理器拉起) 时可写协议文件; --alone 单进程模式下 GET
+# 如实返回 mode=alone, 两个 POST 一律 409 unsupported_mode。POST 仅接受控制端静态
+# 密钥签名 (tempkey / MCP 持有者一律 403) —— 升级即替换运行代码, 权限对齐 exec。
+# ----------------------------------------------------------------------------
+_MGR_HEADER_KEYS = ("ECDSA_PUBKEY", "ECIES_PUBKEY", "KMODE", "KPATH", "KNAME", "KNAME_KEY",
+                    "KHUB", "KHUB_PORTS", "KHUB_GROUP", "KSTORE_KEY", "KSTORE")   # 同 panel PERSIST_ENV_KEYS + 公钥键
+# 整行形态 (panel PY_ENV_LINE_RE 同款): 整行仅由注入赋值构成, agent 体内夹杂的同名键读写不会命中
+_MGR_PY_ENV_LINE_RE = re.compile(
+    r'^[\t ]*(?:_os\.environ\["(?:[^"\\]|\\.)*"\]\s*=\s*"(?:[^"\\]|\\.)*"\s*;?[\t ]*)+$')
+_MGR_PY_ENV_PAIR_RE = re.compile(r'_os\.environ\["((?:[^"\\]|\\.)*)"\]\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?')
+_MGR_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
+_MGR_MAX_PAYLOAD = 64 * 1024 * 1024   # python 载荷为单个脚本文本, 64 MiB 足够; 超出即拒
+
+
+class UpgradeRequest(BaseModel):
+    version: str = Field(..., description="目标版本号 (纯版本, 如 0.7.3)", examples=["0.7.3"])
+    sha256: str = Field(..., description="升级包原始字节的 SHA-256 (64 位十六进制)", examples=["<64hex>"])
+    path: Optional[str] = Field(None, description="path 模式: 已上传到数据目录内的文件绝对路径 (见 GET 的 staging)")
+    url: Optional[str] = Field(None, description="url 模式: 由 agent 自行下载的 http/https 地址")
+    env: Optional[Dict[str, str]] = Field(None, description="url 模式可选: 写入文件头的环境变量 (键限白名单), 覆盖从当前脚本继承的同名条目")
+    allow_downgrade: bool = Field(False, description="允许切换到低于当前版本 (缺省拒绝)")
+
+
+class _MgrUpgradeError(Exception):
+    def __init__(self, status_code: int, code: str, message: str):
+        super().__init__(message)
+        self.status_code, self.code, self.message = status_code, code, message
+
+
+def _mgr_dir():
+    """协议目录 (管理器注入的 KISAMA_MANAGED); 非管理器拉起时为空"""
+    return os.environ.get("KISAMA_MANAGED") or ""
+
+
+def _mgr_path(suffix):
+    return os.path.join(_mgr_dir(), f"kisama-agent-{_MGR_END}{suffix}")
+
+
+def _mgr_notify_ready():
+    """监听建立后调用: 写 .ready = {version, pid}, 管理器据此判定启动成功 / 切换成功"""
+    if _mgr_dir():
+        try:
+            _mgr_write_json(_mgr_path(".ready"), {"version": Config.AGENT_VERSION, "pid": os.getpid()})
+        except OSError:
+            pass
+
+
+def _mgr_request_exit(code):
+    """响应已发出 1.5s 后以约定退出码结束进程, 由管理器重启 (_MGR_EXIT_RESTART) 或切换版本 (_MGR_EXIT_SWITCH)"""
+    threading.Timer(1.5, os._exit, args=(code,)).start()
+
+
+def _mgr_static_key_required(request):
+    """升级/重启仅接受控制端静态密钥; DEBUG 模式不标 key_source, 视同静态 (与 exec 同级开放)"""
+    if getattr(request.state, "key_source", "static") == "temp":
+        return JSONResponse(status_code=403, content={
+            "status": "error", "code": "static_key_required",
+            "message": "升级/重启仅接受控制端静态密钥签名 (tempkey / MCP 无权调用)"})
+    return None
+
+
+def _mgr_unsupported():
+    return JSONResponse(status_code=409, content={
+        "status": "error", "code": "unsupported_mode",
+        "message": "当前为 --alone 单进程模式, 不支持在线升级/重启; 去掉 --alone 以管理器模式启动"})
+
+
+def _mgr_version_key(version):
+    """版本号 → 可比较键: 纯数字段按整数比较 (0.7.10 > 0.7.9), 端后缀 (-python) 不参与"""
+    return tuple((0, int(p), "") if p.isdigit() else (1, 0, p)
+                 for p in re.split(r"[-+]", str(version), maxsplit=1)[0].split("."))
+
+
+def _mgr_extract_env_header(text):
+    """提取 py 文件头部的环境变量注入行 (口径同 panel extractPersistEnvEntries: 整行形态 + 键限白名单, 首次出现优先)"""
+    entries = {}
+    for line in text.split("\n"):
+        if not _MGR_PY_ENV_LINE_RE.match(line):
+            continue
+        for m in _MGR_PY_ENV_PAIR_RE.finditer(line):
+            key = json.loads(f'"{m.group(1)}"')
+            if key in _MGR_HEADER_KEYS and key not in entries:
+                entries[key] = json.loads(f'"{m.group(2)}"')
+    return entries
+
+
+def _mgr_build_env_header(content, entries):
+    """与 panel buildPyEnvHeader 逐字一致: shebang 之后插入 `import os as _os` + 逐条 `_os.environ["K"] = "V";`"""
+    if not entries:
+        return content
+    block = "\n".join(["import os as _os"] +
+                      [f'_os.environ[{json.dumps(k)}] = {json.dumps(v)}' for k, v in entries.items()]) + "\n"
+    if content.startswith("#!"):
+        nl = content.find("\n")
+        return content + "\n" + block if nl == -1 else content[:nl + 1] + block + content[nl + 1:]
+    return block + content
+
+
+def _mgr_prepare_text(raw, overrides):
+    """python 载荷: 按 panel 同款格式补文件头。传入文件已含文件头则原样使用 (path 模式 panel 已注入);
+    否则 (url 模式的原始产物) 从当前脚本头部继承条目, 再叠加请求 env (panel 传当前公钥, 换钥后升级不丢)"""
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _MgrUpgradeError(422, "invalid_payload", "升级包不是 UTF-8 文本, 无法作为 python 载荷")
+    if _mgr_extract_env_header(content):
+        return raw
+    try:
+        with open(os.path.abspath(__file__), "r", encoding="utf-8", errors="replace") as f:
+            entries = _mgr_extract_env_header(f.read(16 * 1024))   # 文件头在顶部, 同 panel 只看前 16 KiB
+    except OSError:
+        entries = {}
+    entries.update(overrides or {})
+    return _mgr_build_env_header(content, entries).encode("utf-8")
+
+
+def _mgr_resolve_in_data(path):
+    """path 模式: 目标必须是协议目录内的普通文件 (realpath 防符号链接逃逸)"""
+    if not path or not os.path.isabs(path):
+        raise _MgrUpgradeError(422, "invalid_path", "path 必须是数据目录内文件的绝对路径")
+    data_real = os.path.normcase(os.path.realpath(_mgr_dir()))
+    real = os.path.normcase(os.path.realpath(path))
+    if real != data_real and not real.startswith(data_real.rstrip(os.sep) + os.sep):
+        raise _MgrUpgradeError(422, "invalid_path", f"path 必须位于数据目录内: {_mgr_dir()}")
+    if not os.path.isfile(real):
+        raise _MgrUpgradeError(422, "invalid_path", "path 不是普通文件")
+    return real
+
+
+def _mgr_read_capped(path):
+    if os.path.getsize(path) > _MGR_MAX_PAYLOAD:
+        raise _MgrUpgradeError(413, "too_large", "升级包超过大小上限")
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _mgr_write_new(raw):
+    """校验/注入完成的新版本 → .new (原子写), 调用方随后写 .switch 标记并退出交棒"""
+    tmp = _mgr_path(".new") + f".{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    try:
+        _mgr_replace(tmp, _mgr_path(".new"))
+    except OSError:
+        _mgr_remove(tmp)
+        raise
+
+
+async def _mgr_download(url):
+    """url 模式: 流式下载到内存并同步计算 sha256 (跟随跳转 ≤5 次, 总超时 600s, TLS 校验保持默认开启)"""
+    digest, chunks, size = hashlib.sha256(), [], 0
+    timeout = aiohttp.ClientTimeout(total=600, connect=15, sock_read=60)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, allow_redirects=True, max_redirects=5) as resp:
+                if resp.status != 200:
+                    raise _MgrUpgradeError(502, "download_failed", f"下载失败: HTTP {resp.status}")
+                declared = resp.headers.get("Content-Length", "")
+                if declared.isdigit() and int(declared) > _MGR_MAX_PAYLOAD:
+                    raise _MgrUpgradeError(413, "too_large", "升级包超过大小上限")
+                async for chunk in resp.content.iter_chunked(256 * 1024):
+                    size += len(chunk)
+                    if size > _MGR_MAX_PAYLOAD:
+                        raise _MgrUpgradeError(413, "too_large", "升级包超过大小上限")
+                    digest.update(chunk)
+                    chunks.append(chunk)
+    except _MgrUpgradeError:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+        raise _MgrUpgradeError(502, "download_failed", f"下载失败: {exc}")
+    return b"".join(chunks), digest.hexdigest()
+
+
+@app.get("/api/upgrade")
+async def get_upgrade_status(request: Request):
+    # 升级状态 (docs/API.MD 十五): mode / 当前版本 / 进行中的切换 / 最近一次结果 / 数据目录与暂存路径
+    data = _mgr_dir()
+    body = {"status": "ok", "mode": "managed" if data else "alone", "version": Config.AGENT_VERSION,
+            "pid": os.getpid() if data else None,      # 控制端据此确认"进程确实换过了" (restart 的可靠判据)
+            "pending": None, "last": None, "data_dir": None, "staging": None}
+    if data:
+        body.update(pending=_mgr_read_json(_mgr_path(".switch")), last=_mgr_read_json(_mgr_path(".last")),
+                    data_dir=data, staging=_mgr_path(".new"))
+    else:
+        body["message"] = "当前为 --alone 单进程模式, 不支持在线升级/重启"
+    return body
+
+
+@app.post("/api/upgrade")
+async def upgrade_agent(request: Request):
+    # 触发升级: 校验入参 → 取得升级包 (path 已上传 / url 下载) → 校验 sha256 → (py) 补文件头
+    # → 写 .new 与 .switch → 响应后退出交棒, 管理器负责落位、健康门控与失败回滚 (异步, 结果查 GET)
+    denied = _mgr_static_key_required(request)
+    if denied:
+        return denied
+    if not _mgr_dir():
+        return _mgr_unsupported()
+    current = Config.AGENT_VERSION
+    try:
+        # 手动解析而不把模型写成 pydantic 形参: 让门禁次序 (静态密钥 → 模式 → 入参) 与错误体形态
+        # {"status","code","message"} 同其余四端 —— 走形参的话缺字段/类型错误会由框架抢先返回 422 {"detail": [...]}
+        try:
+            raw_body = await request.json()
+        except ValueError:
+            raw_body = None
+        payload = UpgradeRequest(**raw_body) if isinstance(raw_body, dict) else None
+        if payload is None:
+            raise _MgrUpgradeError(422, "invalid_request", "请求体必须是 JSON 对象")
+        if not _MGR_VERSION_RE.match(payload.version):
+            raise _MgrUpgradeError(422, "invalid_version", "version 仅允许 [0-9A-Za-z._-], 1~32 位")
+        expected = (payload.sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise _MgrUpgradeError(422, "invalid_sha256", "sha256 必须是 64 位十六进制")
+        if bool(payload.path) == bool(payload.url):
+            raise _MgrUpgradeError(422, "invalid_request", "path 与 url 必须且只能提供一个")
+        overrides = payload.env or {}
+        bad_keys = [k for k in overrides if k not in _MGR_HEADER_KEYS]
+        if bad_keys:
+            raise _MgrUpgradeError(422, "invalid_env", f"env 仅允许以下键: {', '.join(_MGR_HEADER_KEYS)}")
+        if _mgr_version_key(payload.version) < _mgr_version_key(current) and not payload.allow_downgrade:
+            raise _MgrUpgradeError(422, "downgrade_not_allowed",
+                                   f"{payload.version} 低于当前 {current}; 确需降级请带 allow_downgrade=true")
+        if _mgr_version_key(payload.version) == _mgr_version_key(current):
+            return {"status": "ok", "mode": "managed", "result": "already_current", "version": current}
+        if payload.path:
+            src = await asyncio.to_thread(_mgr_resolve_in_data, payload.path)
+            raw = await asyncio.to_thread(_mgr_read_capped, src)
+            actual = hashlib.sha256(raw).hexdigest()
+        else:
+            try:
+                parts = urlsplit(payload.url)
+            except ValueError:
+                parts = None
+            if not parts or parts.scheme not in ("http", "https") or not parts.netloc:
+                raise _MgrUpgradeError(422, "invalid_url", "url 仅支持 http/https")
+            raw, actual = await _mgr_download(payload.url)
+        if not hmac.compare_digest(actual, expected):
+            raise _MgrUpgradeError(422, "sha256_mismatch", f"sha256 不符 (实际 {actual})")
+        raw = await asyncio.to_thread(_mgr_prepare_text, raw, overrides)
+        await asyncio.to_thread(_mgr_write_new, raw)
+        await asyncio.to_thread(_mgr_write_json, _mgr_path(".switch"),
+                                {"from": current, "to": payload.version, "at": int(time.time())})
+    except _MgrUpgradeError as exc:
+        return JSONResponse(status_code=exc.status_code,
+                            content={"status": "error", "code": exc.code, "message": exc.message})
+    except ValidationError as exc:
+        detail = "; ".join(f"{'.'.join(str(loc) for loc in err.get('loc', ()))}: {err.get('msg', '')}"
+                           for err in exc.errors())
+        return JSONResponse(status_code=422,
+                            content={"status": "error", "code": "invalid_request", "message": detail})
+    except OSError as exc:
+        return JSONResponse(status_code=500, content={"status": "error", "code": "stage_failed", "message": str(exc)})
+    _mgr_request_exit(_MGR_EXIT_SWITCH)
+    return {"status": "ok", "mode": "managed", "result": "switching", "from": current, "to": payload.version}
+
+
+@app.post("/api/restart")
+async def restart_agent(request: Request):
+    # 请求管理器重启本进程 (响应后退出交棒); 非管理器模式无法自重启
+    denied = _mgr_static_key_required(request)
+    if denied:
+        return denied
+    if not _mgr_dir():
+        return _mgr_unsupported()
+    _mgr_request_exit(_MGR_EXIT_RESTART)
+    return {"status": "ok", "mode": "managed", "result": "restarting"}
+
+
 @app.get("/health")
 async def health_check():
     """健康检查接口 - 可选认证"""
@@ -12654,6 +13371,18 @@ class NoSignalsUvicornServer(uvicorn.Server):
     def install_signal_handlers(self) -> None:
         pass
 
+    async def startup(self, *args, **kwargs) -> None:
+        # 监听建立即写 .ready (管理器据此判定启动成功, docs/API.MD 十五)。管理器模式下端口被占等
+        # 启动失败 (uvicorn 在本守护线程里 SystemExit, 只结束线程、主进程照旧挂着) 改为直接退出,
+        # 交由管理器退避重试; --alone 模式保持原行为不动。
+        try:
+            await super().startup(*args, **kwargs)
+        except SystemExit:
+            if _mgr_dir():
+                os._exit(1)
+            raise
+        _mgr_notify_ready()
+
 def _start_uvicorn_server(app_obj, host, port, log_level):
     """在子线程中运行的 Uvicorn 启动函数"""
     # 🔄 确保子线程拥有独立的 asyncio 事件循环
@@ -12712,6 +13441,9 @@ def main(blocking: bool = False):
 
 def cli():
     """专供本地直接执行，以及 pyproject.toml 注册的命令行工具入口"""
+    if "--alone" not in sys.argv[1:]:
+        # pypi 控制台入口: 模块已被整体导入, 此处才分流到管理器 (直接 python agent.py 在文件顶部已分流)
+        sys.exit(_manager_main([a for a in sys.argv[1:] if a != "--alone"]))
     main(blocking=True)
 
 if __name__ == "__main__":

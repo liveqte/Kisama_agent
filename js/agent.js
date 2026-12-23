@@ -18,6 +18,476 @@ function createStreamFilter(originalWrite) {
 }
 process.stdout.write = createStreamFilter(process.stdout.write);
 process.stderr.write = createStreamFilter(process.stderr.write);
+
+// ============================================================================
+// 🧭 管理器 · 管理器协议 v1 (0.7.3 起, docs/API.MD 十五)
+// ----------------------------------------------------------------------------
+// 单文件双模式: `node agent.js --alone` = 既有单进程启动 (管理器只定义不执行);
+// 不带 --alone = 本进程作为管理器常驻, 只做三件事 —— 看护 agent 子进程 (崩溃退避
+// 重启)、健康门控的版本切换与回滚、停止时回收子进程。业务逻辑一律在子进程里,
+// 子进程怎么坏都连累不到管理器。
+// ⚠️ 约束: 本对象只用 Node 内置模块, 必须位于一切第三方 require 之前, 且位于 panel
+//    文件头注入行之下 (文件头紧跟 shebang)。下方的 agent 代码整体包在
+//    __kisamaLoadAgent() 里, 管理器模式下根本不加载 —— 不能用顶层 return 提前结束
+//    模块 (混淆器按脚本语法解析, 顶层 return 非法)。文件名 / 退出码 / 环境变量即协议,
+//    与 py/go/java 同名实现对齐; 改动即协议变更。
+// ============================================================================
+const __kisamaMgrFs = require('fs');
+const __kisamaMgrPath = require('path');
+const __kisamaMgrOs = require('os');
+const __kisamaMgrChildProcess = require('child_process');
+
+const __kisamaMgr = {
+  END: 'node',                  // 协议文件名的端后缀 (同机多端共存时互不冲突)
+  EXIT_RESTART: 80,             // 子进程退出码: 请求重启
+  EXIT_SWITCH: 81,              // 子进程退出码: 请求切换版本 (已写 .new 与 .switch)
+  READY_TIMEOUT: 120,           // 秒: 拉起后多久没写 .ready 视为启动失败
+  STABLE_WINDOW: 30,            // 秒: 切换后新版本需就绪并存活多久才算切换成功
+  STABLE_RESET: 60,             // 秒: 子进程就绪并存活多久后清零崩溃计数
+  BACKOFF_MAX: 60,              // 秒: 崩溃重启退避上限 (1s 起倍增)
+  STOP_GRACE: 10,               // 秒: 停止时给子进程的退出宽限, 超时强杀
+  SHEBANG: '#!/usr/bin/env node',
+  MAX_PAYLOAD: 64 * 1024 * 1024,   // node 载荷为单个脚本文本, 64 MiB 足够; 超出即拒
+  VERSION_RE: /^[0-9A-Za-z._-]{1,32}$/,
+  // 同 panel PERSIST_ENV_KEYS + 公钥键: 文件头注入只认这些名字
+  HEADER_KEYS: ['ECDSA_PUBKEY', 'ECIES_PUBKEY', 'KMODE', 'KPATH', 'KNAME', 'KNAME_KEY',
+    'KHUB', 'KHUB_PORTS', 'KHUB_GROUP', 'KSTORE_KEY', 'KSTORE'],
+  // 整行形态 (panel JS_ENV_LINE_RE 同款): 整行仅由注入赋值构成, agent 体内夹杂的同名键读写不会命中
+  ENV_LINE_RE: /^[\t ]*(?:process\.env\["(?:[^"\\]|\\.)*"\]\s*=\s*"(?:[^"\\]|\\.)*"\s*;?[\t ]*)+$/,
+  ENV_PAIR_RE: /process\.env\["((?:[^"\\]|\\.)*)"\]\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?/g,
+
+  // ---------- 管理器通用小件 ----------
+  log(msg) { process.stderr.write(`[kisama-manager] ${msg}\n`); },   // 先于 LOG_LEVEL 解析, 恒输出
+  sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); },
+  readText(p) { try { return __kisamaMgrFs.readFileSync(p, 'utf8'); } catch (e) { return ''; } },
+  readJson(p) { try { return JSON.parse(this.readText(p) || 'null'); } catch (e) { return null; } },
+  sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
+  replace(src, dst) {
+    // rename 覆盖。Windows 上目标文件正被别的进程打开读取时 (panel 轮询状态, agent 就在读这些协议文件)
+    // rename 报 EPERM/EACCES/EBUSY, 属瞬时冲突: 退避重试约 1s, 用尽仍失败才抛出
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return __kisamaMgrFs.renameSync(src, dst);
+      } catch (e) {
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code) || attempt >= 12) throw e;
+        this.sleepSync(Math.min(25 * (attempt + 1), 100));
+      }
+    }
+  },
+  atomicWrite(p, data) {
+    // 原子写 (同目录临时文件 + rename 覆盖), 0600; 用尽重试仍失败则抛出
+    const tmp = `${p}.${process.pid}.tmp`;
+    __kisamaMgrFs.writeFileSync(tmp, data, { mode: 0o600 });
+    try {
+      this.replace(tmp, p);
+    } catch (e) {
+      this.remove(tmp);
+      throw e;
+    }
+  },
+  writeJson(p, obj) {
+    // 协议文件原子写; 写不进去只记日志不抛 (看护循环不因单个协议文件写失败中断)
+    try {
+      this.atomicWrite(p, JSON.stringify(obj));
+    } catch (e) {
+      this.log(`⚠️ 协议文件写入失败 ${__kisamaMgrPath.basename(p)}: ${e.message}`);
+    }
+  },
+  remove(p) { try { __kisamaMgrFs.unlinkSync(p); } catch (e) { /* 不存在或被占用 */ } },
+  exists(p) { return __kisamaMgrFs.existsSync(p); },
+  upgradeError(status, code, message) {
+    const err = new Error(message);
+    err.upgrade = true;
+    err.status = status;
+    err.code = code;
+    return err;
+  },
+
+  dotenvValue(key) {
+    // 只读启动文件同目录 .env 的单个键 (解析口径同 loadDotEnv), 供管理器定位 KSTORE 目录
+    let lines;
+    try {
+      lines = this.readText(__kisamaMgrPath.join(__kisamaMgrPath.dirname(__filename), '.env')).split(/\r?\n/);
+    } catch (e) { return ''; }
+    for (let line of lines) {
+      line = line.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (line.startsWith('export ')) line = line.slice(7).trimStart();
+      const eq = line.indexOf('=');
+      if (eq <= 0 || line.slice(0, eq).trim() !== key) continue;
+      let value = line.slice(eq + 1).trim();
+      if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+        value = value.slice(1, -1);
+      }
+      return value;
+    }
+    return '';
+  },
+
+  dataDir() {
+    // 管理器数据目录 = KSTORE 文件所在目录 (口径同 TaskStore.init / homeDir):
+    // KSTORE 取真实环境变量 → 启动文件同目录 .env。
+    // 真实环境变量"存在"即以其为准 (哪怕为空, 此时不再读 .env): 与 agent 的 .env 合并 (in 判断) 及
+    // TaskStore 的生效口径一致 —— 面板类环境常注入空值变量, 不能把它当成"未设置"去读 .env
+    return this.dataDirFor(process.env.KSTORE !== undefined ? process.env.KSTORE : this.dotenvValue('KSTORE'));
+  },
+
+  dataDirFor(raw) {
+    // 由 KSTORE 原始取值定数据目录: off/0/none/false 或未设置时取 $HOME/.tmp (HOME 不可用时降级 cwd)
+    raw = raw == null ? '' : String(raw).trim();   // 空值即"未设置", 不能让 String(undefined) 变成一个路径名
+    if (raw && !['off', '0', 'none', 'false'].includes(raw.toLowerCase())) {
+      return __kisamaMgrPath.dirname(__kisamaMgrPath.resolve(raw));
+    }
+    for (const d of [process.env.USERPROFILE, process.env.HOME]) {
+      if (d && this.exists(d)) return __kisamaMgrPath.join(d, '.tmp');
+    }
+    let home = '';
+    try { home = __kisamaMgrOs.homedir(); } catch (e) { home = ''; }
+    return __kisamaMgrPath.join(home || process.cwd(), '.tmp');
+  },
+
+  pidAlive(pid) {
+    if (!(pid > 1)) return false;      // 0 / 负数 / NaN 一律视为不存在: POSIX kill(-1 / 0, 0) 的对象是"全体进程"
+    try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+  },
+  // 向进程发信号的唯一出口 (子进程自身的终止走 ChildProcess.kill, 不经这里)。pid <= 1 一律拒绝:
+  // POSIX kill(-1, sig) 是"发给本进程有权限发送的全部进程", 一个算错的 pid 就等于向整机发信号
+  // (go 端在 2026-12 的远程实测中就因 child.pid 为 -1 踩过); pid 1 永远不是管理器该杀的对象
+  killPid(pid, sig) {
+    if (!(pid > 1)) { this.log(`拒绝向 pid ${pid} 发送信号 ${sig}`); return; }
+    try { process.kill(pid, sig); } catch (e) { /* 刚退出 / 无权限 */ }
+  },
+
+  cmdline(pid) {
+    if (process.platform !== 'win32') {
+      try {
+        return __kisamaMgrFs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+      } catch (e) { /* 无 procfs 时退回 ps */ }
+      try {
+        return __kisamaMgrChildProcess.execFileSync('ps', ['-o', 'args=', '-p', String(pid)],
+          { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+      } catch (e) { return ''; }
+    }
+    // Windows 无 procfs: CIM 查询命令行 (wmic 在新系统已移除); 只有确有残留 pid 存活时才走到这里
+    try {
+      return __kisamaMgrChildProcess.execFileSync('powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command',
+          `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+        { encoding: 'utf8', timeout: 20000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch (e) { return ''; }
+  },
+
+  sameProcess(pid, pathHint) {
+    // pid 是否仍是登记时的那个进程 (防 pid 复用误杀): 比对命令行是否含载荷/启动文件路径
+    const norm = (s) => (process.platform === 'win32' ? String(s).toLowerCase() : String(s));
+    return norm(this.cmdline(pid)).includes(norm(pathHint));
+  },
+
+  async stopChild(child) {
+    // TERM → 宽限 STOP_GRACE → KILL (Windows 上两者都是直接结束进程)
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    try { child.kill('SIGTERM'); } catch (e) { /* 已退出 */ }
+    const deadline = Date.now() + this.STOP_GRACE * 1000;
+    while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+      await this.sleep(100);
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
+    }
+  },
+
+  // ---------- 管理器主循环 ----------
+  async main(userArgs) {
+    const launch = __filename;                    // Node 对主模块做 realpath, 符号链接启动同样得到真实路径
+    const data = this.dataDir();
+    const base = __kisamaMgrPath.join(data, `kisama-agent-${this.END}`);
+    const F = { pid: `${base}.pid`, ready: `${base}.ready`, switch: `${base}.switch`, last: `${base}.last`, new: `${base}.new`, bak: `${base}.bak` };
+    try {
+      __kisamaMgrFs.mkdirSync(data, { recursive: true });
+    } catch (e) {
+      this.log(`数据目录不可用: ${data} (${e.message}); 请检查 KSTORE 路径, 或改用 --alone 启动`);
+      return 2;
+    }
+
+    // ---- 单实例 + 清理上一任管理器遗留的子进程 ----
+    const st = this.readJson(F.pid) || {};
+    if (st.manager_pid && st.manager_pid !== process.pid && this.pidAlive(st.manager_pid)
+        && this.sameProcess(st.manager_pid, launch)) {
+      this.log(`已有管理器在运行 (pid ${st.manager_pid}), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录`);
+      return 2;
+    }
+    if (st.agent_pid && this.pidAlive(st.agent_pid)) {
+      if (this.sameProcess(st.agent_pid, launch)) {
+        this.log(`清理上一任管理器遗留的子进程 (pid ${st.agent_pid})`);
+        this.killPid(st.agent_pid, 'SIGTERM');
+        for (let i = 0; i < 20 && this.pidAlive(st.agent_pid); i++) await this.sleep(250);
+        if (this.pidAlive(st.agent_pid)) this.killPid(st.agent_pid, 'SIGKILL');
+      } else {
+        this.log(`登记的子进程 pid ${st.agent_pid} 已被其他进程复用, 不做清理`);
+      }
+    }
+
+    // 载荷就是启动文件本身 (文本无写保护, 升级时原地覆盖); --inspect 类参数不下传, 避免调试端口冲突
+    const cmd = [process.execPath, ...process.execArgv.filter((a) => !a.startsWith('--inspect')),
+      launch, '--alone', ...userArgs];
+    const env = { ...process.env,
+      KISAMA_HOME: __kisamaMgrPath.dirname(launch),   // 启动文件所在目录 (配置基准)
+      KISAMA_MANAGED: data };                         // 协议目录: 子进程据此进入 managed 语义
+    const state = { fails: 0, stopping: false, switchOk: false };
+    let child = null;
+    const onStop = () => { state.stopping = true; };
+    for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+      try { process.on(sig, onStop); } catch (e) { /* 平台不支持该信号 */ }
+    }
+
+    const pause = async (seconds) => {
+      const end = Date.now() + seconds * 1000;
+      while (!state.stopping && Date.now() < end) await this.sleep(250);
+    };
+    const nowSec = () => Math.floor(Date.now() / 1000);
+
+    const installNew = async () => {
+      // 现文件 → .bak, .new → 现文件 (rename 原子落位); 返回失败原因或 null
+      try {
+        const bakTmp = `${F.bak}.${process.pid}.tmp`;
+        __kisamaMgrFs.copyFileSync(launch, bakTmp);
+        this.replace(bakTmp, F.bak);
+        for (let attempt = 0; attempt < 5; attempt++) {     // 载荷可能被实时防护多扣一会儿, 多给几轮
+          try {
+            this.replace(F.new, launch);
+            return null;
+          } catch (e) {
+            if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) return e.message;
+            await this.sleep(200 * (attempt + 1));
+          }
+        }
+        return '新版本无法落位 (原文件被占用?)';
+      } catch (e) {
+        return e.message;
+      }
+    };
+
+    const rollback = (reason) => {
+      // 回滚自身也不能抛: 它会在看护循环的异常兜底里被调用
+      try {
+        const info = this.readJson(F.switch) || {};
+        this.writeJson(F.last, { result: 'rolled_back', from: info.from || null, to: info.to || null, reason, at: nowSec() });
+        if (this.exists(F.bak)) {
+          try { this.replace(F.bak, launch); } catch (e) { this.log(`⚠️ 回滚失败, 无法还原上一版: ${e.message}`); }
+        }
+        this.remove(F.switch);
+        this.log(`⏪ 切换到 ${info.to} 失败 (${reason}), 已回滚到 ${info.from}`);
+      } catch (e) {
+        this.log(`⚠️ 回滚过程出错: ${e && e.message}`);
+      }
+    };
+
+    const runChild = async (gated) => {
+      // 拉起并看护一次; 返回 [outcome, 退出码], outcome ∈ exit / not_ready / rollback / stop
+      state.switchOk = false;
+      this.remove(F.ready);
+      let spawnError = null;
+      try {
+        child = __kisamaMgrChildProcess.spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env });   // stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
+        child.on('error', (e) => { spawnError = e; });   // 不挂监听的话 spawn 失败会以未处理 error 事件击穿管理器
+      } catch (e) {
+        this.log(`无法拉起子进程: ${e.message}`);
+        return ['not_ready', null];
+      }
+      this.writeJson(F.pid, { manager_pid: process.pid, agent_pid: child.pid });
+      const started = Date.now();
+      let readyAt = 0;
+      while (!state.stopping) {
+        if (spawnError) {
+          this.log(`无法拉起子进程: ${spawnError.message}`);
+          return ['not_ready', null];
+        }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          const code = child.exitCode === null ? 128 : child.exitCode;
+          if (!readyAt) {
+            this.log(`子进程启动失败 (未就绪即退出, code=${code})`);
+            return ['not_ready', code];
+          }
+          if (gated && !state.switchOk) return ['rollback', code];
+          return ['exit', code];
+        }
+        const now = Date.now();
+        if (!readyAt) {
+          if ((this.readJson(F.ready) || {}).pid === child.pid) {
+            readyAt = now;
+          } else if (now - started > this.READY_TIMEOUT * 1000) {
+            this.log(`子进程 ${Math.floor((now - started) / 1000)}s 内未就绪, 终止后重试`);
+            await this.stopChild(child);
+            return ['not_ready', null];
+          }
+        } else {
+          if (gated && !state.switchOk && now - readyAt >= this.STABLE_WINDOW * 1000) {
+            state.switchOk = true;
+            const info = this.readJson(F.switch) || {};
+            this.remove(F.switch);
+            this.writeJson(F.last, { result: 'ok', from: info.from || null, to: info.to || null, at: nowSec() });
+            state.fails = 0;
+            this.log(`✅ 已切换到 ${info.to} (原 ${info.from})`);
+          }
+          if (now - readyAt >= this.STABLE_RESET * 1000) state.fails = 0;
+        }
+        await this.sleep(250);
+      }
+      await this.stopChild(child);
+      return ['stop', null];
+    };
+
+    this.log(`管理模式启动: 子进程 = ${launch}; 数据目录 = ${data}; 单进程启动请加 --alone`);
+    let gated = false;
+    try {
+      while (!state.stopping) {
+        gated = this.exists(F.switch);
+        try {
+          if (gated) {
+            // 切换窗口: 新版本落位后拉起, 由 runChild 做健康门控。暂存文件缺失同样按安装失败处理 ——
+            // 否则本轮会带着切换标记启动旧文件, 稳定后被误记成一次成功的切换
+            const info = this.readJson(F.switch) || {};
+            const reason = this.exists(F.new) ? await installNew() : '暂存文件 .new 缺失';
+            if (reason) {
+              this.writeJson(F.last, { result: 'failed', from: info.from || null, to: info.to || null, reason, at: nowSec() });
+              this.remove(F.switch);
+              this.log(`❌ 安装 ${info.to} 失败: ${reason}`);
+            } else {
+              this.log(`⬆️ 安装新版本 ${info.to} (原 ${info.from} 已备份)`);
+            }
+            gated = this.exists(F.switch);   // 安装失败时标记已清除, 本轮按普通启动处理
+          }
+          const [outcome, code] = await runChild(gated);
+          if (outcome === 'stop') break;
+          if (gated && !state.switchOk) {
+            rollback(code === null
+              ? `新版本未能在 ${this.READY_TIMEOUT}s 内稳定运行`
+              : `新版本启动后退出 (code=${code})`);
+            state.fails = 0;
+            await pause(1);
+            continue;
+          }
+          if (code === this.EXIT_SWITCH) continue;            // 子进程已备好 .new: 下一轮安装并门控
+          if (code === this.EXIT_RESTART) {
+            state.fails = 0;
+            await pause(0.3);
+            continue;
+          }
+          state.fails += 1;
+          const delay = Math.min(this.BACKOFF_MAX, 2 ** Math.min(state.fails - 1, 6));
+          this.log(`子进程已退出 (code=${code}), ${delay}s 后重启`);
+          await pause(delay);
+        } catch (e) {
+          // 看护循环不能被单次异常打断 (否则子进程失去看护): 收回可能在跑的子进程; 切换窗口内出错一律
+          // 回滚, 保证在役的仍是经过验证的版本; 随后按崩溃退避重来
+          this.log(`管理器异常: ${e && e.message}`);
+          await this.stopChild(child);
+          if (gated && !state.switchOk) rollback(`管理器异常: ${e && e.message}`);
+          state.fails += 1;
+          await pause(Math.min(this.BACKOFF_MAX, 2 ** Math.min(state.fails - 1, 6)));
+        }
+      }
+    } finally {
+      state.stopping = true;
+      await this.stopChild(child);
+      this.remove(F.pid);
+      this.log('管理器已停止');
+    }
+    return 0;
+  },
+
+  // ---------- agent 侧 (子进程; 仅 KISAMA_MANAGED 存在时生效) ----------
+  dir() { return process.env.KISAMA_MANAGED || ''; },        // 协议目录; 非管理器拉起时为空
+  path(suffix) { return __kisamaMgrPath.join(this.dir(), `kisama-agent-${this.END}${suffix}`); },
+
+  notifyReady(version) {
+    // 监听建立后调用: 写 .ready = {version, pid}, 管理器据此判定启动成功 / 切换成功
+    if (!this.dir()) return;
+    try { this.writeJson(this.path('.ready'), { version, pid: process.pid }); } catch (e) { /* 写失败不影响服务 */ }
+  },
+
+  requestExit(code) {
+    // 响应已发出 1.5s 后以约定退出码结束进程, 由管理器重启 (EXIT_RESTART) 或切换版本 (EXIT_SWITCH)
+    setTimeout(() => process.exit(code), 1500);
+  },
+
+  staticKeyRequired(req, res) {
+    // 升级/重启仅接受控制端静态密钥; DEBUG 模式不标 key_source, 视同静态 (与 exec 同级开放)
+    if (req.key_source === 'temp') {
+      res.status(403).json({ status: 'error', code: 'static_key_required',
+        message: '升级/重启仅接受控制端静态密钥签名 (tempkey / MCP 无权调用)' });
+      return true;
+    }
+    return false;
+  },
+
+  unsupported(res) {
+    res.status(409).json({ status: 'error', code: 'unsupported_mode',
+      message: '当前为 --alone 单进程模式, 不支持在线升级/重启; 去掉 --alone 以管理器模式启动' });
+  },
+
+  versionKey(version) {
+    // 版本号 → 可比较键: 纯数字段按整数比较 (0.7.10 > 0.7.9), 端后缀 (-js) 不参与
+    return String(version).split(/[-+]/)[0].split('.')
+      .map((p) => (/^\d+$/.test(p) ? [0, Number(p), ''] : [1, 0, p]));
+  },
+  compareVersions(a, b) {
+    const ka = this.versionKey(a);
+    const kb = this.versionKey(b);
+    for (let i = 0; i < Math.max(ka.length, kb.length); i++) {
+      const x = ka[i] || [0, 0, ''];
+      const y = kb[i] || [0, 0, ''];
+      for (let j = 0; j < 3; j++) {
+        if (x[j] !== y[j]) return x[j] < y[j] ? -1 : 1;
+      }
+    }
+    return 0;
+  },
+
+  extractEnvHeader(text) {
+    // 提取 js 文件头部的环境变量注入行 (口径同 panel extractPersistEnvEntries: 整行形态 + 键限白名单, 首次出现优先)
+    const entries = new Map();
+    for (const line of String(text).split('\n')) {
+      if (!this.ENV_LINE_RE.test(line)) continue;
+      for (const m of line.matchAll(this.ENV_PAIR_RE)) {
+        const key = JSON.parse(`"${m[1]}"`);
+        if (this.HEADER_KEYS.includes(key) && !entries.has(key)) entries.set(key, JSON.parse(`"${m[2]}"`));
+      }
+    }
+    return entries;
+  },
+
+  buildEnvHeader(content, entries) {
+    // 与 panel buildJsEnvHeader 逐字一致: shebang 之后一行 `process.env["K"]="V";` 串接
+    if (!entries.size) return content;
+    let body = content.replace(new RegExp(`^${this.SHEBANG}[^\\S\\n]*\\n?`), '');
+    body = body.replace(new RegExp(`\\n${this.SHEBANG}`, 'g'), '\n');
+    body = body.replace(new RegExp(`\\};\\s*${this.SHEBANG}`, 'g'), '};');
+    body = body.replace(/^\n+/, '');
+    const block = [...entries].map(([k, v]) => `process.env[${JSON.stringify(k)}]=${JSON.stringify(v)};`).join('') + '\n';
+    return this.SHEBANG + '\n' + block + body;
+  },
+
+  prepareText(raw, overrides) {
+    // node 载荷: 按 panel 同款格式补文件头。传入文件已含文件头则原样使用 (path 模式 panel 已注入);
+    // 否则 (url 模式的原始产物) 从当前脚本头部继承条目, 再叠加请求 env (panel 传当前公钥, 换钥后升级不丢)
+    let content;
+    try {
+      content = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    } catch (e) {
+      throw this.upgradeError(422, 'invalid_payload', '升级包不是 UTF-8 文本, 无法作为 node 载荷');
+    }
+    if (this.extractEnvHeader(content).size) return raw;
+    const entries = this.extractEnvHeader(this.readText(__filename).slice(0, 16 * 1024));   // 文件头在顶部, 同 panel 只看前 16 KiB
+    for (const [k, v] of Object.entries(overrides || {})) entries.set(k, String(v));
+    return Buffer.from(this.buildEnvHeader(content, entries), 'utf8');
+  },
+};
+
+// ==================== 入口分流 (单文件双模式, docs/API.MD 十五) ====================
+// 直接执行且不带 --alone → 管理器模式: 上面的 agent 代码完全不加载 (不 require 第三方依赖);
+// 其余情况 (--alone / 被 require 引入 / ts-node) → 加载 agent。分流在文件末尾执行。
+function __kisamaLoadAgent() {
 // ============================================================================
 // 📦 依赖导入
 // ============================================================================
@@ -1106,7 +1576,7 @@ class Config {
   static DNS_MODE = (process.env.KISAMA_DNS || 'off').trim().toLowerCase();
   static DOH_SERVERS = (process.env.KISAMA_DOH_SERVERS || '').trim();
   static DOH_SERVERS_DEFAULT = ['https://223.5.5.5/resolve', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/resolve'];
-  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.2-js';
+  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.3-js';
   static SESSION_KEY = crypto.randomBytes(32).toString('base64');
   // static SESSION_KEY =""
   static NOISE_KEYS_INTERNAL = NoiseKeyGenerator.generatePair();
@@ -2859,13 +3329,14 @@ class CommandExecutor {
 }
 
 // ============================================================================
-// 🔐 A-1 路径边界校验 (唯一权威实现): 基于 realpath 判断目标是否位于 FILE_ROOT 之内。
-// 防御: 兄弟目录逃逸(../sibling)、绝对路径/盘符、FileRoot 降级为相对路径、symlink 逃逸。
-// 对尚不存在的目标 (上传/新建), 校验其最深已存在祖先的 realpath, 剩余段为纯名称拼接。
+// 路径归属校验: 判断 p 是否位于 base 目录之内 (基于 realpath)。
+// 唯一消费场景: 解压时校验条目规范化后的目标路径不逃出目标目录 dest (防 zip-slip)。
+// 对尚不存在的目标 (解压写出路径), 校验其最深已存在祖先的 realpath, 剩余段为纯名称拼接。
+// FILE_ROOT 仅作相对路径基准, 不再作为绝对路径访问沙箱。
 // ============================================================================
-function isPathInsideFileRoot(p) {
+function isPathInsideDirectory(p, base) {
   try {
-    const rootReal = fs.realpathSync.native(path.resolve(Config.FILE_ROOT));
+    const baseReal = fs.realpathSync.native(path.resolve(base));
     const abs = path.resolve(p);
     let probe = abs;
     while (true) {
@@ -2880,10 +3351,10 @@ function isPathInsideFileRoot(p) {
       }
     }
     const realProbe = fs.realpathSync.native(probe);
-    const relReal = path.relative(rootReal, realProbe);
-    if (relReal.startsWith('..') || path.isAbsolute(relReal)) return false;
+    const relProbe = path.relative(baseReal, realProbe);
+    if (relProbe === '..' || relProbe.startsWith(`..${path.sep}`) || path.isAbsolute(relProbe)) return false;
     const remainder = path.relative(probe, abs);
-    if (remainder && (remainder.startsWith('..') || path.isAbsolute(remainder))) return false;
+    if (remainder && (remainder === '..' || remainder.startsWith(`..${path.sep}`) || path.isAbsolute(remainder))) return false;
     return true;
   } catch (e) {
     return false;
@@ -3154,10 +3625,6 @@ class FileManager {
   static async listFiles(dirPath, recursive = false) {
     const fullPath = path.resolve(Config.FILE_ROOT, dirPath || '.');
 
-    if (!isPathInsideFileRoot(fullPath)) {
-      throw new Error('Access denied: path outside root');
-    }
-
     if (!fs.existsSync(fullPath)) {
       throw new Error('Path not found');
     }
@@ -3202,10 +3669,6 @@ class FileManager {
 
     for (const filePath of paths) {
       const fullPath = path.resolve(Config.FILE_ROOT, filePath);
-
-      if (!isPathInsideFileRoot(fullPath)) {
-        continue;
-      }
 
       try {
         const stats = fs.statSync(fullPath);
@@ -3284,10 +3747,6 @@ class FileManager {
 
     for (const [filePath, modeStr] of Object.entries(permissions)) {
       const fullPath = path.resolve(Config.FILE_ROOT, filePath);
-      if (!isPathInsideFileRoot(fullPath)) {
-        results.push({ path: filePath, requested: String(modeStr), applied: '', mode_octal: '', status: 'access_denied' });
-        continue;
-      }
 
       try {
         const mode = this._parseMode(modeStr);
@@ -3332,10 +3791,6 @@ class FileManager {
   static async readFile(filePath) {
     const fullPath = path.resolve(Config.FILE_ROOT, filePath);
 
-    if (!isPathInsideFileRoot(fullPath)) {
-      throw new Error('Access denied: path outside root');
-    }
-
     const stats = fs.statSync(fullPath);
     if (stats.size > 1024 * 1024) { // 1MB
       throw new Error('File too large');
@@ -3368,10 +3823,6 @@ class FileManager {
 
     if (filename) {
       targetPath = path.join(fullPath, filename);
-    }
-
-    if (!isPathInsideFileRoot(targetPath)) {
-      throw new Error('Access denied: path outside root');
     }
 
     if (!fs.existsSync(path.dirname(targetPath))) {
@@ -3444,10 +3895,6 @@ class FileManager {
 
     if (filename) {
       targetPath = path.join(fullPath, filename);
-    }
-
-    if (!isPathInsideFileRoot(targetPath)) {
-      throw new Error('Access denied: path outside root');
     }
 
     if (!fs.existsSync(path.dirname(targetPath))) {
@@ -3526,10 +3973,6 @@ class FileManager {
   static async downloadFile(filePath) {
     const fullPath = path.resolve(Config.FILE_ROOT, filePath);
 
-    if (!isPathInsideFileRoot(fullPath)) {
-      throw new Error('Access denied: path outside root');
-    }
-
     if (!fs.existsSync(fullPath)) {
       throw new Error('File not found');
     }
@@ -3551,11 +3994,6 @@ class FileManager {
 
     for (const filePath of paths) {
       const fullPath = path.resolve(Config.FILE_ROOT, filePath);
-
-      if (!isPathInsideFileRoot(fullPath)) {
-        results.push({ path: filePath, status: 'access_denied' });
-        continue;
-      }
 
       try {
         if (fs.existsSync(fullPath)) {
@@ -3583,11 +4021,6 @@ class FileManager {
     for (const [src, dest] of Object.entries(moveMap || {})) {
       const srcPath = path.resolve(Config.FILE_ROOT, src);
       const destPath = path.resolve(Config.FILE_ROOT, dest);
-
-      if (!isPathInsideFileRoot(srcPath) || !isPathInsideFileRoot(destPath)) {
-        results.push({ from: src, to: dest, status: 'denied', error: 'path outside file root', message: 'path outside file root' });
-        continue;
-      }
 
       try {
         fs.lstatSync(srcPath);
@@ -3624,11 +4057,6 @@ class FileManager {
     for (const [src, dest] of Object.entries(copyMap || {})) {
       const srcPath = path.resolve(Config.FILE_ROOT, src);
       const destPath = path.resolve(Config.FILE_ROOT, dest);
-
-      if (!isPathInsideFileRoot(srcPath) || !isPathInsideFileRoot(destPath)) {
-        results.push({ from: src, to: dest, status: 'denied', error: 'path outside file root', message: 'path outside file root' });
-        continue;
-      }
 
       try {
         fs.lstatSync(srcPath);
@@ -3689,10 +4117,6 @@ class FileManager {
   static async createDirectory(dirPath) {
     const fullPath = path.resolve(Config.FILE_ROOT, dirPath);
 
-    if (!isPathInsideFileRoot(fullPath)) {
-      throw new Error('Access denied: path outside root');
-    }
-
     fs.mkdirSync(fullPath, { recursive: true });
 
     return {
@@ -3708,16 +4132,13 @@ class FileManager {
   }
 
   // 将文件/目录(递归)打包为 zip (等价 zip -r, 已存在时覆盖重建)
-  // flat=true 时目录内容不带顶层目录名前缀; 缺项/越界逐项记录, 真实 I/O 失败整体抛出, 禁止吞错回成功。
+  // flat=true 时目录内容不带顶层目录名前缀; 缺项/不支持的条目逐项记录, 真实 I/O 失败整体抛出, 禁止吞错回成功。
   static async zipItems(zipPath, items, flat = false) {
     if (!zipPath) throw new FileRequestError('path required', 400);
     if (!Array.isArray(items) || items.length === 0) {
       throw new FileRequestError('items required (non-empty array)', 400);
     }
     const fullPath = path.resolve(Config.FILE_ROOT, zipPath);
-    if (!isPathInsideFileRoot(fullPath)) {
-      throw new FileRequestError('Access denied: path outside root', 403);
-    }
     let targetStat;
     try {
       targetStat = fs.statSync(fullPath);
@@ -3754,10 +4175,6 @@ class FileManager {
           continue;
         }
         const itemPath = path.resolve(Config.FILE_ROOT, item || '');
-        if (!isPathInsideFileRoot(itemPath)) {
-          failItem(item, new Error('path outside file root'));
-          continue;
-        }
         let stats;
         try {
           stats = fs.statSync(itemPath);
@@ -3807,10 +4224,6 @@ class FileManager {
               }
               if (st.isSymbolicLink()) {
                 itemError = itemError || new Error(`symbolic link not supported: ${rel}`);
-                continue;
-              }
-              if (!isPathInsideFileRoot(child)) {
-                itemError = itemError || new Error('path outside file root');
                 continue;
               }
               if (st.isDirectory()) {
@@ -3872,9 +4285,6 @@ class FileManager {
   static async unzipArchive(zipPath, destPath, overwrite = true, entriesFilter = null) {
     if (!zipPath) throw new FileRequestError('path required', 400);
     const fullPath = path.resolve(Config.FILE_ROOT, zipPath);
-    if (!isPathInsideFileRoot(fullPath)) {
-      throw new FileRequestError('Access denied: path outside root', 403);
-    }
     let zipStat;
     try {
       zipStat = fs.statSync(fullPath);
@@ -3889,9 +4299,6 @@ class FileManager {
     let dest;
     if (destPath) {
       dest = path.resolve(Config.FILE_ROOT, destPath);
-      if (!isPathInsideFileRoot(dest)) {
-        throw new FileRequestError('Access denied: path outside root', 403);
-      }
       let destStat;
       try {
         destStat = fs.statSync(dest);
@@ -3946,7 +4353,7 @@ class FileManager {
         skipped++;
         continue;
       }
-      if (!isPathInsideFileRoot(out)) {
+      if (!isPathInsideDirectory(out, dest)) {
         skipped++;
         continue;
       }
@@ -10999,6 +11406,80 @@ class TerminalSessionHandler {
         }
     }
 }
+
+// ============================================================================
+// 🔄 动态升级 (0.7.3 起, docs/API.MD 十五) —— 取得升级包的三个原语
+// ----------------------------------------------------------------------------
+// 校验与交棒逻辑在路由里 (/api/upgrade); 这里只负责: 数据目录内的路径解析、url 模式
+// 下载、.new 原子落盘。错误统一为 __kisamaMgr.upgradeError(status, code, message)。
+// ============================================================================
+function resolveUpgradePath(p) {
+  // path 模式: 目标必须是协议目录内的普通文件 (realpath 防符号链接逃逸)
+  if (typeof p !== 'string' || !__kisamaMgrPath.isAbsolute(p)) {
+    throw __kisamaMgr.upgradeError(422, 'invalid_path', 'path 必须是数据目录内文件的绝对路径');
+  }
+  const dataReal = __kisamaMgrFs.realpathSync(__kisamaMgr.dir());
+  let real;
+  try { real = __kisamaMgrFs.realpathSync(p); } catch (e) {
+    throw __kisamaMgr.upgradeError(422, 'invalid_path', 'path 不存在');
+  }
+  const rel = __kisamaMgrPath.relative(dataReal, real);
+  if (rel.startsWith('..') || __kisamaMgrPath.isAbsolute(rel)) {
+    throw __kisamaMgr.upgradeError(422, 'invalid_path', `path 必须位于数据目录内: ${__kisamaMgr.dir()}`);
+  }
+  let stat;
+  try { stat = __kisamaMgrFs.statSync(real); } catch (e) { stat = null; }
+  if (!stat || !stat.isFile()) throw __kisamaMgr.upgradeError(422, 'invalid_path', 'path 不是普通文件');
+  return real;
+}
+
+async function downloadUpgrade(url) {
+  // url 模式: 手动跟随跳转 ≤5 次 (GitHub raw 会 302 到对象存储), 每跳缓冲并受 MAX_PAYLOAD
+  // 约束 (httpRequestRaw 超限即中断); TLS 校验保持 https 模块默认开启。返回 { buffer, sha256 }
+  let current = url;
+  for (let hop = 0; hop <= 5; hop++) {
+    let r;
+    try {
+      r = await httpRequestRaw('GET', current, {}, null, 60000, __kisamaMgr.MAX_PAYLOAD, {
+        totalTimeoutMs: 600000,
+        tooLargeError: __kisamaMgr.upgradeError(413, 'too_large', '升级包超过大小上限'),
+        timeoutError: __kisamaMgr.upgradeError(502, 'download_failed', '下载超时'),
+      });
+    } catch (e) {
+      throw (e && e.upgrade) ? e : __kisamaMgr.upgradeError(502, 'download_failed', `下载失败: ${e && e.message}`);
+    }
+    if (r.status >= 300 && r.status < 400 && r.headers.location) {
+      const next = new URL(r.headers.location, current).href;
+      if (!/^https?:$/.test(new URL(next).protocol)) {
+        throw __kisamaMgr.upgradeError(502, 'download_failed', '跳转到了非 http/https 地址');
+      }
+      current = next;
+      continue;
+    }
+    if (r.status !== 200) {
+      throw __kisamaMgr.upgradeError(502, 'download_failed', `下载失败: HTTP ${r.status}`);
+    }
+    return { buffer: r.body, sha256: crypto.createHash('sha256').update(r.body).digest('hex') };
+  }
+  throw __kisamaMgr.upgradeError(502, 'download_failed', '跳转次数超过 5 次');
+}
+
+function isJsonObjectBody(raw) {
+  // 请求体是否为 JSON 对象 (畸形 JSON / 数组 / 标量一律 false): express.text 把请求体读成字符串,
+  // 未经解析器处理时为 {}, urlencoded 表单为普通对象
+  try {
+    const v = typeof raw === 'string' || Buffer.isBuffer(raw) ? JSON.parse(String(raw)) : raw;
+    return v !== null && typeof v === 'object' && !Array.isArray(v);
+  } catch (ignored) {
+    return false;
+  }
+}
+
+function writeUpgradeNew(raw) {
+  // 校验/注入完成的新版本 → .new (同目录临时文件 + rename 覆盖, 遇瞬时占用自动重试), 调用方随后写 .switch 标记并退出交棒
+  __kisamaMgr.atomicWrite(__kisamaMgr.path('.new'), raw);
+}
+
 /**
  * 启动主服务
  * @param {Object} [options] - 可选的配置参数对象
@@ -11662,6 +12143,91 @@ async function main(options = {}) {
     } catch (e) {
       res.status(500).json({ status: 'error', message: e.message });
     }
+  });
+
+  // 🔄 动态升级与重启 (0.7.3 起, docs/API.MD 十五) —— 管理器协议 · agent 侧。
+  // 仅 KISAMA_MANAGED 存在 (管理器拉起) 时可写协议文件; --alone 下 GET 如实返回 mode=alone,
+  // 两个 POST 一律 409。POST 仅接受控制端静态密钥签名 (tempkey / MCP 持有者一律 403)
+  // —— 升级即替换运行代码, 权限对齐 exec。
+  app.get('/api/upgrade', (req, res) => {
+    // 升级状态: mode / 当前版本 / 进行中的切换 / 最近一次结果 / 数据目录与暂存路径
+    const data = __kisamaMgr.dir();
+    const body = { status: 'ok', mode: data ? 'managed' : 'alone', version: Config.AGENT_VERSION,
+      pid: data ? process.pid : null,     // 控制端据此确认"进程确实换过了" (restart 的可靠判据)
+      pending: null, last: null, data_dir: null, staging: null };
+    if (data) {
+      Object.assign(body, { pending: __kisamaMgr.readJson(__kisamaMgr.path('.switch')),
+        last: __kisamaMgr.readJson(__kisamaMgr.path('.last')), data_dir: data, staging: __kisamaMgr.path('.new') });
+    } else {
+      body.message = '当前为 --alone 单进程模式, 不支持在线升级/重启';
+    }
+    res.json(body);
+  });
+
+  app.post('/api/restart', (req, res) => {
+    // 请求管理器重启本进程 (响应后退出交棒); 非管理器模式无法自重启
+    if (__kisamaMgr.staticKeyRequired(req, res)) return;
+    if (!__kisamaMgr.dir()) return __kisamaMgr.unsupported(res);
+    __kisamaMgr.requestExit(__kisamaMgr.EXIT_RESTART);
+    res.json({ status: 'ok', mode: 'managed', result: 'restarting' });
+  });
+
+  app.post('/api/upgrade', async (req, res) => {
+    // 触发升级: 校验入参 → 取得升级包 (path 已上传 / url 下载) → 校验 sha256 → 补文件头
+    // → 写 .new 与 .switch → 响应后退出交棒, 管理器负责落位、健康门控与失败回滚 (异步, 结果查 GET)
+    if (__kisamaMgr.staticKeyRequired(req, res)) return;
+    if (!__kisamaMgr.dir()) return __kisamaMgr.unsupported(res);
+    const current = Config.AGENT_VERSION;
+    const body = parseJsonBody(req.body);
+    const bad = (status, code, message) => __kisamaMgr.upgradeError(status, code, message);
+    try {
+      // 畸形 JSON / 非对象请求体: 明确报 invalid_request (不交给后续字段校验, 五端同码)
+      if (!isJsonObjectBody(req.body)) throw bad(422, 'invalid_request', '请求体必须是 JSON 对象');
+      const version = String(body.version || '');
+      if (!__kisamaMgr.VERSION_RE.test(version)) throw bad(422, 'invalid_version', 'version 仅允许 [0-9A-Za-z._-], 1~32 位');
+      const expected = String(body.sha256 || '').trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(expected)) throw bad(422, 'invalid_sha256', 'sha256 必须是 64 位十六进制');
+      if (Boolean(body.path) === Boolean(body.url)) throw bad(422, 'invalid_request', 'path 与 url 必须且只能提供一个');
+      const overrides = {};
+      for (const [k, v] of Object.entries(body.env || {})) {
+        if (!__kisamaMgr.HEADER_KEYS.includes(k)) {
+          throw bad(422, 'invalid_env', `env 仅允许以下键: ${__kisamaMgr.HEADER_KEYS.join(', ')}`);
+        }
+        overrides[k] = String(v);
+      }
+      const cmp = __kisamaMgr.compareVersions(version, current);
+      if (cmp < 0 && !body.allow_downgrade) {
+        throw bad(422, 'downgrade_not_allowed', `${version} 低于当前 ${current}; 确需降级请带 allow_downgrade=true`);
+      }
+      if (cmp === 0) return res.json({ status: 'ok', mode: 'managed', result: 'already_current', version: current });
+      let raw;
+      let actual;
+      if (body.path) {
+        const src = resolveUpgradePath(body.path);
+        if (__kisamaMgrFs.statSync(src).size > __kisamaMgr.MAX_PAYLOAD) throw bad(413, 'too_large', '升级包超过大小上限');
+        raw = __kisamaMgrFs.readFileSync(src);
+        actual = crypto.createHash('sha256').update(raw).digest('hex');
+      } else {
+        let parsed = null;
+        try { parsed = new URL(String(body.url)); } catch (e) { parsed = null; }
+        if (!parsed || !/^https?:$/.test(parsed.protocol)) throw bad(422, 'invalid_url', 'url 仅支持 http/https');
+        ({ buffer: raw, sha256: actual } = await downloadUpgrade(parsed.href));
+      }
+      if (!crypto.timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'))) {
+        throw bad(422, 'sha256_mismatch', `sha256 不符 (实际 ${actual})`);
+      }
+      raw = __kisamaMgr.prepareText(raw, overrides);
+      writeUpgradeNew(raw);
+      // 切换标记用抛错版写入: 标记落不了盘就不能交棒 (否则响应了 switching, 管理器却只看到一次普通重启)
+      __kisamaMgr.atomicWrite(__kisamaMgr.path('.switch'),
+        JSON.stringify({ from: current, to: version, at: Math.floor(Date.now() / 1000) }));
+    } catch (e) {
+      if (e && e.upgrade) return res.status(e.status).json({ status: 'error', code: e.code, message: e.message });
+      Logger.error(`[Upgrade] ❌ 暂存新版本失败: ${e && e.message}`);
+      return res.status(500).json({ status: 'error', code: 'stage_failed', message: String((e && e.message) || e) });
+    }
+    __kisamaMgr.requestExit(__kisamaMgr.EXIT_SWITCH);
+    res.json({ status: 'ok', mode: 'managed', result: 'switching', from: current, to: String(body.version) });
   });
 
   // 命令执行
@@ -12423,6 +12989,7 @@ async function main(options = {}) {
   Logger.debug('Starting HTTP server...');
   const server = app.listen(Config.PORT, Config.HOST, () => {
     mcpServer = server;
+    __kisamaMgr.notifyReady(Config.AGENT_VERSION);   // 监听已建立: 管理器据此判定启动成功 (docs/API.MD 十五)
     Logger.debug(`🚀 Kisama Agent Node.js v${Config.AGENT_VERSION} started on ${Config.HOST}:${Config.PORT}`);
     Logger.debug('Server listening successfully');
     // KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报 (docs/API.MD 第九节)
@@ -12487,4 +13054,12 @@ if (require.main === module||require.main?.filename?.includes('ts-node')) {
   main().catch(Logger.error);
 }
 
-module.exports = { main, loadCurves, Config, CryptoManager, SystemInfoCollector, CommandExecutor, FileManager, fileErrorReason, TaskManager, TaskStore, ArgoTunnelManager, argoBackoffSeconds, argoTruncateError, argoRetryBaseSeconds, argoRetryMaxSeconds, argoReregisterAfter, argoBindName, argoBindKey, argoBindError, KModeController, HubTunnelManager, HubWSStream, HubRegisterError, HubTunnelRegistrar, hubKnameError, hubPublicUrlError, hubGroupError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, PROXY_STRIPPED_AUTH_HEADERS, makeRelayError, httpRequestRaw, httpRequestStream, relayLoopbackPrepare, filterProxyResponseHeaders, relayLoopbackHttp, proxyRuntimePorts, proxyEffectivePorts, proxySetRuntimePorts, proxyMergeRuntimePorts, proxyGroupsSnapshot, cleanPortList, PROXY_GROUP_HUB, PROXY_GROUP_LOCAL, PROXY_RUNTIME_PORTS, proxyWsRelayHandler, ZipArchiver, TempKeyManager, SecureDns, installDnsHook, patchDnsLookup, QuicConnection, QuicSession, QuicTlsClient, QuicKeys, QuicReader, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint, quicDecodePacketNumber, quicApplyProtection, quicRemoveProtection, quicEncodeTransportParameters, quicDecodeTransportParameters, quicEncodeAck, quicRangesFromAck, hkdfExpandLabel, CapnpBuilder, capnpMessages, capnpWords, capnpStruct, capnpText, capnpStructList, capnpReturnResult, capnpConnectRequest, capnpConnectResponse, connectEdgeQuic, buildQuicRequest, verifyEdgeQuicCertificate, QUIC_DATA_STREAM_PREAMBLE, QUIC_SERVER_NAME, QUIC_ALPN, __ptySelector: { detectLinuxLibc, ptyCandidateOrder, probePtyModule, ensurePty, PTY_QWQO_VERSION, PTY_CLOSE_REASON, qwqoPlatformBinaryPath, selectPtyImplementation, getState: () => ({ ready: !!pty, reason: ptyUnavailableReason }) } };
+module.exports = { main, loadCurves, Config, CryptoManager, SystemInfoCollector, CommandExecutor, FileManager, fileErrorReason, TaskManager, TaskStore, ArgoTunnelManager, argoBackoffSeconds, argoTruncateError, argoRetryBaseSeconds, argoRetryMaxSeconds, argoReregisterAfter, argoBindName, argoBindKey, argoBindError, KModeController, HubTunnelManager, HubWSStream, HubRegisterError, HubTunnelRegistrar, hubKnameError, hubPublicUrlError, hubGroupError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, PROXY_STRIPPED_AUTH_HEADERS, makeRelayError, httpRequestRaw, httpRequestStream, relayLoopbackPrepare, filterProxyResponseHeaders, relayLoopbackHttp, proxyRuntimePorts, proxyEffectivePorts, proxySetRuntimePorts, proxyMergeRuntimePorts, proxyGroupsSnapshot, cleanPortList, PROXY_GROUP_HUB, PROXY_GROUP_LOCAL, PROXY_RUNTIME_PORTS, proxyWsRelayHandler, ZipArchiver, TempKeyManager, SecureDns, installDnsHook, patchDnsLookup, QuicConnection, QuicSession, QuicTlsClient, QuicKeys, QuicReader, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint, quicDecodePacketNumber, quicApplyProtection, quicRemoveProtection, quicEncodeTransportParameters, quicDecodeTransportParameters, quicEncodeAck, quicRangesFromAck, hkdfExpandLabel, CapnpBuilder, capnpMessages, capnpWords, capnpStruct, capnpText, capnpStructList, capnpReturnResult, capnpConnectRequest, capnpConnectResponse, connectEdgeQuic, buildQuicRequest, verifyEdgeQuicCertificate, QUIC_DATA_STREAM_PREAMBLE, QUIC_SERVER_NAME, QUIC_ALPN, __ptySelector: { detectLinuxLibc, ptyCandidateOrder, probePtyModule, ensurePty, PTY_QWQO_VERSION, PTY_CLOSE_REASON, qwqoPlatformBinaryPath, selectPtyImplementation, getState: () => ({ ready: !!pty, reason: ptyUnavailableReason }) }, __kisamaMgr };   // __kisamaMgr: 管理器协议助手 (0.7.3), 供离线单测使用
+}
+
+if (!(require.main === module && !process.argv.slice(2).includes('--alone'))) {
+  __kisamaLoadAgent();   // 管理器模式不走到这里: 本进程只有 __kisamaMgr 在跑
+} else {
+  const userArgs = process.argv.slice(2).filter((a) => a !== '--alone');
+  __kisamaMgr.main(userArgs).then((code) => { process.exit(code); });
+}

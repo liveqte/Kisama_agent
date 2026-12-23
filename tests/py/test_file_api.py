@@ -60,51 +60,53 @@ class FileAPIContractTest(unittest.TestCase):
     def test_move_mixed_results_and_disk_effects(self):
         self._write("move-ok.txt", "move")
         self._write("move-failed.txt", "keep")
-        self._write("move-denied.txt", "denied")
+        self._write("move-outside.txt", "outside")
         self._write("blocked-src.txt", "blocked")
         self._write("existing.txt", "existing")
         self._write("blocker", "not a directory")
 
+        # FILE_ROOT 仅作相对路径基准: ../ 可落到根外目录
         result = self.fm.move_paths({
             "move-ok.txt": "moved/ok.txt",
             "missing.txt": "moved/missing.txt",
             "move-failed.txt": "existing.txt",
-            "move-denied.txt": "../outside.txt",
+            "move-outside.txt": "../outside.txt",
             "blocked-src.txt": "blocker/child.txt",
         })
 
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["total"], 5)
-        self.assertEqual(result["success"], 1)
-        self.assertEqual(result["message"], "4 of 5 operations failed")
+        self.assertEqual(result["success"], 2)
+        self.assertEqual(result["message"], "3 of 5 operations failed")
         statuses = {item["from"]: item["status"] for item in result["results"]}
         self.assertEqual(statuses, {
             "move-ok.txt": "ok",
             "missing.txt": "skipped",
             "move-failed.txt": "failed",
-            "move-denied.txt": "denied",
+            "move-outside.txt": "ok",
             "blocked-src.txt": "denied",
         })
         errors = {item["from"]: item.get("error") for item in result["results"]}
         self.assertEqual(errors["missing.txt"], "source not found")
-        self.assertEqual(errors["move-denied.txt"], "path outside file root")
         self.assertEqual(errors["blocked-src.txt"], "destination parent is not a directory")
         for item in result["results"]:
             if item["status"] != "ok":
                 self.assertTrue(item.get("error"))
+        outside_entry = next(item for item in result["results"] if item["from"] == "move-outside.txt")
+        self.assertEqual(outside_entry["to"], str(Path("..") / "outside.txt"))
         self.assertEqual((self.root / "moved/ok.txt").read_text(encoding="utf-8"), "move")
         self.assertFalse((self.root / "move-ok.txt").exists())
         self.assertFalse((self.root / "moved/missing.txt").exists())
         self.assertEqual((self.root / "move-failed.txt").read_text(encoding="utf-8"), "keep")
         self.assertEqual((self.root / "existing.txt").read_text(encoding="utf-8"), "existing")
-        self.assertTrue((self.root / "move-denied.txt").exists())
-        self.assertFalse((self.container / "outside.txt").exists())
+        self.assertFalse((self.root / "move-outside.txt").exists())
+        self.assertEqual((self.container / "outside.txt").read_text(encoding="utf-8"), "outside")
         self.assertTrue((self.root / "blocked-src.txt").exists())
 
     def test_copy_mixed_results_and_disk_effects(self):
         self._write("copy-ok.txt", "copy")
         self._write("copy-failed.txt", "keep")
-        self._write("copy-denied.txt", "denied")
+        self._write("copy-outside.txt", "outside")
         self._write("blocked-src.txt", "blocked")
         self._write("existing.txt", "existing")
         self._write("blocker", "not a directory")
@@ -113,34 +115,36 @@ class FileAPIContractTest(unittest.TestCase):
             "copy-ok.txt": "copied/ok.txt",
             "missing.txt": "copied/missing.txt",
             "copy-failed.txt": "existing.txt",
-            "copy-denied.txt": "../outside.txt",
+            "copy-outside.txt": "../outside.txt",
             "blocked-src.txt": "blocker/child.txt",
         })
 
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["total"], 5)
-        self.assertEqual(result["success"], 1)
-        self.assertEqual(result["message"], "4 of 5 operations failed")
+        self.assertEqual(result["success"], 2)
+        self.assertEqual(result["message"], "3 of 5 operations failed")
         statuses = {item["from"]: item["status"] for item in result["results"]}
         self.assertEqual(statuses, {
             "copy-ok.txt": "ok",
             "missing.txt": "skipped",
             "copy-failed.txt": "failed",
-            "copy-denied.txt": "denied",
+            "copy-outside.txt": "ok",
             "blocked-src.txt": "denied",
         })
         errors = {item["from"]: item.get("error") for item in result["results"]}
         self.assertEqual(errors["missing.txt"], "source not found")
-        self.assertEqual(errors["copy-denied.txt"], "path outside file root")
         self.assertEqual(errors["blocked-src.txt"], "destination parent is not a directory")
         for item in result["results"]:
             if item["status"] != "ok":
                 self.assertTrue(item.get("error"))
+        outside_entry = next(item for item in result["results"] if item["from"] == "copy-outside.txt")
+        self.assertEqual(outside_entry["to"], str(Path("..") / "outside.txt"))
         self.assertEqual((self.root / "copied/ok.txt").read_text(encoding="utf-8"), "copy")
         self.assertEqual((self.root / "copy-ok.txt").read_text(encoding="utf-8"), "copy")
         self.assertFalse((self.root / "copied/missing.txt").exists())
         self.assertEqual((self.root / "existing.txt").read_text(encoding="utf-8"), "existing")
-        self.assertFalse((self.container / "outside.txt").exists())
+        self.assertTrue((self.root / "copy-outside.txt").exists())
+        self.assertEqual((self.container / "outside.txt").read_text(encoding="utf-8"), "outside")
         self.assertTrue((self.root / "blocked-src.txt").exists())
 
     def test_copy_directory_tree_and_reject_destination_inside_source(self):

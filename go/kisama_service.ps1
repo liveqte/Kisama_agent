@@ -588,10 +588,23 @@ function Register-AgentTask {
     }
 }
 
+function Get-ManagerDataDir {
+    # 管理器数据目录 (0.7.3, docs/API.MD 十五): KSTORE 文件所在目录, 口径同 go/manager.DataDir。
+    # agent 0.7.3 起缺省以管理器模式启动, 实际执行的是此目录下 kisama-agent-go\agent.exe
+    # (启动文件运行期间被系统锁住, 升级只替换这份副本), stop/status 必须一并认它。
+    $raw = $env:KSTORE
+    if (-not $raw) { $raw = Read-EnvValue 'KSTORE' }
+    if ($raw -and $raw.Trim() -notmatch '^(?i:off|0|none|false)$') {
+        return Split-Path -Parent ([IO.Path]::GetFullPath($raw.Trim()))
+    }
+    return Join-Path $env:USERPROFILE '.tmp'
+}
+
 function Get-AgentProcesses {
     $seen = @{}
     $out = @()
     $exe = $script:AgentExe
+    $payload = Join-Path (Get-ManagerDataDir) 'kisama-agent-go\agent.exe'   # 管理器模式下的 agent 子进程
     if (Test-Path -LiteralPath $script:PidFile -PathType Leaf) {
         $p = (Get-Content -LiteralPath $script:PidFile -First 1).Trim()
         if ($p -match '^\d+$') {
@@ -600,11 +613,12 @@ function Get-AgentProcesses {
         }
     }
     $others = @(Get-Process -Name 'agent' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and ($_.Path -ieq $exe) })
+        Where-Object { $_.Path -and ($_.Path -ieq $exe -or $_.Path -ieq $payload) })
     foreach ($proc in $others) {
         if (-not $seen.ContainsKey($proc.Id)) { $seen[$proc.Id] = 1; $out += $proc }
     }
-    , @($out | Sort-Object Id)
+    # 安装目录里的 exe 是管理器 (0.7.3 起), 先结束它才不会被它把子进程重新拉起来
+    , @($out | Sort-Object @{ Expression = { if ($_.Path -ieq $exe) { 0 } else { 1 } } }, Id)
 }
 
 function Test-PortListening([int]$p) {
@@ -931,6 +945,10 @@ function Invoke-Status {
         Say "exe      : $($script:AgentExe) ($sz 字节, 版本 $(if ($v) { $v } else { '未知' }))"
     } else {
         Say 'exe      : 未安装'
+    }
+    $payload = Join-Path (Get-ManagerDataDir) 'kisama-agent-go\agent.exe'
+    if (Test-Path -LiteralPath $payload -PathType Leaf) {
+        Say "运行载荷 : $payload (管理器实际执行的副本, 在线升级替换的是它)"
     }
     if ($Offline) { Say '最新版本 : 未查询 (-Offline)' }
     else {

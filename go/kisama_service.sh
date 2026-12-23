@@ -760,6 +760,22 @@ oneshot_pid() {
     printf '%s' "$_p"
 }
 
+manager_data_dir() {
+    # 管理器数据目录 (0.7.3, docs/API.MD 十五): KSTORE 文件所在目录, 口径同 go/manager.DataDir ——
+    # KSTORE 取环境变量 (EnvironmentFile / run.sh 注入) 再取 agent.env 文件值; off/0/none/false
+    # 或未设置时为 $HOME/.tmp。agent 0.7.3 起缺省以管理器模式启动, 实际执行的是此目录下
+    # kisama-agent-go/agent (启动文件运行期间被锁, 升级只替换这份副本)。
+    _raw="${KSTORE:-$(env_get KSTORE 2>/dev/null || true)}"
+    case "$(printf '%s' "$_raw" | tr 'A-Z' 'a-z')" in
+        ''|off|0|none|false) printf '%s/.tmp' "${HOME:-/root}" ;;
+        *) printf '%s' "$(dirname "$_raw")" ;;
+    esac
+}
+
+manager_payload() {
+    printf '%s/kisama-agent-go/agent' "$(manager_data_dir)"
+}
+
 svc_active() {
     case "$MODE" in
         systemd) systemctl is-active --quiet "$NAME" ;;
@@ -1026,6 +1042,7 @@ cmd_remove() {
         rm -rf "$INSTALL_DIR"
     else
         info "保留安装目录 $INSTALL_DIR (二进制 / agent.env / keys), 要一并删除请加 --purge"
+        info "管理器数据目录 (KSTORE 所在目录) 下的运行载荷与升级备份不随本脚本删除"
     fi
 }
 
@@ -1071,6 +1088,8 @@ cmd_status() {
     if [ -x "$AGENT_BIN" ]; then
         _sz=$(wc -c < "$AGENT_BIN" | tr -d ' ')
         say "二进制   : $AGENT_BIN (${_sz} 字节, 版本 $(installed_version || echo 未知))"
+        _payload=$(manager_payload)
+        [ -f "$_payload" ] && say "运行载荷 : $_payload (管理器实际执行的副本, 在线升级替换的是它)"
     else
         say "二进制   : 未安装"
     fi

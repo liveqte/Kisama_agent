@@ -101,50 +101,50 @@ async function testMixedMoveCopy() {
     assert.strictEqual(byFrom['missing.txt'].error, 'source not found');
     assert.strictEqual(byFrom['b.txt'].status, 'denied');
     assert.strictEqual(byFrom['b.txt'].error, 'destination parent is not a directory');
-    assert.strictEqual(byFrom[`../outside-${kind}.txt`].status, 'denied');
-    assert.strictEqual(byFrom[`../outside-${kind}.txt`].error, 'path outside file root');
+    assert.strictEqual(byFrom[`../outside-${kind}.txt`].status, 'ok');
+    assert.strictEqual(
+      Object.prototype.hasOwnProperty.call(byFrom[`../outside-${kind}.txt`], 'error'), false);
     for (const item of results.filter(item => item.status !== 'ok')) {
       assert.ok(item.error, `${kind} 失败项缺少 error: ${JSON.stringify(item)}`);
     }
     assert.strictEqual(fs.readFileSync(path.join(root, kind, 'result.txt'), 'utf8'), 'A');
     assert.strictEqual(fs.existsSync(path.join(root, 'a.txt')), kind === 'copy');
-    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'OUTSIDE');
-    assert.strictEqual(fs.existsSync(path.join(root, 'escaped.txt')), false);
-    assertBatch(FileManager.batchResult(results), 'partial', 4, 1, '3 of 4 operations failed');
+    assert.strictEqual(fs.existsSync(outside), kind === 'copy');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'escaped.txt'), 'utf8'), 'OUTSIDE');
+    assertBatch(FileManager.batchResult(results), 'partial', 4, 2, '2 of 4 operations failed');
   }
   console.log('PASS mixed move/copy: ok/skipped/denied and filesystem results');
 }
 
-async function testDanglingSymlinkCannotRedirectWrites() {
-  const root = makeRoot('dangling-symlink');
-  const outside = path.join(tmpRoot, 'dangling-outside.txt');
-  const link = path.join(root, 'link.txt');
+async function testOutsideRootOperations() {
+  const root = makeRoot('outside-ops');
   fs.writeFileSync(path.join(root, 'source.txt'), 'SOURCE');
-  try {
-    fs.symlinkSync(outside, link);
-  } catch (e) {
-    if (e.code === 'EPERM') {
-      console.log('SKIP dangling symlink: host denied symlink creation');
-      return;
-    }
-    throw e;
-  }
+  fs.writeFileSync(path.join(root, 'copy.txt'), 'COPY');
 
-  for (const kind of ['move', 'copy']) {
-    const fn = kind === 'move' ? FileManager.moveFiles : FileManager.copyFiles;
-    const results = await fn({ 'source.txt': 'link.txt' });
-    assert.strictEqual(results.length, 1);
-    assert.strictEqual(results[0].status, 'denied');
-    assert.strictEqual(results[0].error, 'path outside file root');
-  }
-  await assert.rejects(
-    () => FileManager.uploadFile('.', 'link.txt', Buffer.from('OUTSIDE').toString('base64')),
-    /outside root/
-  );
-  assert.strictEqual(fs.existsSync(outside), false);
-  assert.strictEqual(fs.lstatSync(link).isSymbolicLink(), true);
-  assert.strictEqual(fs.readFileSync(path.join(root, 'source.txt'), 'utf8'), 'SOURCE');
-  console.log('PASS dangling symlink cannot redirect copy/move/upload outside root');
+  const copied = await FileManager.copyFiles({ 'copy.txt': '../copied-out.txt' });
+  assert.strictEqual(copied.length, 1);
+  assert.strictEqual(copied[0].status, 'ok');
+  assert.strictEqual(fs.readFileSync(path.join(tmpRoot, 'copied-out.txt'), 'utf8'), 'COPY');
+  assert.strictEqual(fs.existsSync(path.join(root, 'copy.txt')), true);
+
+  const moved = await FileManager.moveFiles({ 'source.txt': '../moved-out.txt' });
+  assert.strictEqual(moved.length, 1);
+  assert.strictEqual(moved[0].status, 'ok');
+  assert.strictEqual(fs.readFileSync(path.join(tmpRoot, 'moved-out.txt'), 'utf8'), 'SOURCE');
+  assert.strictEqual(fs.existsSync(path.join(root, 'source.txt')), false);
+
+  const uploaded = await FileManager.uploadFile(
+    '..', 'uploaded-out.txt', Buffer.from('UPLOADED').toString('base64'));
+  assert.strictEqual(uploaded.status, 'ok');
+  assert.strictEqual(uploaded.path, path.join('..', 'uploaded-out.txt'));
+  assert.strictEqual(fs.readFileSync(path.join(tmpRoot, 'uploaded-out.txt'), 'utf8'), 'UPLOADED');
+
+  const read = await FileManager.readFile('../copied-out.txt');
+  assert.strictEqual(read.status, 'ok');
+  assert.strictEqual(read.path, path.join('..', 'copied-out.txt'));
+  assert.strictEqual(read.content, 'COPY');
+  assert.strictEqual(Config.FILE_ROOT, root);
+  console.log('PASS FILE_ROOT is relative base: copy/move/upload/read outside root');
 }
 
 async function testCopyDirectoryBoundaries() {
@@ -600,7 +600,7 @@ const savedCloseSync = fs.closeSync;
   try {
     await testBatchHelper();
     await testMixedMoveCopy();
-    await testDanglingSymlinkCannotRedirectWrites();
+    await testOutsideRootOperations();
     await testCopyDirectoryBoundaries();
     await testAllFailedAndEmpty();
     await testOtherFailures();

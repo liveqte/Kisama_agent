@@ -41,7 +41,29 @@ var webdavMethods = map[string]bool{
 	"SEARCH":    true,
 }
 
-// isProxyTrafficAllowed 白名单安全检查：仅放行 WebDAV、含 api 的路由 以及 WebSocket 握手
+// proxyTargetHasV1Path 判断代理目标 URL 的路径中是否含独立的 "v1" 路径段。
+// 覆盖 OpenAI 兼容 API（/v1/chat/completions、/v1/responses、/v1/models 等），
+// 也兼容带厂商前缀的形态（如 /compatible-mode/v1/chat/completions）；
+// 仅匹配路径段，不匹配主机名（v1.example.com）与查询串（?api-version=v1）。
+func proxyTargetHasV1Path(rawURI string) bool {
+	const marker = "/kisamaproxy/"
+	idx := strings.Index(rawURI, marker)
+	if idx == -1 {
+		return false
+	}
+	target, err := url.Parse(normalizeProxyTarget(rawURI[idx+len(marker):]))
+	if err != nil {
+		return false
+	}
+	for _, seg := range strings.Split(target.Path, "/") {
+		if strings.EqualFold(seg, "v1") {
+			return true
+		}
+	}
+	return false
+}
+
+// isProxyTrafficAllowed 白名单安全检查：仅放行含 api 的路由、OpenAI 兼容 /v1 路由、WebDAV 以及 WebSocket 握手
 func isProxyTrafficAllowed(c *gin.Context, rawURI string) bool {
 	req := c.Request
 	lowerURI := strings.ToLower(rawURI)
@@ -51,12 +73,17 @@ func isProxyTrafficAllowed(c *gin.Context, rawURI string) bool {
 		return true
 	}
 
-	// 2. 白名单：WebDAV 请求特征
-	// 2.1 专有 WebDAV 方法 (PROPFIND, MKCOL, COPY, MOVE 等)
+	// 2. 白名单：OpenAI 兼容 API 的 /v1 路径（Chat Completions、Responses 等）
+	if proxyTargetHasV1Path(rawURI) {
+		return true
+	}
+
+	// 3. 白名单：WebDAV 请求特征
+	// 3.1 专有 WebDAV 方法 (PROPFIND, MKCOL, COPY, MOVE 等)
 	if webdavMethods[req.Method] {
 		return true
 	}
-	// 2.2 专有 WebDAV 请求头 (Depth, Destination, Lock-Token 等)
+	// 3.2 专有 WebDAV 请求头 (Depth, Destination, Lock-Token 等)
 	if req.Header.Get("Depth") != "" ||
 		req.Header.Get("Destination") != "" ||
 		req.Header.Get("Lock-Token") != "" ||
@@ -64,12 +91,12 @@ func isProxyTrafficAllowed(c *gin.Context, rawURI string) bool {
 		req.Header.Get("If") != "" {
 		return true
 	}
-	// 2.3 URL 路径或域名中包含 "dav"
+	// 3.3 URL 路径或域名中包含 "dav"
 	if strings.Contains(lowerURI, "dav") {
 		return true
 	}
 
-	// 3. 白名单：WebSocket 协议升级握手（防止长连接被意外阻断）
+	// 4. 白名单：WebSocket 协议升级握手（防止长连接被意外阻断）
 	if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
 		return true
 	}

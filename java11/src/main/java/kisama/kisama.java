@@ -239,6 +239,13 @@ public class kisama {
         try {
             Path self = Paths.get(kisama.class.getProtectionDomain().getCodeSource().getLocation().toURI());
             Path baseDir = Files.isRegularFile(self) ? self.getParent() : self;
+            // 管理器模式 (0.7.3) 下运行的是数据目录里的载荷副本, .env 仍在用户执行的那个 jar 同目录:
+            // KISAMA_HOME 由管理器运行期注入。烘焙决策: 不纳入烘焙 —— 它是管理器与载荷之间的运行期路径,
+            // 宿主 (jplugin 内嵌形态不走 main) 无构建期固定需求, 恒为无此变量的 alone 语义。
+            String home = System.getenv("KISAMA_HOME");
+            if (home != null && !home.trim().isEmpty()) {
+                baseDir = Paths.get(home.trim());
+            }
             Path envFile = baseDir.resolve(".env");
             if (Files.isRegularFile(envFile)) {
                 for (String raw : Files.readAllLines(envFile, StandardCharsets.UTF_8)) {
@@ -271,7 +278,7 @@ public class kisama {
     // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与
     // 整读内存的代价。0 = 关闭加密 (恒明文)。
     private static final long DOWNLOAD_ENCRYPT_MAX = Long.parseLong(DOTENV.getOrDefault("DOWNLOAD_ENCRYPT_MAX", "4194304"));
-    private static final String AGENT_VERSION = "0.7.2-java11";
+    private static final String AGENT_VERSION = "0.7.3-java11";
 
     // baseinfo 三组快照 (docs/API.MD 4.4): P 级进程内只建一次; T-local 30s; T-net 3600s.
     // 快照只含系统字段, 凭证在路由层按请求装配, 轮换不再清空
@@ -502,6 +509,31 @@ public class kisama {
                 && cronFieldMatches(parts[3], now.getMonthValue(), 1, 12);
     }
 
+    // 升级/重启路由共用的两道门禁: 控制端静态密钥 (403; DEBUG 模式不标 key_source, 视同静态) 与管理器模式 (409);
+    // 放行返回 null, 拒绝返回已设好状态码的错误体
+    private String upgradeGate(spark.Request req, spark.Response res) {
+        if ("temp".equals(req.attribute("key_source"))) {
+            res.status(403);
+            return this.gson.toJson(Map.of("status", "error", "code", "static_key_required",
+                    "message", "升级/重启仅接受控制端静态密钥签名 (tempkey / MCP 无权调用)"));
+        }
+        if (!Manager.managed()) {
+            res.status(409);
+            return this.gson.toJson(Map.of("status", "error", "code", "unsupported_mode",
+                    "message", "当前为 --alone 单进程模式, 不支持在线升级/重启; 去掉 --alone 以管理器模式启动"));
+        }
+        return null;
+    }
+
+    // 协议文件原文 → JSON 对象 (缺失 / 损坏按 null 回显, 不让一次状态查询 500)
+    private Object jsonOrNull(String text) {
+        try {
+            return text == null ? null : JsonParser.parseString(text);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     // ==================== 生命周期管理 ====================
     public void start() throws Exception {
         if (isRunning) {
@@ -698,9 +730,18 @@ public class kisama {
             boolean isBypassPath = "/api/baseinfo".equals(endpoint) || "/api/status".equals(endpoint);
 
             // 🌟 2. 优先判定 DEBUG 模式：如果为 true 直接拉满信任并放行
+            // (同时解析 JSON body，否则 DEBUG 下 /api/exec 等 POST 路由会拿不到 json_body)
+            // 0.7.3: 对齐 java 端 0.4.5 的同名修复 —— 此前本分支直接 return, java11 的 DEBUG 模式下
+            // 所有依赖 json_body 的 POST 路由 (exec / upgrade 等) 一律拿到 null
             if (this.DEBUG) {
                 req.attribute("is_authenticated", true);
-                return; 
+                try {
+                    if (req.body() != null && !req.body().isBlank() && !"/api/fileraw".equals(endpoint)) {
+                        req.attribute("json_body", this.gson.fromJson(req.body(), new TypeToken<Object>() {}.getType()));
+                    }
+                } catch (Exception ignored) {
+                }
+                return;
             }
 
             // 预检请求直接放行
@@ -930,7 +971,6 @@ public class kisama {
             for (String p : paths) {
                 try {
                     Path full = Paths.get(this.FILE_ROOT).resolve(p).normalize();
-                    if (!isPathInsideFileRoot(full)) continue;
                     File f = full.toFile();
                     Map<String, Object> info = new LinkedHashMap<>();
                     info.put("path", p);
@@ -963,12 +1003,6 @@ public class kisama {
                 Path full = Paths.get(this.FILE_ROOT).resolve(e.getKey()).normalize();
                 Map<String, Object> r = new HashMap<>();
                 r.put("path", e.getKey());
-                if (!isPathInsideFileRoot(full)) {
-                    r.put("status", "error");
-                    r.put("message", "Access denied");
-                    results.add(r);
-                    continue;
-                }
                 try {
                     Files.setPosixFilePermissions(full, PosixFilePermissions.fromString("rwxr-xr-x"));
                     r.put("status", "ok");
@@ -986,7 +1020,7 @@ public class kisama {
             Map<String, Object> body = req.attribute("json_body");
             String p = Objects.toString(body.getOrDefault("path", " "));
             Path full = Paths.get(this.FILE_ROOT).resolve(p).normalize();
-            if (!isPathInsideFileRoot(full) || !Files.exists(full)) {
+            if (!Files.exists(full)) {
                 halt(404, this.gson.toJson(Map.of("status", "error", "message", "not found")));
             }
             byte[] data = Files.readAllBytes(full);
@@ -1010,10 +1044,8 @@ public class kisama {
             String content = Objects.toString(body.getOrDefault("content", " "));
             byte[] data = Base64.getDecoder().decode(content);
             Path dir = Paths.get(this.FILE_ROOT).resolve(path).normalize();
-            if (!isPathInsideFileRoot(dir)) halt(403);
             Path target = dir.resolve(filename);
-            // 🔐 A-1: filename 可能携带 ../ 或绝对路径, 拼接后必须复查
-            if (!isPathInsideFileRoot(target)) halt(403);
+            // 相对路径以 FILE_ROOT 为基准解析; 绝对路径/../ 保持原语义
             try {
                 Files.createDirectories(dir);
                 Files.write(target, data);
@@ -1050,18 +1082,10 @@ public class kisama {
             int chunkId = (chunkIdStr != null) ? Integer.parseInt(chunkIdStr) : 0;
             int totalChunks = (totalChunksStr != null) ? Integer.parseInt(totalChunksStr) : 0;
 
-            // 2. 刚性安全边界校验：防止目录穿越
+            // 2. 相对路径以 FILE_ROOT 为基准解析 (允许 ../ 与绝对路径)
             Path rootPath = Paths.get(this.FILE_ROOT).toAbsolutePath().normalize();
             Path dirPath = rootPath.resolve(filePath).toAbsolutePath().normalize();
-            if (!isPathInsideFileRoot(dirPath)) {
-                res.status(403);
-                return this.gson.toJson(Map.of("status", "error", "completed", false, "message", "Access denied"));
-            }
             Path targetPath = dirPath.resolve(fileName).toAbsolutePath().normalize();
-            if (!isPathInsideFileRoot(targetPath)) {
-                res.status(403);
-                return this.gson.toJson(Map.of("status", "error", "completed", false, "message", "Access denied"));
-            }
 
             // 3. 读取 Body 缓冲区内的原生二进制裸流
             byte[] content = req.bodyAsBytes();
@@ -1157,7 +1181,7 @@ public class kisama {
             Map<String, Object> body = req.attribute("json_body");
             String p = Objects.toString(body.getOrDefault("path", " "));
             Path full = Paths.get(this.FILE_ROOT).resolve(p).normalize();
-            if (!isPathInsideFileRoot(full) || !Files.exists(full)) halt(404);
+            if (!Files.exists(full)) halt(404);
             // 🔐 0.6.1 M10 修复 (docs/API.MD 端点 9 下载加密契约): x-dl-enc:1 且 ≤ DOWNLOAD_ENCRYPT_MAX
             // → 响应走 AES-GCM(session_key) 容器并盖 X-Encrypted: true, 客户端按该响应头分支;
             // 加密失败 fail-closed halt 500, 绝不静默降级明文。其余情形返回原始 byte[] ——
@@ -1189,12 +1213,6 @@ public class kisama {
                 Path full = Paths.get(this.FILE_ROOT).resolve(p).normalize();
                 Map<String, Object> r = new HashMap<>();
                 r.put("path", p);
-                if (!isPathInsideFileRoot(full)) {
-                    r.put("status", "error");
-                    r.put("message", "Access denied");
-                    results.add(r);
-                    continue;
-                }
                 try {
                     if (Files.isDirectory(full))
                         Files.walk(full).sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
@@ -1248,7 +1266,6 @@ public class kisama {
             Map<String, Object> body = req.attribute("json_body");
             String p = Objects.toString(body != null ? body.getOrDefault("path", body.getOrDefault("dir", " ")) : " ");
             Path full = Paths.get(this.FILE_ROOT).resolve(p).normalize();
-            if (!isPathInsideFileRoot(full)) halt(403);
             try {
                 Files.createDirectories(full);
             } catch (Exception ex) {
@@ -1779,6 +1796,53 @@ public class kisama {
         patch("/api/mcp", mcpMethodNotAllowed);
         get("/", (req, res) -> "kisama-running");
 
+        // 🔄 动态升级与重启 (0.7.3 起, docs/API.MD 十五): 两个 POST 仅接受控制端静态密钥签名 (tempkey / MCP → 403,
+        //    权限对齐 exec: 升级即替换运行代码); --alone 单进程模式下恒为 409。协议实现在 Manager, 与 py/js/go 对齐
+        get("/api/upgrade", (req, res) -> {
+            res.type("application/json");
+            Map<String, Object> body = Manager.status(AGENT_VERSION);
+            if (Manager.managed()) {
+                body.put("pending", jsonOrNull(Manager.readProto(".switch")));
+                body.put("last", jsonOrNull(Manager.readProto(".last")));
+            }
+            return this.gson.toJson(body);
+        });
+        post("/api/restart", (req, res) -> {
+            res.type("application/json");
+            String denied = upgradeGate(req, res);
+            if (denied != null) {
+                return denied;
+            }
+            Manager.requestExit(Manager.EXIT_RESTART);
+            return this.gson.toJson(Map.of("status", "ok", "mode", "managed", "result", "restarting"));
+        });
+        post("/api/upgrade", (req, res) -> {
+            res.type("application/json");
+            String denied = upgradeGate(req, res);
+            if (denied != null) {
+                return denied;
+            }
+            Object parsed = req.attribute("json_body");
+            Map<String, Object> result;
+            try {
+                if (!(parsed instanceof Map)) {
+                    throw new Manager.Rejected(422, "invalid_request", "请求体必须是 JSON 对象");
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> body = (Map<String, Object>) parsed;
+                result = Manager.stage(body, AGENT_VERSION);
+            } catch (Manager.Rejected e) {
+                res.status(e.status);
+                return this.gson.toJson(Map.of("status", "error", "code", e.code,
+                        "message", String.valueOf(e.getMessage())));
+            } catch (Exception e) {
+                res.status(500);
+                return this.gson.toJson(Map.of("status", "error", "code", "stage_failed", "message", String.valueOf(e)));
+            }
+            Manager.requestExit(Manager.EXIT_SWITCH); // 响应已发出后退出交棒, 管理器负责落位、健康门控与失败回滚
+            return this.gson.toJson(result);
+        });
+
         after((req, res) -> {
             // 🔌 MCP 响应恒为明文 JSON, 不盖 X-Encrypted / X-Agent-Version (docs/mcp.MD)
             if ("/mcp".equals(req.pathInfo()) || "/api/mcp".equals(req.pathInfo())) {
@@ -1839,6 +1903,13 @@ public class kisama {
         });
 
         isRunning = true;
+
+        // 🔄 管理器模式 (0.7.3, docs/API.MD 十五): 等监听真正建立后向管理器报到 (.ready), 管理器据此判定启动成功 /
+        //    切换成功 (120s 内未报到即终止重试); 其后的 KMODE / 隧道恢复是慢启动段, 不占用就绪门控
+        if (Manager.managed()) {
+            awaitInitialization();
+            Manager.notifyReady(AGENT_VERSION);
+        }
 
         // KMODE=1: 隧道 + 域名文件 + stdin 监听; KMODE=2: 隧道 + shz.al 静默上报 (docs/API.MD 第九节)
         // KMODE=2 但 KNAME 缺失/非法时退化为普通启动 (等同 KMODE=0)
@@ -3870,7 +3941,7 @@ public class kisama {
     }
 
     // $HOME 解析链 (对齐 KMODE 域名文件 kmodeHomeDir): USERPROFILE → HOME → user.home → user.dir
-    private String taskStoreHomeDir() {
+    private static String taskStoreHomeDir() { // static: 管理器 (Manager.dataDir) 不构造实例即可取缺省目录
         for (String d : new String[]{System.getenv("USERPROFILE"), System.getenv("HOME"), System.getProperty("user.home")}) {
             if (d != null && Files.isDirectory(Paths.get(d))) {
                 return d;
@@ -4517,7 +4588,847 @@ public class kisama {
         return saveTaskStore();
     }
 
+    // ==================== 管理器 (0.7.3 起, docs/API.MD 十五) ====================
+    // ⚠️ 约束: 本嵌套类只用 JDK 标准库 (不碰 Gson / Spark / BC 等第三方依赖, 不读外部类实例字段),
+    //    代码保持精简且很少改动; agent 自身是否崩溃不重要, 管理器活着就能从磁盘换上新版本。
+    //    文件名 / 退出码 / 环境变量即协议, 与 py/js/go 同名实现对齐; 改动即协议变更。
+    //    实际运行的是 <DATA>/kisama-agent-<端>/agent.jar 载荷副本 (运行中的 jar 在 Windows 不可改名),
+    //    用户执行的启动 jar 仅在载荷缺失、或比载荷更新 (mtime) 时被复制过去。
+    public static final class Manager {
+        private static final String END = "java11";             // 协议文件名的端后缀 (同机多端共存时互不冲突)
+        private static final int EXIT_RESTART = 80;              // 子进程退出码: 请求重启
+        static final int EXIT_SWITCH = 81;                       // 子进程退出码: 请求切换版本 (已写 .new 与 .switch)
+        private static final long READY_TIMEOUT_MS = 120_000L;   // 拉起后多久没写 .ready 视为启动失败
+        private static final long STABLE_WINDOW_MS = 30_000L;    // 切换后新版本需就绪并存活多久才算切换成功
+        private static final long STABLE_RESET_MS = 60_000L;     // 子进程就绪并存活多久后清零崩溃计数
+        private static final long BACKOFF_MAX_S = 60;            // 崩溃重启退避上限 (秒, 1s 起倍增)
+        private static final long STOP_GRACE_MS = 10_000L;       // 停止时给子进程的退出宽限, 超时强杀
+        private static final long MAX_PAYLOAD = 256L << 20;      // 升级包上限 256 MiB
+        private static final int MAX_REDIRECTS = 5;
+        private static final String ALONE = "--alone";
+        private static final boolean POSIX = java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+        private static final java.util.regex.Pattern VERSION_RE = java.util.regex.Pattern.compile("^[0-9A-Za-z._-]{1,32}$");
+        private static final java.util.regex.Pattern SHA256_RE = java.util.regex.Pattern.compile("^[0-9a-f]{64}$");
+        private static final java.util.regex.Pattern FIELD_RE = java.util.regex.Pattern.compile(
+                "\"([^\"]+)\"\\s*:\\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\"|(-?\\d+))");
+        private static final java.util.concurrent.atomic.AtomicBoolean SIGNALLED = new java.util.concurrent.atomic.AtomicBoolean(false); // 收到 TERM/INT: 由 JVM 关闭钩子收尾
+
+        private Manager() {
+        }
+
+        // ---------- agent 一侧: managed 判定 / 就绪报到 / 退出交棒 / 状态 / 暂存 ----------
+
+        static boolean managed() {
+            String d = System.getenv("KISAMA_MANAGED");
+            return d != null && !d.isEmpty();
+        }
+
+        private static String dir() {
+            return System.getenv("KISAMA_MANAGED");
+        }
+
+        private static Path proto(String suffix) {
+            return Paths.get(dir(), "kisama-agent-" + END + suffix);
+        }
+
+        private static long pid() {
+            return ProcessHandle.current().pid();
+        }
+
+        /** 监听建立后调用 (调用方先 Spark.awaitInitialization()): 写 .ready, 管理器据此判定启动成功 / 切换成功 */
+        static void notifyReady(String version) {
+            if (managed()) {
+                writeJson(proto(".ready"), "version", version, "pid", pid());
+            }
+        }
+
+        /** 响应已发出 1.5s 后以约定退出码结束进程, 由管理器重启 (EXIT_RESTART) 或切换版本 (EXIT_SWITCH) */
+        static void requestExit(int code) {
+            Thread exiter = new Thread(() -> {
+                try {
+                    Thread.sleep(1500);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                Runtime.getRuntime().halt(code);
+            }, "kisama-manager-exit");
+            exiter.setDaemon(true);
+            exiter.start();
+        }
+
+        /** GET /api/upgrade 响应体; pending / last 两个 JSON 对象由路由层用 Gson 解析 readProto() 后补入 */
+        static Map<String, Object> status(String version) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("status", "ok");
+            body.put("mode", managed() ? "managed" : "alone");
+            body.put("version", version);
+            body.put("pending", null);
+            body.put("last", null);
+            body.put("data_dir", null);
+            body.put("staging", null);
+            body.put("pid", null);
+            if (managed()) {
+                body.put("data_dir", dir());
+                body.put("staging", proto(".new").toString());
+                body.put("pid", pid());   // 控制端据此确认"进程确实换过了" (restart 的可靠判据)
+            } else {
+                body.put("message", "当前为 --alone 单进程模式, 不支持在线升级/重启");
+            }
+            return body;
+        }
+
+        /** 协议文件原文 (不存在返回 null) */
+        static String readProto(String suffix) {
+            if (!managed()) {
+                return null;
+            }
+            try {
+                return new String(Files.readAllBytes(proto(suffix)), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                return null;
+            }
+        }
+
+        /** 升级被拒: HTTP 状态 + 机器可读 code (与 py/js/go 同名同义) */
+        static final class Rejected extends Exception {
+            final int status;
+            final String code;
+
+            Rejected(int status, String code, String message) {
+                super(message);
+                this.status = status;
+                this.code = code;
+            }
+        }
+
+        /** 校验升级请求并把新版本落到 .new、写 .switch 标记; 调用方随后响应并退出交棒, 由管理器负责落位、
+         *  健康门控与失败回滚 (异步, 结果查 GET)。env 字段只对 py/js 端有意义 (文件头注入), 本端忽略。 */
+        static Map<String, Object> stage(Map<String, Object> body, String current) throws Rejected {
+            String version = scalar(body.get("version"));
+            String expected = scalar(body.get("sha256")).trim().toLowerCase(Locale.ROOT);
+            String path = scalar(body.get("path"));
+            String url = scalar(body.get("url"));
+            if (!VERSION_RE.matcher(version).matches()) {
+                throw new Rejected(422, "invalid_version", "version 仅允许 [0-9A-Za-z._-], 1~32 位");
+            }
+            if (!SHA256_RE.matcher(expected).matches()) {
+                throw new Rejected(422, "invalid_sha256", "sha256 必须是 64 位十六进制");
+            }
+            if (path.isEmpty() == url.isEmpty()) {
+                throw new Rejected(422, "invalid_request", "path 与 url 必须且只能提供一个");
+            }
+            int cmp = compareVersions(version, current);
+            if (cmp < 0 && !Boolean.TRUE.equals(body.get("allow_downgrade"))) {
+                throw new Rejected(422, "downgrade_not_allowed",
+                        version + " 低于当前 " + current + "; 确需降级请带 allow_downgrade=true");
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("status", "ok");
+            out.put("mode", "managed");
+            if (cmp == 0) {
+                out.put("result", "already_current");
+                out.put("version", current);
+                return out;
+            }
+            byte[] raw = path.isEmpty() ? download(url) : readCapped(resolveInData(path));
+            String actual = hex(sha256(raw));
+            if (!MessageDigest.isEqual(actual.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8))) {
+                throw new Rejected(422, "sha256_mismatch", "sha256 不符 (实际 " + actual + ")");
+            }
+            try {
+                atomicWrite(proto(".new"), raw);
+                atomicWrite(proto(".switch"), json("from", current, "to", version,
+                        "at", System.currentTimeMillis() / 1000).getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new Rejected(500, "stage_failed", "写入升级包失败: " + e);
+            }
+            out.put("result", "switching");
+            out.put("from", current);
+            out.put("to", version);
+            return out;
+        }
+
+        private static String scalar(Object value) {
+            return value == null ? "" : String.valueOf(value);
+        }
+
+        /** 版本号比较: 纯数字段按整数比较 (0.7.10 > 0.7.9), 端后缀 (-java) 不参与, 相等返回 0 */
+        static int compareVersions(String a, String b) {
+            String[] ka = a.split("-", 2)[0].split("\\.");
+            String[] kb = b.split("-", 2)[0].split("\\.");
+            for (int i = 0; i < ka.length || i < kb.length; i++) {
+                String x = i < ka.length ? ka[i] : "";
+                String y = i < kb.length ? kb[i] : "";
+                if (x.equals(y)) {
+                    continue;
+                }
+                int cmp;
+                try {
+                    cmp = Integer.compare(Integer.parseInt(x), Integer.parseInt(y));
+                } catch (NumberFormatException e) {
+                    cmp = x.compareTo(y);
+                }
+                if (cmp != 0) {
+                    return cmp;
+                }
+            }
+            return 0;
+        }
+
+        /** path 模式: 目标必须是协议目录内的普通文件 (toRealPath 防符号链接逃逸) */
+        private static Path resolveInData(String p) throws Rejected {
+            Path target;
+            try {
+                target = Paths.get(p);
+            } catch (java.nio.file.InvalidPathException e) {
+                throw new Rejected(422, "invalid_path", "path 必须是数据目录内文件的绝对路径");
+            }
+            if (!target.isAbsolute()) {
+                throw new Rejected(422, "invalid_path", "path 必须是数据目录内文件的绝对路径");
+            }
+            Path real;
+            Path dataReal;
+            try {
+                real = target.toRealPath();
+                dataReal = Paths.get(dir()).toRealPath();
+            } catch (IOException e) {
+                throw new Rejected(422, "invalid_path", "path 不存在");
+            }
+            if (!real.startsWith(dataReal)) {
+                throw new Rejected(422, "invalid_path", "path 必须位于数据目录内: " + dir());
+            }
+            if (!Files.isRegularFile(real)) {
+                throw new Rejected(422, "invalid_path", "path 不是普通文件");
+            }
+            return real;
+        }
+
+        private static byte[] readCapped(Path file) throws Rejected {
+            try {
+                if (Files.size(file) > MAX_PAYLOAD) {
+                    throw new Rejected(413, "too_large", "升级包超过大小上限");
+                }
+                return Files.readAllBytes(file);
+            } catch (IOException e) {
+                throw new Rejected(500, "stage_failed", "读取升级包失败: " + e);
+            }
+        }
+
+        private static byte[] sha256(byte[] data) {
+            try {
+                return MessageDigest.getInstance("SHA-256").digest(data);
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e); // JDK 必带 SHA-256
+            }
+        }
+
+        private static String hex(byte[] bytes) {
+            StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte b : bytes) {
+                sb.append(String.format("%02x", b & 0xff));
+            }
+            return sb.toString();
+        }
+
+        private static URI httpUrl(String url) throws Rejected {
+            URI u;
+            try {
+                u = new URI(url);
+            } catch (java.net.URISyntaxException e) {
+                throw new Rejected(422, "invalid_url", "url 仅支持 http/https");
+            }
+            String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+            if (!(scheme.equals("http") || scheme.equals("https")) || u.getHost() == null || u.getHost().isEmpty()) {
+                throw new Rejected(422, "invalid_url", "url 仅支持 http/https");
+            }
+            return u;
+        }
+
+        /** url 模式: 跟随跳转 ≤5 次 (GitHub raw 会 302 到对象存储), 响应体受 MAX_PAYLOAD 约束;
+         *  TLS 校验保持 JDK 默认开启; 流式读取不吃请求超时, 由看护线程到点强关流 */
+        private static byte[] download(String url) throws Rejected {
+            URI current = httpUrl(url.trim());
+            HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
+                    .followRedirects(HttpClient.Redirect.NEVER).build();
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            try {
+                for (int hop = 0; ; hop++) {
+                    HttpResponse<InputStream> resp = client.send(HttpRequest.newBuilder(current)
+                            .timeout(Duration.ofSeconds(600)).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+                    int st = resp.statusCode();
+                    Optional<String> location = resp.headers().firstValue("location");
+                    if (st >= 300 && st < 400 && location.isPresent()) {
+                        resp.body().close();
+                        if (hop >= MAX_REDIRECTS) {
+                            throw new Rejected(502, "download_failed", "跳转次数超过 " + MAX_REDIRECTS + " 次");
+                        }
+                        try {
+                            current = httpUrl(current.resolve(location.get()).toString());
+                        } catch (Rejected e) {
+                            throw new Rejected(502, "download_failed", "跳转到了非 http/https 地址");
+                        }
+                        continue;
+                    }
+                    if (st != 200) {
+                        resp.body().close();
+                        throw new Rejected(502, "download_failed", "下载失败: HTTP " + st);
+                    }
+                    OptionalLong declared = resp.headers().firstValueAsLong("content-length");
+                    if (declared.isPresent() && declared.getAsLong() > MAX_PAYLOAD) {
+                        throw new Rejected(413, "too_large", "升级包超过大小上限");
+                    }
+                    InputStream in = resp.body();
+                    Thread watchdog = new Thread(() -> {
+                        try {
+                            Thread.sleep(600_000);
+                            in.close();
+                        } catch (InterruptedException ignored) {
+                            // 正常读完: 看护解除
+                        } catch (IOException ignored) {
+                            // 流已关闭
+                        }
+                    }, "kisama-download-watchdog");
+                    watchdog.setDaemon(true);
+                    watchdog.start();
+                    try {
+                        byte[] chunk = new byte[256 * 1024];
+                        int n;
+                        while ((n = in.read(chunk)) != -1) {
+                            if (buf.size() + n > MAX_PAYLOAD) {
+                                throw new Rejected(413, "too_large", "升级包超过大小上限");
+                            }
+                            buf.write(chunk, 0, n);
+                        }
+                    } finally {
+                        watchdog.interrupt();
+                        in.close();
+                    }
+                    return buf.toByteArray();
+                }
+            } catch (Rejected e) {
+                throw e;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new Rejected(502, "download_failed", "下载被中断");
+            } catch (Exception e) {
+                throw new Rejected(502, "download_failed", "下载失败: " + e);
+            }
+        }
+
+        private static String jsonStr(String s) {
+            StringBuilder sb = new StringBuilder("\"");
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '"' || c == '\\') {
+                    sb.append('\\').append(c);
+                } else if (c < 0x20) {
+                    sb.append(String.format("\\u%04x", (int) c));
+                } else {
+                    sb.append(c);
+                }
+            }
+            return sb.append('"').toString();
+        }
+
+        /** 键值交替的扁平 JSON 对象; 值仅限字符串 / 数字 / null */
+        private static String json(Object... kv) {
+            StringBuilder sb = new StringBuilder("{");
+            for (int i = 0; i < kv.length; i += 2) {
+                Object v = kv[i + 1];
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(jsonStr(String.valueOf(kv[i]))).append(':')
+                        .append(v == null ? "null" : v instanceof String ? jsonStr((String) v) : v.toString());
+            }
+            return sb.append('}').toString();
+        }
+
+        /** 协议文件原子写 (同目录临时文件 + rename), 0600; 写不进去时静默, 管理器会按"未就绪"处理 */
+        private static void atomicWrite(Path path, byte[] data) throws IOException {
+            Path tmp = path.resolveSibling(path.getFileName() + "." + pid() + ".tmp");
+            if (POSIX) {
+                Files.createFile(tmp, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+                Files.write(tmp, data, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+            } else {
+                Files.write(tmp, data);
+            }
+            try {
+                moveReplacing(tmp, path, true);
+            } catch (IOException e) {
+                remove(tmp);
+                throw e;
+            }
+        }
+
+        /** rename 覆盖。Windows 上目标文件正被别的进程打开读取时 (panel 轮询状态, agent 就在读这些协议文件)
+         *  move 报拒绝访问 / 共享冲突, 属瞬时错误: 退避重试约 1s, 用尽仍失败才抛出 */
+        private static void moveReplacing(Path from, Path to, boolean atomic) throws IOException {
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    if (atomic) {
+                        try {
+                            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    } else {
+                        Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    return;
+                } catch (java.nio.file.FileSystemException e) {
+                    if (attempt >= 12) {
+                        throw e;
+                    }
+                    sleep(Math.min(25L * (attempt + 1), 100));
+                }
+            }
+        }
+
+        private static void writeJson(Path path, Object... kv) {
+            try {
+                atomicWrite(path, json(kv).getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                // 看护循环不因单个协议文件写失败中断: 只记日志
+                log("⚠️ 协议文件写入失败 " + path.getFileName() + ": " + e);
+            }
+        }
+
+        /** 读协议文件里的一个标量字段 (只服务本类自己写出的扁平对象): 字符串取内容, 数字取字面量, 缺失返回 "" */
+        private static String field(Path path, String key) {
+            String text;
+            try {
+                text = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                return "";
+            }
+            java.util.regex.Matcher m = FIELD_RE.matcher(text);
+            while (m.find()) {
+                if (m.group(1).equals(key)) {
+                    return m.group(2) != null ? m.group(2).replace("\\\"", "\"").replace("\\\\", "\\") : m.group(3);
+                }
+            }
+            return "";
+        }
+
+        private static long num(String literal) {
+            try {
+                return Long.parseLong(literal.trim());
+            } catch (NumberFormatException e) {
+                return 0;
+            }
+        }
+
+        private static void remove(Path path) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException ignored) {
+                // 删不掉不影响主流程
+            }
+        }
+
+        private static void log(String msg) {
+            System.err.println("[kisama-manager] " + msg);
+        }
+
+        private static void sleep(long ms) {
+            try {
+                Thread.sleep(ms);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        // ---------- 管理器一侧: main 入口 → 单实例 / 遗留清理 / 载荷准备 → 看护循环 ----------
+
+        static boolean hasAlone(String[] args) {
+            for (String a : args) {
+                if (ALONE.equals(a)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static String[] withoutAlone(String[] args) {
+            List<String> out = new ArrayList<>();
+            for (String a : args) {
+                if (!ALONE.equals(a)) {
+                    out.add(a);
+                }
+            }
+            return out.toArray(new String[0]);
+        }
+
+        static boolean signalled() {
+            return SIGNALLED.get();
+        }
+
+        static int run(String[] userArgs) {
+            Path launch = launchJar();
+            if (launch == null) {
+                log("无法确定启动 jar (管理器模式需以 java -jar 方式启动); 单进程模式请加 --alone");
+                return 2;
+            }
+            Supervisor s;
+            try {
+                Path data = dataDir();
+                Files.createDirectories(data);
+                s = new Supervisor(launch, data);
+            } catch (IOException | RuntimeException e) {
+                log("数据目录不可用: " + e + "; 请检查 KSTORE 路径, 或改用 --alone 启动");
+                return 2;
+            }
+
+            // ---- 单实例 + 清理上一任管理器遗留的子进程 (先于载荷刷新: 残留子进程可能正占用载荷文件) ----
+            long other = num(field(s.fPid, "manager_pid"));
+            if (other != 0 && other != s.myPid && pidAlive(other)
+                    && sameProcess(other, launch, field(s.fPid, "manager_start"))) {
+                log("已有管理器在运行 (pid " + other + "), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录");
+                return 2;
+            }
+            long stale = num(field(s.fPid, "agent_pid"));
+            if (stale != 0 && pidAlive(stale)) {
+                if (sameProcess(stale, s.payload, field(s.fPid, "agent_start"))) {
+                    log("清理上一任管理器遗留的子进程 (pid " + stale + ")");
+                    terminatePid(stale);
+                } else {
+                    log("登记的子进程 pid " + stale + " 已被其他进程复用, 不做清理");
+                }
+            }
+            writeJson(s.fPid, "manager_pid", s.myPid, "manager_start", s.myStart);
+            try {
+                ensurePayload(launch, s.payload);
+            } catch (IOException e) {
+                log("无法准备载荷 " + s.payload + ": " + e);
+                remove(s.fPid);
+                return 2;
+            }
+            s.cmd.add(javaBin());
+            for (String a : ManagementFactory.getRuntimeMXBean().getInputArguments()) { // JVM 参数原样下传 (-Xmx / -D / -javaagent)
+                if (!a.startsWith("-cp") && !a.startsWith("-classpath") && !a.startsWith("--class-path")) {
+                    s.cmd.add(a);
+                }
+            }
+            s.cmd.add("-jar");
+            s.cmd.add(s.payload.toString());
+            s.cmd.add(ALONE);
+            s.cmd.addAll(Arrays.asList(userArgs));
+            s.env.putAll(System.getenv());
+            s.env.put("KISAMA_HOME", launch.getParent().toString()); // 启动 jar 所在目录 (.env 基准)
+            s.env.put("KISAMA_MANAGED", s.data.toString());           // 协议目录: 子进程据此进入 managed 语义
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {   // TERM/INT: 收回子进程后 JVM 自行退出
+                SIGNALLED.set(true);
+                s.stopping = true;
+                s.killChild();
+            }, "kisama-manager-shutdown"));
+            log("管理模式启动: 子进程 = " + s.payload + "; 数据目录 = " + s.data + "; 单进程启动请加 --alone");
+            return s.loop();
+        }
+
+        /** 用户执行的那个 jar (java -jar 启动时即本类所在 jar); 无法确定返回 null */
+        private static Path launchJar() {
+            try {
+                Path self = Paths.get(kisama.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+                        .toAbsolutePath().normalize();
+                String name = self.getFileName() == null ? "" : self.getFileName().toString().toLowerCase(Locale.ROOT);
+                return Files.isRegularFile(self) && name.endsWith(".jar") ? self : null;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        /** 管理器数据目录 = KSTORE 文件所在目录, 与 initTaskStore 的 resolveSetting 同源 (真实环境变量 > 启动 jar
+         *  同目录 .env; 宿主烘焙值只在构造函数里, 管理器不构造 agent, 无从取得); off/0/none/false 或未设置取 $HOME/.tmp */
+        private static Path dataDir() {
+            String raw = DOTENV.getOrDefault("KSTORE", "").trim().toLowerCase(Locale.ROOT);
+            if (!(raw.isEmpty() || raw.equals("off") || raw.equals("0") || raw.equals("none") || raw.equals("false"))) {
+                Path store = Paths.get(raw).toAbsolutePath().normalize();
+                return store.getParent() != null ? store.getParent() : store;
+            }
+            return Paths.get(taskStoreHomeDir(), ".tmp");
+        }
+
+        private static String javaBin() {
+            String exe = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows") ? "java.exe" : "java";
+            Path bin = Paths.get(System.getProperty("java.home"), "bin", exe);
+            return Files.isRegularFile(bin) ? bin.toString()
+                    : ProcessHandle.current().info().command().orElse("java");
+        }
+
+        /** 载荷缺失、或启动 jar 比载荷更新 (手工替换 jar 后重启) 时把启动 jar 复制为载荷; 热升级后载荷比启动 jar 新, 保持不动 */
+        private static void ensurePayload(Path launch, Path payload) throws IOException {
+            long src = Files.getLastModifiedTime(launch).toMillis();
+            Long dst = Files.isRegularFile(payload) ? Files.getLastModifiedTime(payload).toMillis() : null;
+            if (dst != null && dst >= src) {
+                return;
+            }
+            Files.createDirectories(payload.getParent());
+            Path tmp = payload.resolveSibling(payload.getFileName() + "." + pid() + ".tmp");
+            Files.copy(launch, tmp, StandardCopyOption.REPLACE_EXISTING);
+            moveReplacing(tmp, payload, false);
+        }
+
+        /** 进程创建标识 (防 pid 复用): 取启动时刻的 epoch 毫秒, 平台不支持时返回 "" */
+        private static String procStart(long pid) {
+            return ProcessHandle.of(pid).map(ProcessHandle::info).flatMap(ProcessHandle.Info::startInstant)
+                    .map(i -> String.valueOf(i.toEpochMilli())).orElse("");
+        }
+
+        private static String cmdline(long pid) {
+            return ProcessHandle.of(pid).map(ProcessHandle::info).flatMap(ProcessHandle.Info::commandLine).orElse("");
+        }
+
+        /** pid 是否仍是登记时的那个进程 (防 pid 复用误杀/误判): 有创建标识时比对创建标识, 否则退回比对命令行是否含路径的文件名 */
+        private static boolean sameProcess(long pid, Path pathHint, String start) {
+            if (start != null && !start.isEmpty()) {
+                String current = procStart(pid);
+                return !current.isEmpty() && current.equals(start);
+            }
+            return cmdline(pid).contains(pathHint.getFileName().toString());
+        }
+
+        private static boolean pidAlive(long pid) {
+            return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+        }
+
+        /** 结束上一任遗留的子进程: 先 TERM 给 5s 宽限, 仍在则 KILL */
+        private static void terminatePid(long pid) {
+            ProcessHandle.of(pid).ifPresent(ProcessHandle::destroy);
+            long end = System.nanoTime() + 5_000_000_000L;
+            while (pidAlive(pid) && System.nanoTime() < end) {
+                sleep(100);
+            }
+            ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+        }
+
+        /** 管理器主循环的全部可变状态; 一个进程只会有一个实例 */
+        private static final class Supervisor {
+            final long myPid = pid();
+            final String myStart = procStart(myPid);
+            final Path launch;
+            final Path data;
+            final Path fPid, fReady, fSwitch, fLast, fNew, fBak, payload;
+            final List<String> cmd = new ArrayList<>();
+            final Map<String, String> env = new HashMap<>();
+            volatile Process child;
+            volatile boolean stopping;
+            boolean switchOK;
+            int fails;
+
+            Supervisor(Path launch, Path data) {
+                this.launch = launch;
+                this.data = data;
+                String base = "kisama-agent-" + END;
+                fPid = data.resolve(base + ".pid");
+                fReady = data.resolve(base + ".ready");
+                fSwitch = data.resolve(base + ".switch");
+                fLast = data.resolve(base + ".last");
+                fNew = data.resolve(base + ".new");
+                fBak = data.resolve(base + ".bak");
+                payload = data.resolve(base).resolve("agent.jar");
+            }
+
+            int loop() {
+                try {
+                    while (!stopping) {
+                        boolean gated = Files.exists(fSwitch);
+                        try {
+                            if (gated) {
+                                // 切换窗口: 新版本落位后拉起, 由 runChild 做健康门控。暂存文件缺失同样按安装失败处理 ——
+                                // 否则本轮会带着切换标记启动旧载荷, 稳定后被误记成一次成功的切换
+                                String from = field(fSwitch, "from");
+                                String to = field(fSwitch, "to");
+                                String reason = Files.exists(fNew) ? installNew() : "暂存文件 .new 缺失";
+                                if (reason == null) {
+                                    log("⬆️ 安装新版本 " + to + " (原 " + from + " 已备份)");
+                                } else {
+                                    writeJson(fLast, "result", "failed", "from", from, "to", to, "reason", reason,
+                                            "at", System.currentTimeMillis() / 1000);
+                                    remove(fSwitch);
+                                    log("❌ 安装 " + to + " 失败: " + reason);
+                                }
+                                gated = Files.exists(fSwitch); // 安装失败时标记已清除, 本轮按普通启动处理
+                            }
+                            Object[] r = runChild(gated);
+                            String outcome = (String) r[0];
+                            int code = (Integer) r[1];
+                            if ("stop".equals(outcome)) {
+                                break;
+                            }
+                            if (gated && !switchOK) {
+                                rollback(code < 0 ? "新版本未能在 " + READY_TIMEOUT_MS / 1000 + " 秒内稳定运行"
+                                        : "新版本启动后退出 (code=" + code + ")");
+                                fails = 0;
+                                pause(1000);
+                                continue;
+                            }
+                            if (code == EXIT_SWITCH) {
+                                continue; // 子进程已备好 .new: 下一轮安装并门控
+                            }
+                            if (code == EXIT_RESTART) {
+                                fails = 0;
+                                pause(300);
+                                continue;
+                            }
+                            fails++;
+                            long delay = (long) Math.min(BACKOFF_MAX_S, Math.pow(2, Math.min(fails - 1, 6)));
+                            log("子进程已退出 (code=" + code + "), " + delay + " 秒后重启");
+                            pause(delay * 1000);
+                        } catch (Exception e) {
+                            // 看护循环不能被单次异常打断 (否则子进程失去看护): 收回可能在跑的子进程; 切换窗口内
+                            // 出错一律回滚, 保证在役的仍是经过验证的版本; 随后按崩溃退避重来
+                            log("管理器异常: " + e);
+                            killChild();
+                            if (gated && !switchOK) {
+                                rollback("管理器异常: " + e);
+                            }
+                            fails++;
+                            pause((long) Math.min(BACKOFF_MAX_S, Math.pow(2, Math.min(fails - 1, 6))) * 1000);
+                        }
+                    }
+                } finally {
+                    stopping = true;
+                    killChild();
+                    remove(fPid);
+                    log("管理器已停止");
+                }
+                return 0;
+            }
+
+            /** 拉起并看护一次; 返回 {outcome, 退出码}, outcome ∈ exit / not_ready / rollback / stop */
+            private Object[] runChild(boolean gated) {
+                switchOK = false;
+                remove(fReady);
+                Process p;
+                try {
+                    ProcessBuilder pb = new ProcessBuilder(cmd);
+                    pb.environment().putAll(env);
+                    p = pb.inheritIO().start(); // stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
+                } catch (IOException e) {
+                    log("无法拉起子进程: " + e);
+                    return new Object[]{"not_ready", -1};
+                }
+                child = p;
+                long childPid = p.pid();
+                writeJson(fPid, "manager_pid", myPid, "manager_start", myStart,
+                        "agent_pid", childPid, "agent_start", procStart(childPid));
+                long started = System.nanoTime();
+                Long readyAt = null;
+                while (!stopping) {
+                    if (!p.isAlive()) {
+                        int code = p.exitValue();
+                        if (readyAt == null) {
+                            log("子进程启动失败 (未就绪即退出, code=" + code + ")");
+                            return new Object[]{"not_ready", code};
+                        }
+                        if (gated && !switchOK) {
+                            return new Object[]{"rollback", code};
+                        }
+                        return new Object[]{"exit", code};
+                    }
+                    long now = System.nanoTime();
+                    if (readyAt == null) {
+                        if (num(field(fReady, "pid")) == childPid) {
+                            readyAt = now;
+                        } else if (now - started > READY_TIMEOUT_MS * 1_000_000L) {
+                            log("子进程 " + (now - started) / 1_000_000_000L + " 秒内未就绪, 终止后重试");
+                            killChild();
+                            return new Object[]{"not_ready", -1};
+                        }
+                    } else {
+                        if (gated && !switchOK && now - readyAt >= STABLE_WINDOW_MS * 1_000_000L) {
+                            switchOK = true;
+                            String from = field(fSwitch, "from");
+                            String to = field(fSwitch, "to");
+                            remove(fSwitch);
+                            writeJson(fLast, "result", "ok", "from", from, "to", to, "at", System.currentTimeMillis() / 1000);
+                            fails = 0;
+                            log("✅ 已切换到 " + to + " (原 " + from + ")");
+                        }
+                        if (now - readyAt >= STABLE_RESET_MS * 1_000_000L) {
+                            fails = 0;
+                        }
+                    }
+                    sleep(250);
+                }
+                killChild();
+                return new Object[]{"stop", 0};
+            }
+
+            private void killChild() {
+                Process p = child;
+                if (p == null || !p.isAlive()) {
+                    return;
+                }
+                p.destroy();
+                try {
+                    if (!p.waitFor(STOP_GRACE_MS, TimeUnit.MILLISECONDS)) {
+                        p.destroyForcibly().waitFor();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    p.destroyForcibly();
+                }
+            }
+
+            /** 现载荷 → .bak, .new → 载荷 (rename 原子落位); 返回 null 表示成功, 否则为失败原因 */
+            private String installNew() {
+                // 现载荷 → .bak, .new → 载荷 (rename 落位, 遇瞬时占用自动重试); 返回 null 表示成功
+                Path tmp = fBak.resolveSibling(fBak.getFileName() + "." + myPid + ".tmp");
+                try {
+                    Files.copy(payload, tmp, StandardCopyOption.REPLACE_EXISTING);
+                    moveReplacing(tmp, fBak, false);
+                    moveReplacing(fNew, payload, false);
+                    return null;
+                } catch (IOException e) {
+                    return String.valueOf(e);
+                }
+            }
+
+            private void rollback(String reason) {
+                // 回滚自身也不能抛: 它会在看护循环的异常兜底里被调用
+                try {
+                    String from = field(fSwitch, "from");
+                    String to = field(fSwitch, "to");
+                    writeJson(fLast, "result", "rolled_back", "from", from, "to", to, "reason", reason,
+                            "at", System.currentTimeMillis() / 1000);
+                    if (Files.exists(fBak)) {
+                        try {
+                            moveReplacing(fBak, payload, false);
+                        } catch (IOException e) {
+                            log("⚠️ 回滚失败, 无法还原上一版: " + e);
+                        }
+                    }
+                    remove(fSwitch);
+                    log("⏪ 切换到 " + to + " 失败 (" + reason + "), 已回滚到 " + from);
+                } catch (Exception e) {
+                    log("⚠️ 回滚过程出错: " + e);
+                }
+            }
+
+            /** 可被停止信号立即打断的休眠 */
+            private void pause(long ms) {
+                long end = System.nanoTime() + ms * 1_000_000L;
+                while (!stopping && System.nanoTime() < end) {
+                    sleep(50);
+                }
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        if (!Manager.hasAlone(args)) {
+            // 管理器模式 (0.7.3, docs/API.MD 十五): 到此为止, 不构造 agent (第三方依赖 / 配置 / 路由一概不执行),
+            // 由 Manager 拉起 "java -jar <载荷> --alone" 子进程并看护; 单进程启动请带 --alone
+            int code = Manager.run(Manager.withoutAlone(args));
+            if (code != 0) {
+                System.exit(code);
+            } else if (!Manager.signalled()) {
+                Runtime.getRuntime().halt(0); // 外层类静态初始化若留下非守护线程, 也不让空转的管理器进程滞留
+            }
+            return;
+        }
         kisama agent = new kisama();
         agent.start();
         Thread.currentThread().join();
@@ -4656,27 +5567,6 @@ public class kisama {
         return ".";
     }
 
-    // 🔐 A-1 路径边界校验 (唯一权威实现): 基于 toRealPath 判断目标是否位于 FILE_ROOT 之内。
-    // 防御: 兄弟目录逃逸(../sibling)、绝对路径/盘符/UNC、FileRoot 降级为相对路径、symlink 逃逸。
-    // 对尚不存在的目标 (上传/新建), 校验其最深已存在祖先的 real path, 剩余段为纯名称拼接。
-    private boolean isPathInsideFileRoot(Path p) {
-        try {
-            Path rootReal = Paths.get(this.FILE_ROOT).toAbsolutePath().toRealPath();
-            Path abs = p.toAbsolutePath().normalize();
-            Path probe = abs;
-            // NOFOLLOW 让悬空链接也作为已存在祖先参与 realpath 校验, 避免后续写入跟随链接逃逸。
-            while (!Files.exists(probe, LinkOption.NOFOLLOW_LINKS)) {
-                Path parent = probe.getParent();
-                if (parent == null) return false;
-                probe = parent;
-            }
-            Path cleanedReal = probe.toRealPath().resolve(probe.relativize(abs)).normalize();
-            return cleanedReal.startsWith(rootReal);
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
     // ========== File API 契约辅助 (G-1/G-2/G-3) ==========
 
     private static String fileExceptionMessage(Throwable ex) {
@@ -4778,9 +5668,6 @@ public class kisama {
         } catch (Exception ex) {
             return fileBatchItem(from, to, "failed", fileExceptionMessage(ex));
         }
-        if (!isPathInsideFileRoot(src) || !isPathInsideFileRoot(dst)) {
-            return fileBatchItem(from, to, "denied", "path outside file root");
-        }
         try {
             // NOFOLLOW_LINKS 与 Go os.Lstat 对齐: 悬空链接也算存在, 由实际操作报告失败。
             Files.readAttributes(src, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
@@ -4859,7 +5746,7 @@ public class kisama {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                // 不跟随目录树内的符号链接, 避免越出 FILE_ROOT 读取链接目标。
+                // 不跟随目录树内的符号链接: 原样复制链接本身, 防止把链接目标的大量内容带入副本。
                 Files.copy(file, dst.resolve(src.relativize(file)), LinkOption.NOFOLLOW_LINKS);
                 return FileVisitResult.CONTINUE;
             }
@@ -4948,7 +5835,7 @@ public class kisama {
     private static final long ZIP_MAX_TOTAL_BYTES = 512L * 1024 * 1024;
     private static final int ZIP_MAX_LISTED_FILES = 500;
 
-    // 沙箱内相对显示路径 (沙箱根显示为 ".")
+    // 以 FILE_ROOT 为基准的相对显示路径 (根外带 ../, 根显示为 ".")
     private String relDisplay(Path p) {
         try {
             String rel = Paths.get(this.FILE_ROOT).toAbsolutePath().relativize(p.toAbsolutePath()).toString();
@@ -5059,7 +5946,6 @@ public class kisama {
         boolean flat = Boolean.TRUE.equals(body.get("flat"));
 
         Path zipPath = Paths.get(this.FILE_ROOT).resolve(Objects.toString(body.get("path"))).normalize();
-        if (!isPathInsideFileRoot(zipPath)) halt(403);
         BasicFileAttributes targetAttrs = null;
         try {
             targetAttrs = Files.readAttributes(zipPath, BasicFileAttributes.class);
@@ -5094,10 +5980,6 @@ public class kisama {
                     src = Paths.get(this.FILE_ROOT).resolve(item).normalize();
                 } catch (Exception ex) {
                     results.add(zipItemError(item, ex, 0));
-                    continue;
-                }
-                if (!isPathInsideFileRoot(src)) {
-                    results.add(zipItemRes(item, "error", 0, "path outside file root"));
                     continue;
                 }
                 BasicFileAttributes attrs;
@@ -5447,8 +6329,9 @@ public class kisama {
         }
     }
 
-    // 目标不存在时解析最深已存在祖先的真实路径, 并补齐缺失尾段; 悬空/循环链接不可作为安全祖先。
-    private static boolean isRealPathInsideFileRoot(Path target, Path rootReal) throws IOException {
+    // 目标不存在时解析最深已存在祖先的真实路径, 并检查是否仍位于 baseReal 目录之内 (解压时防 zip-slip);
+    // 悬空/循环链接不可作为安全祖先。
+    private static boolean isRealPathInsideDirectory(Path target, Path baseReal) throws IOException {
         Path absolute = target.toAbsolutePath().normalize();
         Path probe = absolute;
         while (!Files.exists(probe, LinkOption.NOFOLLOW_LINKS)) {
@@ -5457,17 +6340,16 @@ public class kisama {
             probe = parent;
         }
         Path cleanedReal = probe.toRealPath().resolve(probe.relativize(absolute)).normalize();
-        return cleanedReal.startsWith(rootReal);
+        return cleanedReal.startsWith(baseReal);
     }
 
-    // 解压 ZIP: 缺省解压到 zip 所在目录; 词法 zip-slip 与真实路径越界计入 skipped;
+    // 解压 ZIP: 缺省解压到 zip 所在目录; 词法 zip-slip 与真实路径越出目标目录计入 skipped;
     // 限额按实际写出字节执行, 任何条目读取/创建/写入/关闭失败均返回 500 并清理不完整目标。
     private String fileUnzipImpl(Map<String, Object> body) {
         if (body == null || body.get("path") == null || body.get("path").toString().isBlank()) {
             halt(400, this.gson.toJson(Map.of("status", "error", "message", "path required")));
         }
         Path zipPath = Paths.get(this.FILE_ROOT).resolve(Objects.toString(body.get("path"))).normalize();
-        if (!isPathInsideFileRoot(zipPath)) halt(403);
         BasicFileAttributes zipAttrs;
         try {
             zipAttrs = Files.readAttributes(zipPath, BasicFileAttributes.class);
@@ -5486,7 +6368,6 @@ public class kisama {
         Object destObj = body.get("dest_path");
         if (destObj != null && !destObj.toString().isBlank()) {
             dest = Paths.get(this.FILE_ROOT).resolve(destObj.toString()).normalize();
-            if (!isPathInsideFileRoot(dest)) halt(403);
             BasicFileAttributes destAttrs = null;
             try {
                 destAttrs = Files.readAttributes(dest, BasicFileAttributes.class);
@@ -5534,7 +6415,7 @@ public class kisama {
         }
 
         try (FileChannel channel = FileChannel.open(zipPath, StandardOpenOption.READ)) {
-            Path rootReal = Paths.get(this.FILE_ROOT).toAbsolutePath().toRealPath();
+            Path destReal = dest.toAbsolutePath().toRealPath();
             for (ZipCentralEntry entry : entries) {
                 String name = entry.name.replace('\\', '/');
                 if (name.endsWith("/")) continue; // 目录条目: 按需由父级 createDirectories 创建
@@ -5589,7 +6470,7 @@ public class kisama {
                     continue;
                 }
                 try {
-                    if (!isRealPathInsideFileRoot(out, rootReal)) {
+                    if (!isRealPathInsideDirectory(out, destReal)) {
                         skipped++;
                         continue;
                     }
@@ -6923,7 +7804,6 @@ public class kisama {
 
     private List<Map<String, Object>> listFiles(String dirPath, boolean recursive) throws IOException {
         Path dir = Paths.get(this.FILE_ROOT).resolve(dirPath).normalize();
-        if (!isPathInsideFileRoot(dir)) throw new IOException("Access denied");
         List<Map<String, Object>> out = new ArrayList<>();
         if (!Files.exists(dir)) return out;
         try (var stream = Files.list(dir)) {

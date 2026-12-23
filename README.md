@@ -18,17 +18,20 @@ Kisama_Panel 的代理端（agent）。在被管机器上常驻运行，把系�
 
 ### 运行与端口
 
-各实现均为单进程启动，缺省监听 `8000` 端口：
+各实现缺省监听 `8000` 端口。**0.7.3 起缺省以管理器模式启动**（管理器进程看护 agent 子进程）；加 `--alone` 则是与此前完全一致的单进程启动：
 
 ```bash
-python py/agent.py          # Python
-node js/agent.js            # Node.js
-./agent                     # Go 单二进制
-java -jar kisama.jar        # Java / Java11
+python py/agent.py          # Python（管理器模式）
+node js/agent.js            # Node.js（管理器模式）
+./agent                     # Go 单二进制（管理器模式）
+java -jar kisama.jar        # Java / Java11（管理器模式）
+
+python py/agent.py --alone  # 单进程模式（各端写法相同）
 ```
 
 - 监听端口经环境变量指定，优先级 `KPORT` > `PORT` > `SERVER_PORT`，均未设置时为 8000；`HOST` 控制绑定地址。
 - `DEBUG=true` 进入调试模式（日志全量、响应明文并下发密钥），仅供排查，生产环境禁用。
+- 管理器只用标准库，不加载任何业务依赖：agent 子进程崩溃按 1~60 秒退避重启、启动 120 秒内未监听视为失败、停止时回收子进程；协议文件放在 `KSTORE` 所在目录（未设置时为 `$HOME/.tmp`）。详见下文「动态升级与管理器模式」与 `docs/API.MD` 十五。
 
 ### 获取产物
 
@@ -38,7 +41,7 @@ java -jar kisama.jar        # Java / Java11
 
 ### `.env` 自举文件
 
-容器 / 托管环境不便注入环境变量时，把 `.env` 与可执行文件放同一目录即可完成全部配置（`KPORT`、`KMODE`、`KSTORE_KEY`、`LOG_LEVEL` 等全部环境变量）。解析规则：真实环境变量优先，`.env` 只填补空缺；支持 `#` 注释行与 `export ` 前缀、成对引号剥离；不处理行内注释（保护含 `#` 的值）。五端实现逐条一致（py / js / java / java11 既有，0.6.2 起 Go 补齐）。
+容器 / 托管环境不便注入环境变量时，把 `.env` 与可执行文件放同一目录即可完成全部配置（`KPORT`、`KMODE`、`KSTORE_KEY`、`LOG_LEVEL` 等全部环境变量）。解析规则：真实环境变量优先，`.env` 只填补空缺；支持 `#` 注释行与 `export ` 前缀、成对引号剥离；不处理行内注释（保护含 `#` 的值）。五端实现逐条一致（py / js / java / java11 既有，0.6.2 起 Go 补齐）。管理器模式下的 go / java / java11 实际运行的是数据目录里的载荷副本，`.env` 仍从启动文件所在目录读取。
 
 ### 服务化部署（Go 版）
 
@@ -47,6 +50,7 @@ java -jar kisama.jar        # Java / Java11
 - 探测 init 系统注册服务（systemd / OpenRC），无 root 或无 init 时退化为 setsid + nohup 后台启动；
 - 自动拉取最新 release 二进制（版本号取正式版与预发布版中更大者），直连失败自动回退 GitHub 加速链（ghproxy 系镜像 / jsDelivr，`KISAMA_GH_MIRROR` 显式覆盖）；
 - 未注入 `KSTORE_KEY` 时自动生成随机密钥写入同目录 `agent.env`（该部署形态下任务持久化默认启用）。
+- 0.7.3 起服务以管理器模式运行（启动的二进制是管理器，实际服务进程是数据目录里的载荷副本）；`stop` / `status` / `remove` 已按此识别载荷进程，`status` 会额外显示"运行载荷"一行。
 
 ```bash
 sh go/kisama_service.sh help     # 指令与选项完整说明
@@ -69,6 +73,7 @@ sh go/kisama_service.sh start --dir /opt/kisama --port 8000
 | 超级终端 | `/api/ws/*`（WebSocket） | 完整双向 PTY 终端，见下文 |
 | 临时密钥 | `GET /api/tempkey` | 第三方临时授权（含扁平 `mcp_token` / `mcp_expires_at`），见下文 |
 | MCP | `POST /mcp`、`/api/mcp` | MCP Streamable HTTP JSON-RPC 端点（工具按端过滤），见下文与 `docs/mcp.MD` |
+| 动态升级 | `GET`/`POST /api/upgrade`、`POST /api/restart` | 在线切换版本 / 重启（管理器模式，0.7.3 起，仅控制端静态密钥），见下文 |
 
 任务由 agent 本地调度执行，控制端不必在线；核心能力五端（py / js / go / java / java11）行为一致。
 
@@ -112,6 +117,16 @@ export KSTORE=$HOME/.tmp/store.enc          # 可选：存储路径；KSTORE=off
 - fail-closed：无密钥或密钥非法时持久化自动关闭，绝不降级明文落盘，其余功能不受影响；存储文件损坏或密钥不匹配时自动隔离改名（`store.enc.bad-*`）并以空任务启动。
 - 更换 `KSTORE_KEY` 后旧存储无法解密（任务丢失，需重新下发）。
 - 经 `kisama_service.sh` / `ps1` 部署服务时未注入密钥会自动生成（见上节），该形态下默认启用。
+
+### 动态升级与管理器模式（0.7.3 起）
+
+不带 `--alone` 启动时，代理端是"管理器 + agent"两个进程：管理器在入口最早期分流、只依赖标准库，拉起 agent 子进程（`<载荷> --alone`）并看护，业务逻辑全部在子进程里，子进程怎么坏都连累不到管理器。
+
+- **`POST /api/upgrade`**：把代理切到新版本。`path`（先用文件上传接口把升级包传到 `GET /api/upgrade` 给出的 `staging` 路径）或 `url`（agent 自行下载，仅 http/https）二选一，`sha256` 必填并按原始字节校验；新版本就绪并稳定 30 秒才算成功，否则自动回滚到上一版，结果查 `GET /api/upgrade` 的 `pending` / `last`。
+- **`POST /api/restart`**：请求管理器重启 agent 进程（重新读取 `.env`、重新注册隧道）。
+- 两个 POST **仅接受控制端静态密钥签名**（临时密钥 / MCP 持有者一律 403）；`--alone` 模式下返回 409。
+- py / js 的载荷就是启动文件本身（升级原地覆盖，url 模式会按控制端同款格式补回文件头里的环境变量）；go / java / java11 的载荷是数据目录里的副本（启动文件保持原样）。
+- 热升级不安装新依赖；升级瞬间在途请求与终端会话中断。契约全文见 `docs/API.MD` 十五。
 
 ## 公网接入：KMODE 启动模式
 
@@ -269,12 +284,13 @@ KHUB_PUBLIC_URL=https://实际公网基址
 | KISAMA_DNS 加密 DNS | ✅ | ✅ | ✅ | ✅ | ❌（无 DoH） | ❌ |
 | baseinfo marks（主机探测） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | MCP Streamable HTTP（工具 / 资源） | ✅（35 / 6） | ✅（35 / 6） | ✅（24 / 3） | ✅（35 / 6） | ✅（35 / 6） | ✅（15 / 2） |
+| 管理器模式与动态升级（`/api/upgrade`、`/api/restart`） | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 
 > PHP 端不在本仓库（独立分发），提供核心 API 与 tempkey（含 short 格式）的兼容实现，主机探测 marks 同步实现；MCP 提供 15 工具 / 2 资源（baseinfo / status / exec / 12 个文件工具，无任务 / Argo / Hub / 反代配置能力，emulator 副本按既有契约省略 `marks`）；无 KMODE / KSTORE / hub / 隧道能力。
 
 ## 相关仓库与文档
 
-- `docs/API.MD` — API 契约权威文档：全部端点定义、签名与加密协议、KMODE 与 hub 中继协议全量细节、MCP 契约（十四）；
+- `docs/API.MD` — API 契约权威文档：全部端点定义、签名与加密协议、KMODE 与 hub 中继协议全量细节、MCP 契约（十四）、动态升级与管理器模式（十五）；
 - `docs/mcp.MD` — MCP 接入手册：凭证获取、客户端配置与 curl 示例、工具/资源目录、限制、错误速查、安全警告、PHP 部署补充；
 - `UPDATE.MD` — 变更台账：每批次落地的可对账记录（路径、行号、命令、哈希）；
 - [kisama-panel](https://github.com/liveqte/kisama-panel) — 控制面板（本 agent 的主要控制端）；
