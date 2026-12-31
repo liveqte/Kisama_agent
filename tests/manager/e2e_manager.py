@@ -28,6 +28,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -141,6 +142,21 @@ def digest(path, algo="sha256"):
         return hashlib.new(algo, f.read()).hexdigest()
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def port_serves(port, timeout=2):
+    """目标端口是否由本次测试的管理器子进程应答 (连不上/超时一律按 False, 不抛)"""
+    try:
+        status, _ = http_json(port, "GET", "/api/upgrade", timeout=timeout)
+        return status == 200
+    except OSError:
+        return False
+
+
 def inject_header(end, content):
     """按 panel buildJsEnvHeader / buildPyEnvHeader 的格式给载荷加文件头 (模拟 panel 部署定制包)"""
     if end == "node":
@@ -155,10 +171,22 @@ def inject_header(end, content):
 
 
 def header_values(end, content):
-    """提取载荷文件头里 HEADER_MARKER_KEY 的全部取值 (出现次数用于判断是否被二次注入)"""
-    pattern = (r'^process\.env\["KNAME"\]="([^"]*)";?$' if end == "node"
-               else r'^_os\.environ\["KNAME"\] = "([^"]*)";?$')
-    return re.findall(pattern, content, flags=re.MULTILINE)
+    """提取载荷文件头里 HEADER_MARKER_KEY 的全部取值 (出现次数用于判断是否被二次注入)。
+    文件头允许同一行串多个赋值 (panel buildJsEnvHeader 把多条串在一行), 故按整行形态 + 逐对解析。"""
+    if end == "node":
+        line_re = re.compile(r'^[\t ]*(?:process\.env\["(?:[^"\\]|\\.)*"\]\s*=\s*"(?:[^"\\]|\\.)*"\s*;?[\t ]*)+$')
+        pair_re = re.compile(r'process\.env\["((?:[^"\\]|\\.)*)"\]\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?')
+    else:
+        line_re = re.compile(r'^[\t ]*(?:_os\.environ\["(?:[^"\\]|\\.)*"\]\s*=\s*"(?:[^"\\]|\\.)*"\s*;?[\t ]*)+$')
+        pair_re = re.compile(r'_os\.environ\["((?:[^"\\]|\\.)*)"\]\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?')
+    values = []
+    for line in content.split("\n"):
+        if not line_re.match(line):
+            continue
+        for key, value in pair_re.findall(line):
+            if json.loads('"' + key + '"') == HEADER_MARKER_KEY:
+                values.append(json.loads('"' + value + '"'))
+    return values
 
 
 class FileServer:
@@ -240,7 +268,7 @@ class Ctx:
         cmd += ["--alone"] if alone else []
         proc_env = {k: v for k, v in os.environ.items()
                     if k not in ("KISAMA_MANAGED", "KISAMA_HOME", "PORT", "SERVER_PORT", "KSTORE", "KISAMA_DNS")}
-        proc_env.update(DEBUG="true", KPORT=str(self.port), KSTORE=os.path.join(self.data, "store.enc"), LOG_LEVEL="3",
+        proc_env.update(DEBUG="true", KPORT=str(self.port), KSTORE=self.data, LOG_LEVEL="3",
                         ECDSA_PUBKEY=TEST_ECDSA_PUBKEY, ECIES_PUBKEY=TEST_ECIES_PUBKEY)
         for key in drop_env:                                # 场景需要"某变量没设"时从这里摘掉
             proc_env.pop(key, None)
@@ -281,7 +309,8 @@ class Ctx:
 
 
 def run_data_dir(ctx):
-    """数据目录口径: <DATA> = KSTORE 文件所在目录, 且 KSTORE 可以只写在启动文件同目录的 .env 里。
+    """数据目录口径 (0.7.4 定义): <DATA> = KSTORE 根目录 (默认 $HOME/.tmp; 兼容旧语义 store.enc 路径取
+    所在目录), 且 KSTORE 可以只写在启动文件同目录的 .env 里。
     go/java/java11 的子进程是从数据目录里的载荷副本启动的, 能找回那份 .env 全靠管理器注入的 KISAMA_HOME ——
     这里连 KPORT 都不给环境变量 (只写进 .env): 子进程监听到了预期端口, 整条链路就通了"""
     args, ck, port = ctx.args, ctx.check, ctx.port
@@ -306,13 +335,126 @@ def run_data_dir(ctx):
         wait_for(lambda: not any(p and pid_alive(p) for p in pids), 15)
 
     envdata = os.path.join(ctx.tmp, "envdata")
-    run_case("D1 KSTORE 仅写在启动文件同目录的 .env", f"KSTORE={os.path.join(envdata, 'store.enc')}\nKPORT={port}\n",
-             envdata)
+    run_case("D1 KSTORE 仅写在启动文件同目录的 .env (根目录)", f"KSTORE={envdata}\nKPORT={port}\n", envdata)
+    legacydata = os.path.join(ctx.tmp, "legacydata")
+    run_case("D1b 旧语义 KSTORE=<dir>/store.enc 兼容 (取所在目录)",
+             f"KSTORE={os.path.join(legacydata, 'store.enc')}\nKPORT={port}\n", legacydata)
     home = os.path.join(ctx.tmp, "home")                    # HOME 指进临时目录: 缺省目录落在沙盒内, 不碰真实用户目录
     os.makedirs(home)                                      # HOME 本身要存在 (各端找不到存在的 HOME 会回退 cwd/.tmp)
     run_case("D2 .env 里 KSTORE=off (等价未设置) → 缺省 $HOME/.tmp", f"KSTORE=off\nKPORT={port}\n",
              os.path.join(home, ".tmp"), env={"USERPROFILE": home, "HOME": home})
     os.remove(dotenv)
+
+
+def run_port_change(ctx):
+    """改端口配置后重启子进程应立即生效 (无需重启管理器):
+    - .env 里的 KPORT 改动 → POST /api/restart 后新子进程按新端口监听 (五端);
+    - py/js 文件头里的 KPORT 改动 → restart 后新端口生效; 删掉文件头 KPORT 改用 .env 时,
+      管理器启动时被文件头写进自身环境的旧值不得压住子进程 (真实环境变量优先契约不变)。
+    这里全程不给真实环境变量 KPORT (drop_env), 让文件头/.env 成为唯一来源。"""
+    args, ck, port = ctx.args, ctx.check, ctx.port
+    base = ctx.base
+    store = ctx.data
+    dotenv = os.path.join(ctx.cwd, ".env")
+    print(f"== 端口配置热更新 (重启子进程生效): {args.end} ==", flush=True)
+    # 只对 py/js (明文载荷) 备份/还原启动文件; go/java/java11 是二进制/jar, 本段仅走 .env 路径 (P1)
+    orig_launch = None
+    if args.end in TEXT_ENDS:
+        with open(ctx.launch, "r", encoding="utf-8", newline="") as f:
+            orig_launch = f.read()
+
+    def clear_ready():
+        try:
+            os.remove(base + ".ready")
+        except OSError:
+            pass
+
+    def wait_ready(not_in=()):
+        def fresh():
+            info = ctx.read(".ready", base)
+            pid = info.get("pid") if info else None
+            return pid if pid and pid not in not_in else None
+        return wait_for(fresh, WAIT)
+
+    def stop_and_wait(*pids):
+        ctx.stop_all(*pids)
+        wait_for(lambda: not any(p and pid_alive(p) for p in pids), 15)
+        clear_ready()                        # 清掉上一段场景的 .ready, 后续 run_managed 不从旧记录起跑
+
+    # ---- P1: 五端 .env 的 KPORT 改动后 /api/restart 生效 ----
+    port_a, port_b = port, free_port()
+    with open(dotenv, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"KSTORE={store}\nKPORT={port_a}\n")
+    ctx.start(drop_env=("KPORT", "KSTORE"))
+    pid1 = wait_ready()
+    ck.ok("P1 .env 端口启动就绪 (端口 A)", bool(pid1) and port_serves(port_a), f"pid={pid1} portA={port_a}")
+    with open(dotenv, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"KSTORE={store}\nKPORT={port_b}\n")
+    status, body = http_json(port_a, "POST", "/api/restart")
+    pid2 = wait_ready((pid1,))
+    ck.ok("P1 改 .env 的 KPORT 后 POST /api/restart 受理并换新子进程",
+          status == 200 and bool(pid2), f"{status} {body} pid {pid1}→{pid2}")
+    ck.ok("P1 新子进程改用 .env 的新端口 (端口 B); 旧端口 A 不再监听",
+          wait_for(lambda: port_serves(port_b), 30) and not port_serves(port_a),
+          f"portA={port_a} portB={port_b}")
+    stop_and_wait(pid1, pid2)
+    if os.path.exists(dotenv):
+        os.remove(dotenv)
+
+    # ---- P2 (仅 py/js 文件头注入端): 文件头 KPORT 改动 → restart 生效; 去头改 .env 不被旧值压住 ----
+    if args.end not in TEXT_ENDS:
+        return
+    with open(args.source, "r", encoding="utf-8", newline="") as f:
+        raw = f.read()
+
+    def headered(port_value):
+        if args.end == "node":
+            shebang = "#!/usr/bin/env node"
+            body = raw.replace(shebang, "", 1)
+            return (shebang + "\n" + f'process.env["KPORT"]="{port_value}";process.env["KNAME"]="{HEADER_MARKER}";\n'
+                    + body.lstrip("\n"))
+        block = (f'import os as _os\n_os.environ["KPORT"] = "{port_value}"\n'
+                 f'_os.environ["{HEADER_MARKER_KEY}"] = "{HEADER_MARKER}"\n')
+        if raw.startswith("#!"):
+            nl = raw.index("\n")
+            return raw[:nl + 1] + block + raw[nl + 1:]
+        return block + raw
+
+    port_c = free_port()
+    with open(ctx.launch, "w", encoding="utf-8", newline="") as f:
+        f.write(headered(port_a))
+    with open(dotenv, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"KSTORE={store}\n")          # 数据目录固定到 ctx.data (KPORT 由文件头给出)
+    clear_ready()
+    ctx.start(drop_env=("KPORT", "KSTORE"))
+    pid1 = wait_ready()
+    ck.ok("P2 文件头 KPORT=端口 A 启动就绪", bool(pid1) and port_serves(port_a), f"pid={pid1} portA={port_a}")
+    with open(ctx.launch, "w", encoding="utf-8", newline="") as f:
+        f.write(headered(port_b))
+    status, body = http_json(port_a, "POST", "/api/restart")
+    pid2 = wait_ready((pid1,))
+    ck.ok("P2 改文件头 KPORT 后 /api/restart 受理并换新子进程",
+          status == 200 and bool(pid2), f"{status} {body} pid {pid1}→{pid2}")
+    ck.ok("P2 新子进程改用文件头的新端口 (端口 B); 旧端口 A 不再监听",
+          wait_for(lambda: port_serves(port_b), 30) and not port_serves(port_a),
+          f"portA={port_a} portB={port_b}")
+    # 去掉文件头 KPORT, 改用 .env 的端口 C: 管理器启动时被文件头写进自身环境的旧值不得压住子进程
+    with open(ctx.launch, "w", encoding="utf-8", newline="") as f:
+        f.write(raw)
+    with open(dotenv, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"KPORT={port_c}\n")
+    status, body = http_json(port_b, "POST", "/api/restart")
+    pid3 = wait_ready((pid1, pid2))
+    ck.ok("P2 去文件头 KPORT 并写 .env 新端口后 restart 受理",
+          status == 200 and bool(pid3), f"{status} {body} pid {pid2}→{pid3}")
+    ck.ok("P2 子进程改用 .env 的端口 C (旧文件头值不再固化在环境变量里)",
+          wait_for(lambda: port_serves(port_c), 30) and not port_serves(port_b),
+          f"portB={port_b} portC={port_c}")
+    stop_and_wait(pid1, pid2, pid3)
+    if os.path.exists(dotenv):
+        os.remove(dotenv)
+    with open(ctx.launch, "w", encoding="utf-8", newline="") as f:
+        f.write(orig_launch)                    # 还原启动文件, 后续 run_managed 以此为基线
 
 
 def run_alone(ctx):
@@ -415,9 +557,12 @@ def run_managed(ctx):
     # S6 url 模式: 原始产物 (无文件头) + 跟随 302 + 请求 env 覆盖
     srv = FileServer(raw_source)
     prev = ctx.read(".last")
+    s6_env = {HEADER_MARKER_KEY: HEADER_OVERRIDE}
+    if args.end in TEXT_ENDS:
+        s6_env["KPORT"] = str(port)          # 白名单含 KPORT: url 模式 env 可注入端口且随新载荷文件头保留
     status, body = http_json(port, "POST", "/api/upgrade", {
         "version": f"{HIGH}.0.3", "url": srv.url + "/redirect",
-        "sha256": hashlib.sha256(raw_source).hexdigest(), "env": {HEADER_MARKER_KEY: HEADER_OVERRIDE}})
+        "sha256": hashlib.sha256(raw_source).hexdigest(), "env": s6_env})
     ck.ok("S6 POST /api/upgrade (url, 经 302 跳转): 受理", status == 200 and isinstance(body, dict)
           and body.get("result") == "switching", f"{status} {body}")
     result = ctx.next_last(prev)
@@ -431,6 +576,9 @@ def run_managed(ctx):
               f"文件头条目={values}")
         offset = text.find('["%s"]' % HEADER_MARKER_KEY)
         ck.ok("S6 文件头位于文件顶部 (早于 agent 代码)", 0 <= offset < 16 * 1024, f"偏移={offset}")
+        kport_mark = (f'process.env["KPORT"]="{port}"' if args.end == "node"
+                      else f'_os.environ["KPORT"] = "{port}"')
+        ck.ok("S6 url 模式 env 的 KPORT 写入新载荷文件头", kport_mark in text, f"port={port}")
     else:
         ck.ok("S6 url 模式载荷 = 下载字节", digest(payload) == hashlib.sha256(raw_source).hexdigest())
 
@@ -527,10 +675,14 @@ def main():
             f.write(text)
     else:
         shutil.copyfile(args.source, ctx.launch)
+        if os.name != "nt":
+            # copyfile 不保留权限位; 类 Unix 上二进制载荷需显式加 x 位才能启动
+            os.chmod(ctx.launch, 0o755)
     code = 0
     try:
         run_alone(ctx)
         run_data_dir(ctx)
+        run_port_change(ctx)
         run_managed(ctx)
     finally:
         ctx.stop_all()

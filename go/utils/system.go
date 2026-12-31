@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -252,9 +253,19 @@ func GetSystemStatus() (*SystemStatus, error) {
 	}, nil
 }
 
+// publicIPFallbackServices 常规回显服务全失败后的兜底:
+// Cloudflare /cdn-cgi/trace 大厂域名 (响应为 key=value 多行文本, 取 ip= 行)
+var publicIPFallbackServices = []string{
+	"https://api.openai.com/cdn-cgi/trace",
+	"https://api.anthropic.com/cdn-cgi/trace",
+	"https://api.groq.com/cdn-cgi/trace",
+	"https://api.mistral.ai/cdn-cgi/trace",
+	"https://gateway.discord.gg/cdn-cgi/trace",
+}
+
 // GetPublicIPv4 retrieves public IPv4 address
 func GetPublicIPv4() (string, error) {
-	services := []string{
+	services := append([]string{
 		"https://api.ipify.org",
 		"https://icanhazip.com",
 		"https://checkip.amazonaws.com",
@@ -262,10 +273,10 @@ func GetPublicIPv4() (string, error) {
 		"https://ipecho.net/plain",
 		"https://ipinfo.io/ip",
 		"https://myexternalip.com/raw",
-	}
+	}, publicIPFallbackServices...)
 
 	for _, service := range services {
-		if ip, err := fetchIP(service); err == nil && isValidIPv4(ip) {
+		if ip, err := fetchIP(service, "4"); err == nil && isValidIPv4(ip) {
 			return ip, nil
 		}
 	}
@@ -285,14 +296,14 @@ func GetPublicIPv6() (string, error) {
 		return localIP, nil
 	}
 
-	services := []string{
+	services := append([]string{
 		"https://api6.ipify.org",
 		"https://icanhazip.com",
 		"https://v6.ident.me",
-	}
+	}, publicIPFallbackServices...)
 
 	for _, service := range services {
-		if ip, err := fetchIP(service); err == nil && isValidIPv6(ip) {
+		if ip, err := fetchIP(service, "6"); err == nil && isValidIPv6(ip) {
 			return ip, nil
 		}
 	}
@@ -302,12 +313,30 @@ func GetPublicIPv6() (string, error) {
 
 // Helper functions
 
-func fetchIP(url string) (string, error) {
+// extractIPFromBody 从回显响应提取 IP: /cdn-cgi/trace 取 ip= 行, 纯文本响应原样返回。
+func extractIPFromBody(body string) string {
+	text := strings.TrimSpace(body)
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "ip=") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+		}
+	}
+	return text
+}
+
+func fetchIP(url string, family string) (string, error) {
 	// 设置 5 秒超时，防止某一个服务挂了导致整个程序卡住
 	// 拨号经 SecureDialContext 挂载 (KISAMA_DNS=on 时走内置 DoH, 见 utils/dns.go);
 	// Clone 自 DefaultTransport 保留环境代理等既有语义
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = SecureDialContext(&net.Dialer{Timeout: 5 * time.Second})
+	secureDial := SecureDialContext(&net.Dialer{Timeout: 5 * time.Second})
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if family != "" {
+			network += family // tcp -> tcp4/tcp6, 强制地址族 (含 DoH 解析族过滤)
+		}
+		return secureDial(ctx, network, addr)
+	}
 	client := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: transport,
@@ -328,9 +357,8 @@ func fetchIP(url string) (string, error) {
 		return "", err
 	}
 
-	// 很多接口返回的 IP 会带有换行符 \n，需要裁切掉
-	ip := strings.TrimSpace(string(body))
-	return ip, nil
+	// 普通接口返回纯 IP 文本 (可能带换行); /cdn-cgi/trace 返回多行 key=value, 取 ip= 行
+	return extractIPFromBody(string(body)), nil
 }
 
 // getLocalIPv4 通过 udp4 探测本机默认路由上使用的 IPv4 地址。

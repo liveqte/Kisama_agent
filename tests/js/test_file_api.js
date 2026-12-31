@@ -390,7 +390,8 @@ async function testZipDoesNotFollowNestedSymlink() {
     throw e;
   }
   const result = await FileManager.zipItems('out.zip', ['src']);
-  assert.strictEqual(result.status, 'partial');
+  // 单请求项整项失败 → 外层 error (docs/API.MD 端点 12.2: 全部请求项实际失败 → error; 与 py/go 一致)
+  assert.strictEqual(result.status, 'error');
   assert.strictEqual(result.results[0].status, 'error');
   assert.ok(/symbolic link/.test(result.results[0].error));
   const names = ZipArchiver.parse(path.join(root, 'out.zip')).map(entry => entry.name);

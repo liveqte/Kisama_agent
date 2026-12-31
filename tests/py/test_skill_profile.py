@@ -224,6 +224,15 @@ class _ResolveSandbox(unittest.TestCase):
         (self.tmp / ".kisama" / "profiles").mkdir(parents=True, exist_ok=True)
         return mock.patch.object(Path, "home", return_value=self.tmp)
 
+    def _assert_digest_cache(self, session_cache, link):
+        """链接直连形态的默认会话缓存: ~/.kisama/sessions/<32位hex>.session.json, 与该链接摘要一致。"""
+        parsed = kc.parse_share_link(link)
+        expected = kc._link_session_cache_path(parsed["url"], parsed["ecdsa_key"], parsed["ecies_key"])
+        self.assertEqual(session_cache, str(expected))
+        self.assertEqual(Path(session_cache).parent, Path.home() / ".kisama" / "sessions")
+        name = Path(session_cache).name
+        self.assertRegex(name, r"^[0-9a-f]{32}\.session\.json$")
+
 
 class ResolveConnectionTest(_ResolveSandbox):
 
@@ -274,13 +283,13 @@ class ResolveConnectionTest(_ResolveSandbox):
         kc.resolve_connection(args)
         self.assertEqual(args.session_cache, "/tmp/my.json")
 
-    def test_link_without_profile_no_default_cache(self):
+    def test_link_without_profile_uses_digest_session_cache(self):
         # 隔离本机真实 ~/.kisama/profile.json: 模拟无档案环境
         with mock.patch.object(kc, "load_profile", return_value=None):
             args = _ns(link=_link())
             kc.resolve_connection(args)
         self.assertEqual(args.url, "http://1.2.3.4:8000")
-        self.assertIsNone(args.session_cache)  # 无档案 → 不启用默认缓存 (--link 一次性不落盘)
+        self._assert_digest_cache(args.session_cache, _link())  # --link 直连: 链接摘要会话缓存 (不建档案)
 
 
 class NodeDirectTest(_ResolveSandbox):
@@ -296,7 +305,7 @@ class NodeDirectTest(_ResolveSandbox):
         self.assertEqual(args.ecdsa_key, ECDSA_HEX)    # 来自 --node 链接, 非档案的 f*64
         self.assertEqual(args.ecies_key, ECIES_HEX)
         self.assertFalse(args.insecure)                # 档案的 insecure 不泄漏给 --node 命令
-        self.assertIsNone(args.session_cache)          # 链接形态一次性用法不落盘
+        self._assert_digest_cache(args.session_cache, _link(domain="https://node-host:8443"))
 
     def test_node_file_beats_default_profile_and_env(self):
         self._save()
@@ -372,10 +381,22 @@ class NodeDirectTest(_ResolveSandbox):
         self.assertEqual(result["profile_path"], str(Path(node)))
         self.assertEqual(result["url"], "http://nodea-host:1")
 
-    def test_disconnect_rejects_link_and_maps_name(self):
-        with self.assertRaises(kc.KisamaError):
-            kc.do_disconnect(_ns(profile=None, node=_link()))
+    def test_disconnect_link_removes_only_digest_cache_and_maps_name(self):
         with self._fake_home():
+            # --node 传整条链接: 不建档案, 只删该链接摘要对应的直连会话缓存 (且不碰任何档案)
+            args = _ns(profile=None, node=_link(domain="http://link-host:1"))
+            kc.resolve_connection(args)
+            cache = Path(args.session_cache)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text("{}", encoding="utf-8")
+            kc.save_profile(None, {"url": "http://someone-else:1", "ecdsa_key": "f" * 64})
+            result = kc.do_disconnect(_ns(profile=None, node=_link(domain="http://link-host:1")))
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(Path(result["session_cache_path"]), cache)
+            self.assertFalse(cache.exists())
+            self.assertTrue(Path(kc._profile_path(None)).exists())   # 缺省档案不受影响
+            # 二次删除 noop
+            self.assertEqual(kc.do_disconnect(_ns(profile=None, node=_link(domain="http://link-host:1")))["status"], "noop")
             node = Path(self._named_profile("gone"))
             Path(str(node) + ".session.json").write_text("{}", encoding="utf-8")
             result = kc.do_disconnect(_ns(profile=None, node="gone"))
@@ -383,6 +404,52 @@ class NodeDirectTest(_ResolveSandbox):
             self.assertEqual(Path(result["profile_path"]), node)
             self.assertFalse(node.exists())
             self.assertFalse(Path(str(node) + ".session.json").exists())
+
+
+class LinkSessionCacheKeyTest(_ResolveSandbox):
+    """链接直连形态的默认会话缓存键: 同链接同缓存、异链接异缓存、文件名不含密钥、可整体关闭。"""
+
+    def test_same_link_same_cache_regardless_of_param_order(self):
+        a = _ns(node=_link())
+        b = _ns(node="kisama://other?" + f"eciesprikey={ECIES_HEX}&ecdsaprikey={ECDSA_HEX}&domain=1.2.3.4:8000")
+        kc.resolve_connection(a)
+        kc.resolve_connection(b)
+        self.assertEqual(a.session_cache, b.session_cache)
+
+    def test_different_key_or_url_means_different_cache(self):
+        first = _ns(node=_link())
+        other_key = _ns(node=f"kisama://node?domain=1.2.3.4:8000&ecdsaprikey={'ab' * 31}ff&eciesprikey={ECIES_HEX}")
+        other_url = _ns(node=_link(domain="1.2.3.4:8001"))
+        for args in (first, other_key, other_url):
+            kc.resolve_connection(args)
+        self.assertEqual(len({first.session_cache, other_key.session_cache, other_url.session_cache}), 3)
+
+    def test_cache_path_never_contains_key_material(self):
+        args = _ns(node=_link())
+        kc.resolve_connection(args)
+        self.assertNotIn(ECDSA_HEX, args.session_cache)
+        self.assertNotIn(ECIES_HEX, args.session_cache)
+
+    def test_no_session_cache_flag_disables_link_default(self):
+        args = _ns(node=_link(), no_session_cache=True)
+        kc.resolve_connection(args)
+        self.assertIsNone(args.session_cache)
+        args = _ns(link=_link(), no_session_cache=True)
+        with mock.patch.object(kc, "load_profile", return_value=None):
+            kc.resolve_connection(args)
+        self.assertIsNone(args.session_cache)
+
+    def test_explicit_session_cache_wins_over_link_default(self):
+        args = _ns(node=_link(), session_cache="/tmp/explicit.json")
+        kc.resolve_connection(args)
+        self.assertEqual(args.session_cache, "/tmp/explicit.json")
+
+    def test_three_param_mode_still_has_no_default_cache(self):
+        # --url/--ecdsa-key/--ecies-key 三参数形态: --ecdsa-key 可为文件路径, 作缓存键不稳定, 保持不默认缓存
+        with mock.patch.object(kc, "load_profile", return_value=None):
+            args = _ns(url="http://three:1", ecdsa_key=ECDSA_HEX, ecies_key=ECIES_HEX)
+            kc.resolve_connection(args)
+        self.assertIsNone(args.session_cache)
 
 
 class ConnectSlotTest(_ResolveSandbox):

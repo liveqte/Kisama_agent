@@ -12,6 +12,18 @@ type marksFixture struct {
 	proc, dev, etc, run, root string
 }
 
+// withMarksEuid pins the injectable effective uid/gid for root-mark and passwd
+// weak-fallback assertions so they do not depend on the host running user.
+func withMarksEuid(t *testing.T, euid, egid uint32) {
+	t.Helper()
+	oldEuid, oldEgid := marksGeteuid, marksGetegid
+	marksGeteuid = func() int { return int(euid) }
+	marksGetegid = func() int { return int(egid) }
+	t.Cleanup(func() {
+		marksGeteuid, marksGetegid = oldEuid, oldEgid
+	})
+}
+
 func newMarksFixture(t *testing.T) *marksFixture {
 	t.Helper()
 	base := t.TempDir()
@@ -53,7 +65,9 @@ func TestMarksDeviceNumberDecode(t *testing.T) {
 	}{
 		{2792, 10, 232},
 		{2789, 10, 229},
-		{(uint64(10) << 32) | 232, 10, 232},
+		// glibc makedev encoding: high major bits live at bit 32+ (major 0x1234,
+		// minor 0x56789) -- guards against 32-bit truncation in the decoder.
+		{(uint64(0x1000) << 32) | 0x56723489, 0x1234, 0x56789},
 	} {
 		if got := marksDevMajor(tc.rdev); got != tc.major {
 			t.Fatalf("major(%d) = %d, want %d", tc.rdev, got, tc.major)
@@ -113,6 +127,7 @@ func TestMarkPterodactylEnvironRequiresBothKeys(t *testing.T) {
 
 func TestMarkPterodactylWeakFallback(t *testing.T) {
 	f := newMarksFixture(t)
+	withMarksEuid(t, 998, 998)
 	writeFile(t, filepath.Join(f.etc, "hostname"), []byte("19e68255-bb71-4a86-b4c8-6e328f59cdec\n"))
 	writeFile(t, filepath.Join(f.etc, "passwd"), []byte("root:x:0:0:root:/root:/bin/sh\n"))
 	writeFile(t, filepath.Join(f.root, ".dockerenv"), nil)
@@ -121,8 +136,23 @@ func TestMarkPterodactylWeakFallback(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(f.etc, "passwd"),
 		[]byte("svc:x:998:998::/home/container:/bin/sh\n"))
-	if os.Geteuid() == 998 && markPterodactyl() {
+	if markPterodactyl() {
 		t.Fatal("existing passwd entry must block")
+	}
+}
+
+func TestMarkRootHonorsEuidEgid(t *testing.T) {
+	withMarksEuid(t, 0, 0)
+	if !markRoot() {
+		t.Fatal("euid/egid 0 must hit root")
+	}
+	withMarksEuid(t, 0, 998)
+	if markRoot() {
+		t.Fatal("uid 0 with gid 998 must not hit root")
+	}
+	withMarksEuid(t, 998, 998)
+	if markRoot() {
+		t.Fatal("euid/egid 998 must not hit root")
 	}
 }
 
@@ -208,7 +238,9 @@ func TestMarkNetadmin(t *testing.T) {
 
 func TestDetectMarksOrderAndEmptySlice(t *testing.T) {
 	// With an empty fixture no mark hits, but the API must return a non-nil empty slice.
+	// Pin a non-root euid so a root test runner does not add the root mark.
 	newMarksFixture(t)
+	withMarksEuid(t, 998, 998)
 	marks := DetectMarks()
 	if marks == nil {
 		t.Fatal("DetectMarks must never return nil")

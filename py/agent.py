@@ -31,7 +31,11 @@ from typing import Union,List, Dict, Any, Optional
 # ============================================================================
 import shutil
 import signal
+import stat
 import subprocess
+import tempfile
+import traceback
+import importlib.util
 
 _MGR_END = "python"          # 协议文件名的端后缀 (同机多端共存时互不冲突)
 _MGR_EXIT_RESTART = 80       # 子进程退出码: 请求重启
@@ -42,9 +46,146 @@ _MGR_STABLE_RESET = 60       # 秒: 子进程就绪并存活多久后清零崩�
 _MGR_BACKOFF_MAX = 60        # 秒: 崩溃重启退避上限 (1s 起倍增)
 _MGR_STOP_GRACE = 10         # 秒: 停止时给子进程的退出宽限, 超时强杀
 
+_MGR_CHILD_HOME = None       # 数据目录回退后给子进程用的 HOME (None = 不改写)
+_MGR_LAST_DIR_REASON = None  # KSTORE 未设置时, 缺省数据目录 ($HOME/.tmp) 不可用的原因 (None = 可用)
+_DOTENV_INJECTED_KEYS = set()  # _load_dotenv 实际填入 os.environ 的键 (管理器拉子进程时需剔除, 让子进程重读 .env)
 
-def _mgr_log(msg):
-    """管理器日志: 恒输出到 stderr (先于 LOG_LEVEL 解析, 不受其控制)"""
+# 文件头注入键白名单 (同 panel PERSIST_ENV_KEYS + 公钥键): 升级接口 env / 文件头提取共用
+_MGR_HEADER_KEYS = ("ECDSA_PUBKEY", "ECIES_PUBKEY", "KPORT", "KMODE", "KPATH", "KNAME", "KNAME_KEY",
+                    "KHUB", "KHUB_PORTS", "KHUB_GROUP", "KSTORE_KEY", "KSTORE")
+# 整行形态 (panel PY_ENV_LINE_RE 同款): 整行仅由注入赋值构成, agent 体内夹杂的同名键读写不会命中
+_MGR_PY_ENV_LINE_RE = re.compile(
+    r'^[\t ]*(?:_os\.environ\["(?:[^"\\]|\\.)*"\]\s*=\s*"(?:[^"\\]|\\.)*"\s*;?[\t ]*)+$')
+_MGR_PY_ENV_PAIR_RE = re.compile(r'_os\.environ\["((?:[^"\\]|\\.)*)"\]\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?')
+
+# ---- 运行期预检常量 (P0-1, 仅标准库; 管理器与子进程共用口径) ----
+_REQUIRED_DEPENDENCIES = (
+    "fastapi", "uvicorn", "starlette", "pydantic", "ecdsa",
+    "cryptography", "psutil", "aiohttp", "croniter", "noise", "websockets",
+)
+# noise 包的发行名是 noiseprotocol, 导入名是 noise; 报错时给用户可安装的名称
+_DEPENDENCY_INSTALL_NAMES = {"noise": "noiseprotocol"}
+_OPTIONAL_DEPENDENCIES = ("ecies", "Crypto")   # eciespy / pycryptodome 加速, 缺失只 WARN
+
+
+class _StartupError(Exception):
+    """启动期可读错误 (预检失败 / 配置校验失败 / crypto 初始化失败)。
+    独立进程入口转成 [FATAL] + 退出 1; 嵌入式 main(blocking=False) 原样抛出, 绝不杀宿主。"""
+    pass
+
+
+def _fatal_write(msg, exc=None):
+    """无条件写 stderr 的结构化致命输出 (不受 LOG_LEVEL 控制; 不含密钥/请求体/认证头)"""
+    try:
+        text = f"[FATAL] {msg}\n"
+        sys.stderr.write(text)
+        if exc is not None:
+            if isinstance(exc, BaseException):
+                tb = exc.__traceback__
+                sys.stderr.write("".join(traceback.format_exception(type(exc), exc, tb)))
+            else:
+                sys.stderr.write(f"{exc}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _preflight_runtime(version_info=None, find_spec=None):
+    """运行时与第三方依赖只读预检 (P0-1)。
+
+    返回 {ok, version_ok, missing, optional_missing, warnings, message}。
+    只读 importlib.util.find_spec, 不执行包代码、不自动安装、不修改进程状态。
+    """
+    if version_info is None:
+        version_info = sys.version_info
+    vi = tuple(int(x) for x in tuple(version_info)[:3])
+    version_ok = vi >= (3, 10)
+    if find_spec is None:
+        find_spec = importlib.util.find_spec
+    missing, optional_missing = [], []
+    for name in _REQUIRED_DEPENDENCIES:
+        try:
+            spec = find_spec(name)
+        except Exception:
+            spec = None
+        if spec is None:
+            missing.append(_DEPENDENCY_INSTALL_NAMES.get(name, name))
+    for name in _OPTIONAL_DEPENDENCIES:
+        try:
+            spec = find_spec(name)
+        except Exception:
+            spec = None
+        if spec is None:
+            optional_missing.append(name)
+    warnings = []
+    if optional_missing:
+        warnings.append("可选依赖缺失 (不影响启动): " + ", ".join(optional_missing))
+    ok = version_ok and not missing
+    message = ""
+    if not version_ok:
+        message = f"Python >= 3.10 必需，当前 {vi[0]}.{vi[1]}.{vi[2]}"
+    elif missing:
+        message = ("缺少必需依赖: " + ", ".join(missing) +
+                   "；请安装 py/requirements.txt 或 pyproject.toml 中的依赖（本程序不自动安装）")
+    return {
+        "ok": ok, "version_ok": version_ok, "missing": missing,
+        "optional_missing": optional_missing, "warnings": warnings, "message": message,
+    }
+
+
+# ---- 外部命令诊断: shutil.which 一次缓存 (P1-5, 零探测子进程) ----
+_EXT_CMD_CACHE = {}
+
+
+def _which_cached(name):
+    """外部命令存在性检查 (每进程只查一次; 调用方负责 fail-soft)"""
+    if name not in _EXT_CMD_CACHE:
+        try:
+            _EXT_CMD_CACHE[name] = shutil.which(name)
+        except Exception:
+            _EXT_CMD_CACHE[name] = None
+    return _EXT_CMD_CACHE[name]
+
+
+_EXT_CMD_DIAGNOSTICS = (
+    # (命令名, 缺失时的能力后果与提示)
+    ("ps", "进程启动标识与命令行降级为空 (安装 procps / busybox 可恢复)"),
+    ("netstat", "Windows 连接数统计回退到 psutil (缺失仅影响 Windows 分支)"),
+    ("taskkill", "Windows 终端进程树强杀跳过 (正常退出仍生效)"),
+    ("powershell.exe", "Windows 终端回退 COMSPEC / cmd.exe"),
+)
+_EXT_DIAG_LOGGED = False
+
+
+def _ext_cmd_summary_once(log_fn=None):
+    """P1-5: 启动时汇总一次缺失外部命令 (命令名 + 后果), 每进程只试一次; 不暴露 PATH/环境值"""
+    global _EXT_DIAG_LOGGED
+    if _EXT_DIAG_LOGGED:
+        return []
+    _EXT_DIAG_LOGGED = True
+    missing = []
+    # 仅在对应平台检查相关命令: POSIX 用 ps; Windows 用 netstat/taskkill/powershell
+    checks = _EXT_CMD_DIAGNOSTICS if os.name == "nt" else _EXT_CMD_DIAGNOSTICS[:1]
+    for name, consequence in checks:
+        if _which_cached(name) is None:
+            missing.append((name, consequence))
+    if missing and log_fn is not None:
+        for name, consequence in missing:
+            log_fn(f"⚠️ 外部命令缺失: {name} — {consequence}")
+    return missing
+
+
+_MGR_LOG_DEBUG = 0
+_MGR_LOG_INFO = 1
+_MGR_LOG_WARN = 2
+_MGR_LOG_ERROR = 3
+
+
+def _mgr_log(msg, level=_MGR_LOG_INFO, self_path=None):
+    """管理器日志: 按 LOG_LEVEL 阈值过滤后输出到 stderr, 前缀 [kisama-manager]。
+    INFO=正常生命周期 / WARN=可继续的降级 / ERROR=启动与看护故障; 缺省阈值 3 仅输出 ERROR"""
+    if level < _mgr_log_level(self_path):
+        return
     print(f"[kisama-manager] {msg}", file=sys.stderr, flush=True)
 
 
@@ -56,14 +197,80 @@ def _mgr_read_text(path):
         return ""
 
 
+def _mgr_extract_env_header(text):
+    """提取 py 文件头部的环境变量注入行 (口径同 panel extractPersistEnvEntries: 整行形态 + 键限白名单, 首次出现优先)"""
+    entries = {}
+    for line in text.split("\n"):
+        if not _MGR_PY_ENV_LINE_RE.match(line):
+            continue
+        for m in _MGR_PY_ENV_PAIR_RE.finditer(line):
+            key = json.loads(f'"{m.group(1)}"')
+            if key in _MGR_HEADER_KEYS and key not in entries:
+                entries[key] = json.loads(f'"{m.group(2)}"')
+    return entries
+
+
+def _mgr_header_keys(self_path):
+    """启动文件头部注入键集合 (只看前 16 KiB); 管理器启动时用来剥离自身被文件头覆写的环境变量"""
+    try:
+        with open(self_path, "r", encoding="utf-8", errors="replace") as f:
+            return set(_mgr_extract_env_header(f.read(16 * 1024)).keys())
+    except OSError:
+        return set()
+
+
+def _mgr_child_env_base(self_path):
+    """子进程基础环境: 剔除启动文件头部注入键 —— 管理器进程启动时同样执行文件头 (_os.environ[...] = ...),
+    会把同名环境变量写成文件头值; 若把这份快照固化给子进程, 之后删改文件头或改 .env 时旧值会一直压住
+    子进程的重新求值, 只能重启管理器才摆脱。剔除后子进程启动时按当前文件头与当下 .env 重新求值"""
+    drop = _mgr_header_keys(self_path) | _DOTENV_INJECTED_KEYS
+    return {k: v for k, v in os.environ.items() if k not in drop}
+
+
+def _mgr_copy_beside(src, dst):
+    """把 src 复制成 dst 的同目录临时文件 (供随后 rename 覆盖 dst; 跨文件系统 EXDEV 回退用)。
+    保留源权限位但不放大 (不自动加 SUID/SGID); 0600 之外的位以源文件为准。"""
+    tmp = f"{dst}.{os.getpid()}.xdev.tmp"
+    try:
+        with open(src, "rb") as fsrc, os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fdst:
+            while True:
+                block = fsrc.read(256 * 1024)
+                if not block:
+                    break
+                fdst.write(block)
+            fdst.flush()
+            os.fsync(fdst.fileno())
+        try:
+            mode = stat.S_IMODE(os.stat(src).st_mode)
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+    except BaseException:
+        _mgr_remove(tmp)
+        raise
+    return tmp
+
+
 def _mgr_replace(src, dst):
     """rename 覆盖。Windows 上目标文件正被别的进程打开读取时 (panel 轮询状态, agent 就在读这些协议文件)
-    os.replace 报 PermissionError, 属瞬时冲突: 退避重试约 1s, 用尽仍失败才抛出"""
+    os.replace 报 PermissionError, 属瞬时冲突: 退避重试约 1s, 用尽仍失败才抛出。
+    src 与 dst 不在同一文件系统时 rename 必然 EXDEV (数据目录在 /tmp、载荷在应用卷的容器平台):
+    回落为"目标目录内复制 + rename", 落位仍是原子的, 失败不留半截文件 (js copyBeside 同构);
+    内层 rename 复用同一重试循环 (目标被读方占用的瞬时冲突同样要退避), 仅落位成功后才清理源文件"""
     for attempt in range(13):
         try:
             return os.replace(src, dst)
-        except PermissionError:
-            if attempt == 12:
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.EXDEV:
+                tmp = _mgr_copy_beside(src, dst)
+                try:
+                    result = _mgr_replace(tmp, dst)
+                except BaseException:
+                    _mgr_remove(tmp)
+                    raise
+                _mgr_remove(src)
+                return result
+            if not isinstance(exc, PermissionError) or attempt == 12:
                 raise
             time.sleep(min(0.025 * (attempt + 1), 0.1))
 
@@ -118,19 +325,166 @@ def _mgr_dotenv_value(self_path, key):
     return ""
 
 
-def _mgr_data_dir(self_path):
-    """管理器数据目录 = KSTORE 文件所在目录 (口径同 TaskStore._resolve_config):
-    KSTORE 取真实环境变量 → 启动文件同目录 .env; off/0/none/false 或未设置时取 $HOME/.tmp"""
-    # 真实环境变量"存在"即以其为准 (哪怕为空, 此时不再读 .env) —— 与 _load_dotenv 的 setdefault 语义
-    # 及 TaskStore 的生效口径一致: 面板类环境常注入空值变量, 不能把它当成"未设置"去读 .env
-    raw = (os.environ["KSTORE"] if "KSTORE" in os.environ
-           else _mgr_dotenv_value(self_path, "KSTORE")).strip()
+def _mgr_env_value(self_path, key):
+    """管理器配置取值: 真实环境变量存在即以其为准 (含空值, 此时 .env 不填补), 否则读启动文件同目录 .env"""
+    if key in os.environ:
+        return os.environ[key]
+    return _mgr_dotenv_value(self_path, key)
+
+
+def _mgr_log_level(self_path=None):
+    """管理器日志阈值 (对齐 3.4 / Logger): LOG_LEVEL 显式 0~3 优先, 高位频道 11~15 按 INFO 处理,
+    非法/越界回退 3 (仅 ERROR); 未设置时 DEBUG=true 接管为 0, 否则缺省 3"""
+    path = self_path or __file__
+    raw = _mgr_env_value(path, "LOG_LEVEL").strip()
+    if raw:
+        try:
+            level = int(raw)
+        except ValueError:
+            return _MGR_LOG_ERROR
+        if 0 <= level <= 3:
+            return level
+        if 11 <= level <= 15:
+            return _MGR_LOG_INFO
+        return _MGR_LOG_ERROR
+    debug = _mgr_env_value(path, "DEBUG").strip().lower() == "true"
+    return _MGR_LOG_DEBUG if debug else _MGR_LOG_ERROR
+
+
+def _mgr_kstore_raw(self_path):
+    """KSTORE 原始取值: 真实环境变量存在即以其为准 (哪怕为空, 不再读 .env), 否则读启动文件同目录 .env"""
+    return (os.environ["KSTORE"] if "KSTORE" in os.environ
+            else _mgr_dotenv_value(self_path, "KSTORE"))
+
+
+def _mgr_dir_usable(dir_path):
+    """目录可用性: 可建、是目录、属主为当前用户 (POSIX)、真实可写 (O_EXCL 探针)。返回 None 表示可用,
+    否则返回原因文本 (js dirUsable 同构 —— 公共临时目录下固定名字的目录可能被他人预建或做成符号链接,
+    而协议文件里有热升级载荷)"""
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+    except OSError as exc:
+        return str(exc)
+    try:
+        st = os.stat(dir_path)
+        if not stat.S_ISDIR(st.st_mode):
+            return "not a directory"
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and st.st_uid != geteuid():
+            return f"owned by uid {st.st_uid}"
+    except OSError as exc:
+        return str(exc)
+    probe = os.path.join(dir_path, f".probe-{os.getpid()}")
+    try:
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        os.remove(probe)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def _kstore_root_dir(raw):
+    """KSTORE 取值 → 数据根目录: 新语义 KSTORE 即根目录 (任务库 <root>/store.enc、管理器协议文件
+    与载荷目录均在 <root> 下); 兼容旧语义 (以 store.enc 结尾的文件路径) 取所在目录, 既有部署不变"""
+    path = os.path.abspath(str(raw).strip())
+    if os.path.basename(path).lower() == "store.enc":
+        return os.path.dirname(path)
+    return path
+
+
+def _mgr_data_dir_for(raw):
+    """由 KSTORE 原始取值定缺省数据目录: off/0/none/false 或未设置时取 $HOME/.tmp (USERPROFILE → HOME
+    → ~ 按既有优先级; 全不可用降级 cwd)。显式取值即数据根目录 (兼容旧语义 store.enc 路径取所在目录;
+    口径同 TaskStore._resolve_config)"""
+    raw = "" if raw is None else str(raw).strip()
     if raw and raw.lower() not in ("off", "0", "none", "false"):
-        return os.path.dirname(os.path.abspath(raw))
+        return _kstore_root_dir(raw)
     for d in (os.environ.get("USERPROFILE"), os.environ.get("HOME"), os.path.expanduser("~")):
         if d and os.path.isdir(d):
             return os.path.join(d, ".tmp")
     return os.path.join(os.getcwd(), ".tmp")
+
+
+def _mgr_data_dir_candidates(raw):
+    """候选链 (命名沿用既有 .tmp 口径): 缺省目录 ($HOME/.tmp) → $XDG_RUNTIME_DIR/.tmp → 系统临时目录/.tmp
+    → 启动目录/.tmp (js dataDirCandidates 同构, 顺序去重)"""
+    out = [_mgr_data_dir_for(raw)]
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        out.append(os.path.join(xdg, ".tmp"))
+    try:
+        tmp = tempfile.gettempdir()
+    except Exception:
+        tmp = ""
+    if tmp:
+        out.append(os.path.join(tmp, ".tmp"))
+    out.append(os.path.join(os.getcwd(), ".tmp"))
+    return [d for i, d in enumerate(out) if d and out.index(d) == i]
+
+
+def _mgr_data_dir(self_path):
+    """管理器数据目录 = KSTORE 根目录 (默认 $HOME/.tmp; 兼容旧语义 store.enc 路径取所在目录;
+    口径同 TaskStore._resolve_config)。
+
+    KSTORE 显式指定 (含 off 类之外的非空取值) → 权威, 不替用户换位置 (不可用时 _manager_main 按协议
+    以退出码 2 结束并提示, 不回落候选链); 未设置 / 空值 / off 类取值 (distroless 类容器平台上 $HOME
+    常常不可写) → 沿候选链以真实写探测选第一个可用目录。发生回退时记录原因并设置 _MGR_CHILD_HOME,
+    供 run_child 把子进程的 HOME/USERPROFILE 指到回退目录的父目录 —— 子进程的任务库 / domain.txt /
+    tempkey 状态都按 $HOME 定位, 不改写就会与协议目录分家 (js dataDir 同构)"""
+    global _MGR_CHILD_HOME, _MGR_LAST_DIR_REASON
+    raw = _mgr_kstore_raw(self_path).strip()
+    explicit = bool(raw) and raw.lower() not in ("off", "0", "none", "false")
+    primary = _mgr_data_dir_for(raw)
+    if explicit:
+        _MGR_CHILD_HOME = None
+        return primary
+    reason = None
+    for cand in _mgr_data_dir_candidates(raw):
+        reason = _mgr_dir_usable(cand)
+        if reason is None:
+            if cand != primary:
+                _MGR_CHILD_HOME = os.path.dirname(cand)
+                _mgr_log(f"数据目录 {primary} 不可用 ({_MGR_LAST_DIR_REASON}), 回退到 {cand} (子进程 HOME={_MGR_CHILD_HOME})", _MGR_LOG_WARN)
+            else:
+                _MGR_CHILD_HOME = None
+            return cand
+        if cand == primary:
+            _MGR_LAST_DIR_REASON = reason
+    _mgr_log(f"数据目录候选全部不可用, 按协议尝试缺省目录 {primary} ({reason})", _MGR_LOG_WARN)
+    _MGR_CHILD_HOME = None
+    return primary
+
+
+def _mgr_payload_switchable(launch=None):
+    """载荷可替换性预检 (P1-4, js payloadSwitchable 同构): 切换 = 把 .new 以 rename 换到启动文件上,
+    需要启动目录可写; 目录带粘滞位时 (公共临时目录、平台托管的应用目录) 还要求启动文件属于当前用户。
+    不可替换就在进入切换窗口之前如实报告 (控制端改走 restart), 而不是安装失败后白白重启一次。
+    只读探测 + 同目录 O_EXCL 临时写探针 (创建后必清理, 不留痕迹)。返回 {switchable, switch_reason}"""
+    file = launch if launch is not None else os.path.abspath(__file__)
+    try:
+        st = os.stat(file)
+    except OSError:
+        return {"switchable": False, "switch_reason": "payload_missing"}
+    dir_path = os.path.dirname(file)
+    try:
+        dst = os.stat(dir_path)
+    except OSError:
+        return {"switchable": False, "switch_reason": "payload_dir_missing"}
+    geteuid = getattr(os, "geteuid", None)
+    if os.name != "nt" and geteuid is not None:
+        # 粘滞位目录 + 文件不属于当前用户 → 内核会拒绝 rename 替换
+        if (dst.st_mode & 0o1000) and st.st_uid != geteuid():
+            return {"switchable": False, "switch_reason": "payload_readonly"}
+    # 真实写探测: 同目录建临时文件再删 (os.access 对 root 恒真, 探测才作数; 这也正是 EXDEV 回落所需的能力)
+    probe = os.path.join(dir_path, f".switch-probe-{os.getpid()}")
+    try:
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        os.remove(probe)
+    except OSError:
+        return {"switchable": False, "switch_reason": "payload_dir_unwritable"}
+    return {"switchable": True, "switch_reason": None}
 
 
 def _mgr_proc_start(pid):
@@ -162,6 +516,10 @@ def _mgr_proc_start(pid):
         return f"{boot}:{int(fields[19])}"
     except (OSError, ValueError, IndexError):
         pass
+    # 外部命令缺失诊断 (P1-5): 仅启动时用 shutil.which 查一次 (缓存), 不启动探测子进程;
+    # 缺失时 fail-soft: 进程启动标识降级返回 0 / 命令行为空, 其它功能照常
+    if _which_cached("ps") is None:
+        return 0
     try:
         return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
                               capture_output=True, text=True, timeout=5).stdout.strip() or 0
@@ -175,6 +533,8 @@ def _mgr_cmdline(pid):
             return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
     except OSError:
         pass
+    if _which_cached("ps") is None:
+        return ""
     try:
         return subprocess.run(["ps", "-o", "args=", "-p", str(pid)],
                               capture_output=True, text=True, timeout=5).stdout
@@ -188,7 +548,7 @@ def _mgr_kill(pid, sig):
     (go 端在 2026-12 的远程实测中就因 child.pid 为 -1 踩过); pid 1 永远不是管理器该杀的对象"""
     pid = int(pid)
     if pid <= 1:
-        _mgr_log(f"拒绝向 pid {pid} 发送信号 {sig}")
+        _mgr_log(f"拒绝向 pid {pid} 发送信号 {sig}", _MGR_LOG_WARN)
         return
     try:
         os.kill(pid, sig)
@@ -264,10 +624,16 @@ def _manager_main(user_args):
     base = os.path.join(data, f"kisama-agent-{_MGR_END}")
     pidfile, ready, switch = base + ".pid", base + ".ready", base + ".switch"
     last, new, bak = base + ".last", base + ".new", base + ".bak"
-    try:
-        os.makedirs(data, exist_ok=True)
-    except OSError as exc:
-        _mgr_log(f"数据目录不可用: {data} ({exc}); 请检查 KSTORE 路径, 或改用 --alone 启动")
+    # 显式 KSTORE = 操作者指定即权威: 数据目录必须可建/可写, 失败即按协议退出 2, 不回落候选链
+    # (js dataDir 同语义); 未显式时 _mgr_data_dir 已沿候选链挑过可用目录, 这里统一做一次写预检兜底
+    raw_kstore = _mgr_kstore_raw(self_path).strip()
+    kstore_explicit = bool(raw_kstore) and raw_kstore.lower() not in ("off", "0", "none", "false")
+    usable = _mgr_dir_usable(data)
+    if usable is not None:
+        if kstore_explicit:
+            _mgr_log(f"显式 KSTORE 指定的数据目录不可用: {data} ({usable}); 请修正 KSTORE 目录, 或改用 --alone 启动", _MGR_LOG_ERROR)
+        else:
+            _mgr_log(f"数据目录不可用: {data} ({usable}); 请检查 KSTORE 目录, 或改用 --alone 启动", _MGR_LOG_ERROR)
         return 2
 
     # ---- 单实例 + 清理上一任管理器遗留的子进程 ----
@@ -276,7 +642,7 @@ def _manager_main(user_args):
     other = st.get("manager_pid")
     if other and other != os.getpid() and _mgr_pid_alive(other) \
             and _mgr_same_process(other, self_path, st.get("manager_start")):
-        _mgr_log(f"已有管理器在运行 (pid {other}), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录")
+        _mgr_log(f"已有管理器在运行 (pid {other}), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录", _MGR_LOG_ERROR)
         return 2
     stale = st.get("agent_pid")
     if stale and _mgr_pid_alive(stale):
@@ -290,13 +656,27 @@ def _manager_main(user_args):
             if _mgr_pid_alive(stale):
                 _mgr_kill(stale, getattr(signal, "SIGKILL", signal.SIGTERM))
         else:
-            _mgr_log(f"登记的子进程 pid {stale} 已被其他进程复用, 不做清理")
+            _mgr_log(f"登记的子进程 pid {stale} 已被其他进程复用, 不做清理", _MGR_LOG_WARN)
 
     payload = self_path
     cmd = [sys.executable, payload, "--alone", *user_args]
-    env = dict(os.environ)
-    env["KISAMA_HOME"] = os.path.dirname(self_path)   # 启动文件所在目录 (配置基准)
-    env["KISAMA_MANAGED"] = data                      # 协议目录: 子进程据此进入 managed 语义
+    env_base = _mgr_child_env_base(self_path)
+
+    def build_child_env():
+        # 每次拉起子进程前重新组装: 基础环境只留真实环境变量 (剔除文件头在管理器启动时留下的旧值),
+        # 当前文件头与 .env 由子进程启动时自行读取 —— 改 .env / 改文件头后重启子进程即可生效
+        env = dict(env_base)
+        env["KISAMA_HOME"] = os.path.dirname(self_path)   # 启动文件所在目录 (配置基准)
+        env["KISAMA_MANAGED"] = data                      # 协议目录: 子进程据此进入 managed 语义
+        if _MGR_CHILD_HOME:
+            # 数据目录已回退 (缺省 $HOME 不可写): 子进程按 $HOME 定位的任务库 / domain.txt / tempkey 状态
+            # 随之迁移。agent 的 TaskStore._home_dir 先看 USERPROFILE 再看 HOME, 两个都改写才不出现协议
+            # 目录与任务库分家 (js childHome 同语义); 只改子进程 env 副本, 管理器自身 os.environ 不动
+            env["HOME"] = _MGR_CHILD_HOME
+            if "USERPROFILE" in os.environ or os.name == "nt":
+                env["USERPROFILE"] = _MGR_CHILD_HOME
+        return env
+
     state = {"fails": 0, "stopping": False, "switch_ok": False}
     child = None
 
@@ -351,31 +731,48 @@ def _manager_main(user_args):
                 try:
                     _mgr_replace(bak, payload)
                 except OSError as exc:
-                    _mgr_log(f"⚠️ 回滚失败, 无法还原上一版: {exc}")
+                    _mgr_log(f"⚠️ 回滚失败, 无法还原上一版: {exc}", _MGR_LOG_ERROR)
             _mgr_remove(switch)
-            _mgr_log(f"⏪ 切换到 {info.get('to')} 失败 ({reason}), 已回滚到 {info.get('from')}")
+            _mgr_log(f"⏪ 切换到 {info.get('to')} 失败 ({reason}), 已回滚到 {info.get('from')}", _MGR_LOG_ERROR)
         except Exception as exc:
-            _mgr_log(f"⚠️ 回滚过程出错: {exc}")
+            _mgr_log(f"⚠️ 回滚过程出错: {exc}", _MGR_LOG_ERROR)
 
     def run_child(gated):
-        """拉起并看护一次; 返回 (outcome, 退出码), outcome ∈ exit / not_ready / rollback / stop"""
+        """拉起并看护一次; 返回 (outcome, 退出码), outcome ∈ exit / not_ready / rollback / stop / protocol_fail"""
         nonlocal child
         state["switch_ok"] = False
         _mgr_remove(ready)
         try:
-            child = subprocess.Popen(cmd, env=env)   # stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
+            child = subprocess.Popen(cmd, env=build_child_env())   # stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
         except OSError as exc:
-            _mgr_log(f"无法拉起子进程: {exc}")
+            _mgr_log(f"无法拉起子进程: {exc}", _MGR_LOG_ERROR)
             return "not_ready", None
-        _mgr_write_json(pidfile, {"manager_pid": os.getpid(), "manager_start": my_start,
-                                  "agent_pid": child.pid, "agent_start": _mgr_proc_start(child.pid)})
+        try:
+            _mgr_write_json(pidfile, {"manager_pid": os.getpid(), "manager_start": my_start,
+                                      "agent_pid": child.pid, "agent_start": _mgr_proc_start(child.pid)})
+        except OSError as exc:
+            # pidfile 写不进去 = 协议登记失败 (数据目录被中途抽走等): 杀掉刚拉起的子进程并按协议退出 2,
+            # 不得落入外层"看护循环异常"的无限退避 (坏环境下每轮都会在这里失败, 退避重启只是空转)
+            _mgr_log(f"协议登记失败 (无法写 {pidfile}): {exc}; 管理器按协议退出", _MGR_LOG_ERROR)
+            try:
+                if _mgr_poll(child) is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=_MGR_STOP_GRACE)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+            except Exception:
+                pass
+            child = None
+            return "protocol_fail", 2
         started = time.monotonic()
         ready_at = None
         while not state["stopping"]:
             code = _mgr_poll(child)
             if code is not None:
                 if ready_at is None:
-                    _mgr_log(f"子进程启动失败 (未就绪即退出, code={code})")
+                    _mgr_log(f"子进程启动失败 (未就绪即退出, code={code})", _MGR_LOG_ERROR)
                     return "not_ready", code
                 if gated and not state["switch_ok"]:
                     return "rollback", code
@@ -385,7 +782,7 @@ def _manager_main(user_args):
                 if (_mgr_read_json(ready) or {}).get("pid") == child.pid:
                     ready_at = now
                 elif now - started > _MGR_READY_TIMEOUT:
-                    _mgr_log(f"子进程 {int(now - started)}s 内未就绪, 终止后重试")
+                    _mgr_log(f"子进程 {int(now - started)}s 内未就绪, 终止后重试", _MGR_LOG_ERROR)
                     kill_child()
                     return "not_ready", None
             else:
@@ -417,13 +814,15 @@ def _manager_main(user_args):
                 _mgr_write_json(last, {"result": "failed", "from": info.get("from"),
                                        "to": info.get("to"), "reason": reason, "at": int(time.time())})
                 _mgr_remove(switch)
-                _mgr_log(f"❌ 安装 {info.get('to')} 失败: {reason}")
+                _mgr_log(f"❌ 安装 {info.get('to')} 失败: {reason}", _MGR_LOG_ERROR)
             else:
                 _mgr_log(f"⬆️ 安装新版本 {info.get('to')} (原 {info.get('from')} 已备份)")
         gated = os.path.isfile(switch)   # 安装失败时标记已清除, 本轮按普通启动处理
         outcome, code = run_child(gated)
         if outcome == "stop":
             return True
+        if outcome == "protocol_fail":
+            return True                     # 协议登记失败: run_child 已回收子进程, 管理器以退出码 2 结束
         if gated and not state["switch_ok"]:
             rollback(f"新版本未能在 {_MGR_READY_TIMEOUT}s 内稳定运行" if code is None else f"新版本启动后退出 (code={code})")
             state["fails"] = 0
@@ -437,7 +836,7 @@ def _manager_main(user_args):
             return False
         state["fails"] += 1
         delay = min(_MGR_BACKOFF_MAX, 2 ** min(state["fails"] - 1, 6))
-        _mgr_log(f"子进程已退出 (code={code}), {delay}s 后重启")
+        _mgr_log(f"子进程已退出 (code={code}), {delay}s 后重启", _MGR_LOG_ERROR)
         pause(delay)
         return False
 
@@ -451,7 +850,7 @@ def _manager_main(user_args):
             except Exception as exc:
                 # 看护循环不能被单次异常打断 (否则子进程失去看护): 收回可能在跑的子进程; 切换窗口内出错一律
                 # 回滚, 保证在役的仍是经过验证的版本; 随后按崩溃退避重来
-                _mgr_log(f"管理器异常: {exc}")
+                _mgr_log(f"管理器异常: {exc}", _MGR_LOG_ERROR)
                 kill_child()
                 if gated and not state["switch_ok"]:
                     rollback(f"管理器异常: {exc}")
@@ -469,168 +868,185 @@ def _manager_main(user_args):
 
 
 if __name__ == "__main__" and "--alone" not in sys.argv[1:]:
+    # 管理器模式: 到此为止, 不再向下加载 agent (第三方依赖 / 配置 / 路由一概不执行)。
+    # 管理器入口同样先跑运行时/依赖预检 (P0-1): 缺依赖立即 [FATAL] 退出 1, 而不是拉起子进程
+    # 反复失败退避 —— 子进程缺依赖时会以退出码 1 死亡, 管理器不预检就会无限重启循环
+    _pf = _preflight_runtime()
+    for _w in _pf["warnings"]:
+        _mgr_log(f"⚠️ {_w}", _MGR_LOG_WARN)
+    if not _pf["ok"]:
+        _fatal_write(_pf["message"])
+        sys.exit(1)
     # 管理器模式: 到此为止, 不再向下加载 agent (第三方依赖 / 配置 / 路由一概不执行)
     sys.exit(_manager_main([a for a in sys.argv[1:] if a != "--alone"]))
 
-# FastAPI 相关
-from fastapi import FastAPI, Request, Response, HTTPException, status
-from fastapi.responses import JSONResponse, StreamingResponse
-from starlette.middleware.base import BaseHTTPMiddleware
-from urllib.parse import unquote, urlsplit, urlencode
-# 加密相关
-from ecdsa import SigningKey, VerifyingKey, BadSignatureError, NIST256p
-from ecdsa.util import sigdecode_der, sigdecode_string
-import binascii
-
-# ============================================================================
-# 🔐 原生加密库兼容层 (Python 3.14 等无 wheel 环境自动回退, 无需编译工具链)
-#    原生优先: eciespy(coincurve/libsecp256k1) + pycryptodome —— 快
-#    自动回退: ecdsa(纯Python 点运算) + cryptography(abi3 wheel) —— 全平台可装
-#    回退实现与 eciespy 线上格式逐字节兼容: eph_pub(65)+nonce(16)+tag(16)+ct
-# ============================================================================
+# ---- 第三方导入区 (P0-1: 预检用 find_spec 只读探测过依赖; 这里兜"版本不兼容 / 部分安装损坏"类
+#      ImportError, 转结构化 [FATAL] 退出 1, 不输出无边界原始栈 —— DEBUG 下保留 traceback 到 stderr) ----
 try:
-    from ecies import encrypt as ecies_encrypt
-except Exception:
-    # 回退实现 (模块级下划线 def 不参与混淆重命名; 规范名经赋值绑定, 与 import 路径同名)
-    import hmac as _hmac_mod
+    # FastAPI 相关
+    from fastapi import FastAPI, Request, Response, HTTPException, status
+    from fastapi.responses import JSONResponse, StreamingResponse
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from urllib.parse import unquote, urlsplit, urlencode
+    # 加密相关
+    from ecdsa import SigningKey, VerifyingKey, BadSignatureError, NIST256p
+    from ecdsa.util import sigdecode_der, sigdecode_string
+    import binascii
 
-    _SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-    _SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    # ============================================================================
+    # 🔐 原生加密库兼容层 (Python 3.14 等无 wheel 环境自动回退, 无需编译工具链)
+    #    原生优先: eciespy(coincurve/libsecp256k1) + pycryptodome —— 快
+    #    自动回退: ecdsa(纯Python 点运算) + cryptography(abi3 wheel) —— 全平台可装
+    #    回退实现与 eciespy 线上格式逐字节兼容: eph_pub(65)+nonce(16)+tag(16)+ct
+    # ============================================================================
+    try:
+        from ecies import encrypt as ecies_encrypt
+    except Exception:
+        # 回退实现 (模块级下划线 def 不参与混淆重命名; 规范名经赋值绑定, 与 import 路径同名)
+        import hmac as _hmac_mod
 
-    def _secp_decompress_pub(pub: bytes):
-        from ecdsa import SECP256k1, VerifyingKey
-        from ecdsa.ellipticcurve import Point
-        if len(pub) == 65 and pub[0] == 0x04:
-            return VerifyingKey.from_string(pub[1:], curve=SECP256k1).pubkey.point
-        if len(pub) == 33 and pub[0] in (0x02, 0x03):
-            x = int.from_bytes(pub[1:], "big")
-            y_sq = (pow(x, 3, _SECP_P) + 7) % _SECP_P
-            y = pow(y_sq, (_SECP_P + 1) // 4, _SECP_P)
-            if y * y % _SECP_P != y_sq:
-                raise ValueError("invalid compressed public key")
-            if (y & 1) != (pub[0] - 0x02):
-                y = _SECP_P - y
-            return Point(SECP256k1.curve, x, y)
-        raise ValueError("unsupported public key format")
+        _SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+        _SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 
-    def _secp_point_bytes(point) -> bytes:
-        return b"\x04" + point.x().to_bytes(32, "big") + point.y().to_bytes(32, "big")
+        def _secp_decompress_pub(pub: bytes):
+            from ecdsa import SECP256k1, VerifyingKey
+            from ecdsa.ellipticcurve import Point
+            if len(pub) == 65 and pub[0] == 0x04:
+                return VerifyingKey.from_string(pub[1:], curve=SECP256k1).pubkey.point
+            if len(pub) == 33 and pub[0] in (0x02, 0x03):
+                x = int.from_bytes(pub[1:], "big")
+                y_sq = (pow(x, 3, _SECP_P) + 7) % _SECP_P
+                y = pow(y_sq, (_SECP_P + 1) // 4, _SECP_P)
+                if y * y % _SECP_P != y_sq:
+                    raise ValueError("invalid compressed public key")
+                if (y & 1) != (pub[0] - 0x02):
+                    y = _SECP_P - y
+                return Point(SECP256k1.curve, x, y)
+            raise ValueError("unsupported public key format")
 
-    def _kisama_hkdf_sha256(master: bytes, length: int = 32) -> bytes:
-        # 与 pycryptodome HKDF(master, len, salt=b"", SHA256) 一致 (info=空)
-        prk = _hmac_mod.new(b"", master, hashlib.sha256).digest()
-        okm = b""
-        block = b""
-        counter = 1
-        while len(okm) < length:
-            block = _hmac_mod.new(prk, block + bytes([counter]), hashlib.sha256).digest()
-            okm += block
-            counter += 1
-        return okm[:length]
+        def _secp_point_bytes(point) -> bytes:
+            return b"\x04" + point.x().to_bytes(32, "big") + point.y().to_bytes(32, "big")
 
-    def _kisama_ecies_encrypt_fallback(receiver_pk: bytes, data: bytes) -> bytes:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        from ecdsa import SECP256k1, SigningKey as _EcdsaSigningKey
-        peer_point = _secp_decompress_pub(receiver_pk)
-        while True:
-            eph = secrets.token_bytes(32)
-            if 0 < int.from_bytes(eph, "big") < _SECP_N:
-                break
-        eph_pub = b"\x04" + _EcdsaSigningKey.from_string(eph, curve=SECP256k1).get_verifying_key().to_string()
-        shared = _secp_point_bytes(peer_point * int.from_bytes(eph, "big"))
-        key = _kisama_hkdf_sha256(eph_pub + shared)
-        nonce = secrets.token_bytes(16)
-        sealed = AESGCM(key).encrypt(nonce, data, None)
-        # 线上格式: eph_pub + nonce + tag + ciphertext
-        return eph_pub + nonce + sealed[-16:] + sealed[:-16]
+        def _kisama_hkdf_sha256(master: bytes, length: int = 32) -> bytes:
+            # 与 pycryptodome HKDF(master, len, salt=b"", SHA256) 一致 (info=空)
+            prk = _hmac_mod.new(b"", master, hashlib.sha256).digest()
+            okm = b""
+            block = b""
+            counter = 1
+            while len(okm) < length:
+                block = _hmac_mod.new(prk, block + bytes([counter]), hashlib.sha256).digest()
+                okm += block
+                counter += 1
+            return okm[:length]
 
-    ecies_encrypt = _kisama_ecies_encrypt_fallback
-
-# 服务启动
-import uvicorn
-
-# 系统收集器相关
-import asyncio
-import platform
-import psutil
-import aiohttp
-import socket
-import ipaddress
-## 执行模块
-import subprocess
-import shlex
-from fastapi import BackgroundTasks
-## 任务模块
-from croniter import croniter
-from collections import deque
-## 路由生命周期
-from contextlib import asynccontextmanager
-## 数据类型
-from pydantic import BaseModel, Field, RootModel, ConfigDict, ValidationError
-from fastapi import Body,Depends,Query
-## AES有关库 (pycryptodome 优先, 缺失时回退 cryptography 的 AES-GCM 兼容垫片;
-## 回退 def/class 均以下划线命名, 规范名经赋值绑定, 与 import 路径同名 —— 混淆器两条路径一致)
-try:
-    from Crypto.Cipher import AES
-    from Crypto.Random import get_random_bytes
-except Exception:
-    def _kisama_get_random_bytes(n: int) -> bytes:
-        return os.urandom(n)
-
-    class _KisamaAESGCMFallback:
-        def __init__(self, key: bytes, nonce: bytes):
+        def _kisama_ecies_encrypt_fallback(receiver_pk: bytes, data: bytes) -> bytes:
             from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-            self._aesgcm = AESGCM(key)
-            self._nonce = nonce
+            from ecdsa import SECP256k1, SigningKey as _EcdsaSigningKey
+            peer_point = _secp_decompress_pub(receiver_pk)
+            while True:
+                eph = secrets.token_bytes(32)
+                if 0 < int.from_bytes(eph, "big") < _SECP_N:
+                    break
+            eph_pub = b"\x04" + _EcdsaSigningKey.from_string(eph, curve=SECP256k1).get_verifying_key().to_string()
+            shared = _secp_point_bytes(peer_point * int.from_bytes(eph, "big"))
+            key = _kisama_hkdf_sha256(eph_pub + shared)
+            nonce = secrets.token_bytes(16)
+            sealed = AESGCM(key).encrypt(nonce, data, None)
+            # 线上格式: eph_pub + nonce + tag + ciphertext
+            return eph_pub + nonce + sealed[-16:] + sealed[:-16]
 
-        def encrypt_and_digest(self, plaintext: bytes):
-            sealed = self._aesgcm.encrypt(self._nonce, plaintext, None)  # ct||tag
-            return sealed[:-16], sealed[-16:]
+        ecies_encrypt = _kisama_ecies_encrypt_fallback
 
-        def decrypt_and_verify(self, ciphertext: bytes, tag: bytes) -> bytes:
-            return self._aesgcm.decrypt(self._nonce, ciphertext + tag, None)
+    # 服务启动
+    import uvicorn
 
-    class _KisamaAESFallback:
-        MODE_GCM = "gcm"
+    # 系统收集器相关
+    import asyncio
+    import platform
+    import psutil
+    import aiohttp
+    import socket
+    import ipaddress
+    ## 执行模块
+    import subprocess
+    import shlex
+    from fastapi import BackgroundTasks
+    ## 任务模块
+    from croniter import croniter
+    from collections import deque
+    ## 路由生命周期
+    from contextlib import asynccontextmanager
+    ## 数据类型
+    from pydantic import BaseModel, Field, RootModel, ConfigDict, ValidationError
+    from fastapi import Body,Depends,Query
+    ## AES有关库 (pycryptodome 优先, 缺失时回退 cryptography 的 AES-GCM 兼容垫片;
+    ## 回退 def/class 均以下划线命名, 规范名经赋值绑定, 与 import 路径同名 —— 混淆器两条路径一致)
+    try:
+        from Crypto.Cipher import AES
+        from Crypto.Random import get_random_bytes
+    except Exception:
+        def _kisama_get_random_bytes(n: int) -> bytes:
+            return os.urandom(n)
 
-        @staticmethod
-        def new(key: bytes, mode, nonce: bytes = None):
-            if nonce is None:
-                raise ValueError("兼容垫片仅支持 AES-GCM 且必须提供 nonce")
-            return _KisamaAESGCMFallback(key, nonce)
+        class _KisamaAESGCMFallback:
+            def __init__(self, key: bytes, nonce: bytes):
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                self._aesgcm = AESGCM(key)
+                self._nonce = nonce
 
-    AES = _KisamaAESFallback
-    get_random_bytes = _kisama_get_random_bytes
-## noise和超级终端相关库
-from noise.connection import NoiseConnection, Keypair
-from fastapi import WebSocket , WebSocketDisconnect
-import shutil
-import struct
-import select
-import signal
-if os.name == 'nt':
-    # Windows 无 POSIX PTY 模块，超级终端由 ConPTY/管道回退实现提供（见「1.5 Windows 终端后端」）
-    termios = None
-    fcntl = None
-    pty = None
-else:
-    import termios
-    import fcntl
-    import pty
+            def encrypt_and_digest(self, plaintext: bytes):
+                sealed = self._aesgcm.encrypt(self._nonce, plaintext, None)  # ct||tag
+                return sealed[:-16], sealed[-16:]
 
-## Argo 临时隧道 (cftunnel 标准库实现) 所需的额外标准库
-import http.client
-import queue
-import ssl
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
-## 生成noise密钥相关
-from dataclasses import dataclass, asdict
-from cryptography.hazmat.primitives.asymmetric import x25519
-from cryptography.hazmat.primitives import serialization
-from typing import Tuple
+            def decrypt_and_verify(self, ciphertext: bytes, tag: bytes) -> bytes:
+                return self._aesgcm.decrypt(self._nonce, ciphertext + tag, None)
+
+        class _KisamaAESFallback:
+            MODE_GCM = "gcm"
+
+            @staticmethod
+            def new(key: bytes, mode, nonce: bytes = None):
+                if nonce is None:
+                    raise ValueError("兼容垫片仅支持 AES-GCM 且必须提供 nonce")
+                return _KisamaAESGCMFallback(key, nonce)
+
+        AES = _KisamaAESFallback
+        get_random_bytes = _kisama_get_random_bytes
+    ## noise和超级终端相关库
+    from noise.connection import NoiseConnection, Keypair
+    from fastapi import WebSocket , WebSocketDisconnect
+    import shutil
+    import struct
+    import select
+    import signal
+    if os.name == 'nt':
+        # Windows 无 POSIX PTY 模块，超级终端由 ConPTY/管道回退实现提供（见「1.5 Windows 终端后端」）
+        termios = None
+        fcntl = None
+        pty = None
+    else:
+        import termios
+        import fcntl
+        import pty
+
+    ## Argo 临时隧道 (cftunnel 标准库实现) 所需的额外标准库
+    import http.client
+    import queue
+    import ssl
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    import uuid
+    ## 生成noise密钥相关
+    from dataclasses import dataclass, asdict
+    from cryptography.hazmat.primitives.asymmetric import x25519
+    from cryptography.hazmat.primitives import serialization
+    from typing import Tuple
+except ImportError as _import_error:
+    # 预检 (find_spec) 只探测"包在不在"; 版本不兼容 / 部分安装损坏在这里兜底:
+    # 结构化 [FATAL] + 退出 1, DEBUG 下保留完整 traceback 到 stderr 便于排障
+    _fatal_write(f"第三方依赖导入失败: {_import_error}", _import_error if os.getenv("DEBUG", "").strip().lower() == "true" else None)
+    sys.exit(1)
 
 
 def _load_dotenv():
@@ -657,8 +1073,9 @@ def _load_dotenv():
                 value = value.strip()
                 if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
                     value = value[1:-1]
-                if key:
-                    os.environ.setdefault(key, value)
+                if key and key not in os.environ:
+                    os.environ[key] = value
+                    _DOTENV_INJECTED_KEYS.add(key)
     except Exception:
         pass
 
@@ -716,6 +1133,9 @@ class BaseInfoResponse(BaseModel):
         None, 
         description="Noise 密钥配置，接收任意字典结构"
     )
+    # 环境能力 (P1-2, additive, docs/API.MD 4.1): 仅已认证响应下发; 未认证时由端点级
+    # response_model_exclude_unset=True 令该键完全不出现在 JSON 中 (不是 null)
+    caps: Optional[Dict[str, Any]] = Field(None, description="环境能力快照 (仅已认证下发)")
 
 class StatusResponse(BaseModel):
     """实时监控信息响应模型"""
@@ -1203,8 +1623,9 @@ class Config:
     # ================= 核心配置 =================
     # 命令执行超时时间(秒): 防止阻塞命令耗尽资源
     Rtimeout = int(os.getenv("EXEC_TIMEOUT", "30"))
-    # 是否允许执行带管道的复杂命令 (⚠️ 生产环境建议关闭)
-    EXEC_SHELL_MODE = os.getenv("EXEC_SHELL", "true").lower() == "true"
+    # EXEC_SHELL 三态 (P0-4, 对齐 js): 见 _shell_parse_setting; EXEC_SHELL_MODE 保留为兼容别名
+    # (= mode != 'direct'), 既有消费点应迁移到 _shell_command_argv
+    EXEC_SHELL_MODE = os.getenv("EXEC_SHELL", "true").strip().lower() not in ("false", "0", "off")
     # 调试模式: 开启后跳过认证和加密
     DEBUG = os.getenv("DEBUG", "false").lower() == "true"
     # 签名时间窗口(秒)
@@ -1462,16 +1883,20 @@ class Config:
     DOH_SERVERS = os.getenv("KISAMA_DOH_SERVERS", "").strip()
 
     # 代理版本信息
-    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.3-python")
+    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.4-python")
     
     # ================= 启动校验 =================
     
     @classmethod
-    def validate(cls):
-        """启动前校验关键配置"""
+    def validate(cls, raise_error: bool = False):
+        """启动前校验关键配置。
+
+        非 DEBUG 下密钥缺失/非法必须 fail-closed (拒绝启动, 绝不降级明文/免签)。独立进程入口
+        (lifespan / main) 默认把错误转成 [FATAL] + 退出 1; 嵌入式宿主 (raise_error=True) 改抛
+        _StartupError 可读异常, 绝不 sys.exit/os._exit 杀宿主 (P0-7)。"""
         if not cls.DEBUG:
             errors = []
-            
+
             if not cls.ECDSA_PUBLIC_KEY_PEM:
                 errors.append("ECDSA_PUBKEY: 未设置环境变量且文件 keys/agent_ecdsa_pub.pem 不存在")
             else:
@@ -1479,7 +1904,7 @@ class Config:
                     CryptoManager._load_ecdsa_pubkey(cls.ECDSA_PUBLIC_KEY_PEM)
                 except Exception as e:
                     errors.append(f"ECDSA_PUBKEY invalid: {e}")
-            
+
             if not cls.ECIES_PUBLIC_KEY_PEM:
                 errors.append("ECIES_PUBKEY: 未设置环境变量且文件 keys/agent_ecies_pub.b64 不存在")
             else:
@@ -1487,15 +1912,878 @@ class Config:
                     CryptoManager.validate_ecies_pubkey(cls.ECIES_PUBLIC_KEY_PEM)
                 except Exception as e:
                     errors.append(f"ECIES_PUBKEY invalid: {e}")
-            
+
             if errors:
+                if raise_error:
+                    raise _StartupError("配置校验失败 (非DEBUG模式必须配置密钥): " + "; ".join(errors)
+                                        + "; 解决方法: 设置环境变量 ECDSA_PUBKEY/ECIES_PUBKEY, 或将密钥文件放入 ./keys/")
                 Logger.error("❌ 配置校验失败 (非DEBUG模式必须配置密钥):")
                 for err in errors:
                     Logger.error(f"   • {err}")
                 Logger.info("\n💡 解决方法:")
                 Logger.info("   1. 设置环境变量: export ECDSA_PUBKEY='-----BEGIN PUBLIC KEY-----...'")
                 Logger.info("   2. 或将密钥文件放入 ./keys/ 目录 (运行 generate_keys.py 生成)")
+                _fatal_write("配置校验失败 (非DEBUG模式必须配置密钥); 详见上方日志")
                 sys.exit(1)
+
+# ============================================================================
+# 🐚 统一 Shell 解析 (P0-4, js Shell 同构): exec / 终端 / 任务 / cron 共用一份结论
+# ----------------------------------------------------------------------------
+# 约定: 本文件任何位置不得再写死 "/bin/sh" —— distroless 类平台 (如 Prisma Compute) 的 /bin 与
+# /usr/bin 是空的, 写死的路径要到 spawn 时才以 ENOENT 失败。统一从这里取 shell 规格:
+#   { file, prefix_args }  启动命令前缀: exec → [file, *prefix_args, "-c", cmd]; 终端 → [file, *prefix_args]
+#   source  'exec_shell' (EXEC_SHELL 显式指定) | 'path' (系统自带) | 'rootfs' (P1-1 自举) | 'none'
+#   reason  source === 'none' 时的原因码 (caps 上报用)
+# EXEC_SHELL 三态 (对齐 js): 未设置 / true / 1 / on → shell 模式 + 自动解析; false / 0 / off → direct
+# (仅影响 exec, 终端仍需 shell); 其余取值 → 显式程序, 可带参数 ("操作者指定即权威", 缺失不回落不自举)
+# ============================================================================
+SHELL_WAIT_MS = 60 * 1000            # exec / 终端等待解析结论的上限 (首次自举要下载解包)
+ROOTFS_RETRY_MS = 5 * 60 * 1000      # "无 shell" 结论的重试冷却 (容器启动初期网络未就绪时自愈)
+_ROOTFS_MUSL_ARCH = {"x64": "x86_64", "amd64": "x86_64", "x86_64": "x86_64",
+                     "arm64": "aarch64", "arm64v8": "aarch64", "aarch64": "aarch64"}
+
+
+def _kisama_split_argv(s):
+    """POSIX 风格切分 (单双引号与反斜杠转义), 供 EXEC_SHELL 取值与 direct 模式使用。
+    未闭合的引号宽容处理到行尾 (js splitArgv 同语义; shlex 对该形态抛异常)"""
+    out, cur, has, quote = [], "", False, None
+    for i, c in enumerate(s):
+        if quote:
+            if c == quote:
+                quote = None
+                continue
+            if c == "\\" and quote == '"' and i + 1 < len(s) and s[i + 1] in '"\\$`':
+                cur += s[i + 1]
+                continue
+            cur += c
+        elif c in ("'", '"'):
+            quote = c
+            has = True
+        elif c == "\\" and i + 1 < len(s):
+            cur += s[i + 1]
+            has = True
+        elif c.isspace():
+            if has:
+                out.append(cur)
+                cur, has = "", False
+        else:
+            cur += c
+            has = True
+    if has:
+        out.append(cur)
+    return out
+
+
+def _kisama_shell_quote(s):
+    """写进 ash 脚本的路径一律加单引号 (内部单引号按 POSIX 惯例拆分转义)"""
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def _kisama_is_executable_file(p):
+    """可执行判定: 普通文件 + os.access(X_OK); 不使用子进程探测"""
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        return os.access(p, os.X_OK)
+    except OSError:
+        return False
+
+
+class _Shell:
+    """Shell 解析结论容器 (js Shell 同构)。所有状态由 _ShellResolver 写入; snapshot 供 caps 零探测读取"""
+    def __init__(self):
+        self.mode = None          # 'shell' | 'direct' (EXEC_SHELL=false)
+        self.explicit = None      # EXEC_SHELL 显式指定: { file, prefix_args }
+        self.exec = None          # exec / 任务 / cron 用的 shell 规格
+        self.terminal = None      # 终端交互 shell 规格
+        self.source = "none"
+        self.reason = None
+        self.resolved_at = None   # 最近一次解析结论的 monotonic 时间; None = 尚无结论或正在解析
+
+    def snapshot(self):
+        spec = self.terminal
+        return {
+            "mode": self.mode if self.mode == "direct" else "shell",
+            "shell": " ".join([spec["file"], *spec.get("prefix_args", [])]) if spec else None,
+            "source": self.source,
+            "reason": self.reason,
+        }
+
+
+_SHELL = _Shell()
+_SHELL_LOCK = threading.Lock()
+_SHELL_PROMISE = None                # single-flight: 首次解析 (含可能的自举等待) 共用同一次
+_SHELL_BOOTSTRAP_FN = None           # P1-1 自举函数 (缺省 None = 不自举); 单测可注入
+
+
+def _shell_parse_setting(raw):
+    """EXEC_SHELL 原始取值 → { mode, explicit? }"""
+    v = ("" if raw is None else str(raw)).strip()
+    if not v or v.lower() in ("true", "1", "on"):
+        return {"mode": "shell"}
+    if v.lower() in ("false", "0", "off"):
+        return {"mode": "direct"}
+    argv = _kisama_split_argv(v)
+    return {"mode": "shell", "explicit": {"file": argv[0], "prefix_args": argv[1:]} if argv else None}
+
+
+def _shell_find_on_path(name, env, is_exec):
+    sep = ";" if os.name == "nt" else ":"
+    for dir_path in str(env.get("PATH") or "").split(sep):
+        if not dir_path:
+            continue
+        p = os.path.join(dir_path, name)
+        if is_exec(p):
+            return p
+    return None
+
+
+def _shell_resolve_sync(deps=None):
+    """同步解析系统自带 shell (纯只读探测, 无子进程)。返回是否找到可用 shell; 结论写入 _SHELL。
+    deps 仅供单测注入: { env, is_executable, platform }"""
+    d = deps or {}
+    env = d.get("env") or os.environ
+    is_exec = d.get("is_executable") or _kisama_is_executable_file
+    platform_name = d.get("platform") or platform.system()
+    sh = _SHELL
+    sh.exec = None
+    sh.terminal = None
+    sh.source = "none"
+    sh.reason = None
+
+    # 显式 EXEC_SHELL: 操作者指定即权威 —— 不存在时如实报错, 不回落系统 shell、不触发自举 (P0-4/D8)
+    if sh.explicit:
+        if is_exec(sh.explicit["file"]):
+            sh.exec = sh.explicit
+            sh.terminal = sh.explicit
+            sh.source = "exec_shell"
+            return True
+        sh.reason = "exec_shell_missing: " + sh.explicit["file"]
+        return False
+
+    if platform_name == "Windows":
+        # Windows: exec 保持既有 ComSpec 语义, 此处只为终端与 caps 记录 (PowerShell → COMSPEC → cmd.exe)
+        comspec = env.get("COMSPEC") or "cmd.exe"
+        system_root = env.get("SystemRoot") or r"C:\Windows"
+        candidates = [
+            os.path.join(system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            comspec,
+            os.path.join(system_root, "System32", "cmd.exe"),
+        ]
+        term = next((c for c in candidates if c and is_exec(c)), None)
+        sh.exec = {"file": comspec, "prefix_args": []}
+        sh.terminal = {"file": term or "cmd.exe", "prefix_args": []}
+        sh.source = "path"
+        return True
+
+    # Unix: exec 维持 /bin/sh 优先; 终端维持 bash → zsh → ash → $SHELL → sh 的既有偏好
+    sh_path = next((p for p in ("/bin/sh", "/usr/bin/sh") if is_exec(p)), None) \
+        or _shell_find_on_path("sh", env, is_exec)
+    advanced = next((p for p in ("/bin/bash", "/bin/zsh", "/bin/ash") if is_exec(p)), None)
+    env_shell = env.get("SHELL")
+    env_shell = env_shell if env_shell and is_exec(env_shell) else None
+    if sh_path or advanced or env_shell:
+        sh.exec = {"file": sh_path or advanced or env_shell, "prefix_args": []}
+        sh.terminal = {"file": advanced or env_shell or sh_path, "prefix_args": []}
+        sh.source = "path"
+        return True
+    sh.reason = "no_system_shell"
+    return False
+
+
+def _shell_apply_rootfs(spec):
+    """P1-1 自举成功后由 RootfsBootstrap 调用: 整个进程的 shell 换成 rootfs 里的 busybox sh"""
+    _SHELL.exec = spec
+    _SHELL.terminal = spec
+    _SHELL.source = "rootfs"
+    _SHELL.reason = None
+
+
+def _shell_command_argv(cmd):
+    """exec / 任务 / cron 的启动参数: direct 模式把命令切成 argv; shell 模式 [file, *prefix, '-c', cmd]"""
+    if _SHELL.mode == "direct":
+        return _kisama_split_argv(cmd)
+    if not _SHELL.exec:
+        return None
+    return [_SHELL.exec["file"], *_SHELL.exec.get("prefix_args", []), "-c", cmd]
+
+
+def _shell_ensure_once(deps=None):
+    """single-flight 解析 (在工作线程执行, 不阻塞事件循环)。返回是否找到可用 shell。
+    上次"无 shell"的结论已过冷却期 → 丢弃缓存重新解析 (给自举一次重试机会; 显式 EXEC_SHELL 与
+    direct 模式不在此列 —— 前者错误必须立即可见, 后者的 exec 本就不需要 shell)"""
+    global _SHELL_PROMISE
+    with _SHELL_LOCK:
+        if _SHELL.mode is None:
+            setting = _shell_parse_setting((deps or {}).get("raw_exec_shell", os.getenv("EXEC_SHELL")))
+            _SHELL.mode = setting["mode"]
+            _SHELL.explicit = setting.get("explicit")
+        now = time.monotonic()
+        if _SHELL_PROMISE is not None and _SHELL.resolved_at is not None \
+                and _SHELL.source == "none" and not _SHELL.explicit \
+                and (now - _SHELL.resolved_at) * 1000 > ROOTFS_RETRY_MS:
+            _SHELL_PROMISE = None
+        if _SHELL_PROMISE is not None:
+            return _SHELL_PROMISE
+        promise = {"event": threading.Event(), "result": None}
+
+    def _run():
+        global _SHELL_PROMISE
+        try:
+            found = _shell_resolve_sync(deps)
+            if not found and not _SHELL.explicit:
+                # 系统里没有任何 shell: 终端仍然需要一个 (direct 只影响 exec) → 尝试 P1-1 自举
+                bootstrap = _SHELL_BOOTSTRAP_FN
+                if bootstrap is not None:
+                    try:
+                        bootstrap()
+                    except Exception as exc:
+                        Logger.error(f"[Shell] 环境自举异常: {exc}")
+            _SHELL.resolved_at = time.monotonic()
+            promise["result"] = _SHELL.terminal is not None
+        except Exception as exc:
+            _SHELL.source = "none"
+            _SHELL.reason = "shell_resolve_error: " + str(exc)
+            _SHELL.resolved_at = time.monotonic()
+            Logger.error(f"[Shell] 解析异常: {exc}")
+            promise["result"] = False
+        finally:
+            promise["event"].set()
+            # 不在这里清空 _SHELL_PROMISE —— 已得出结论的 promise 保留为缓存 (single-flight 的
+            # 结论复用; 只有"无 shell"结论冷却到期才由 _shell_ensure_once 丢弃重解析)
+
+    with _SHELL_LOCK:
+        _SHELL_PROMISE = promise
+        _SHELL.resolved_at = None      # 标记进行中
+    threading.Thread(target=_run, daemon=True, name="kisama-shell-resolve").start()
+    return promise
+
+
+def _shell_ensure_bounded(timeout_ms=None, deps=None):
+    """有上限地等待解析结论 (异步安全: 阻塞等待在工作线程上完成)。返回 True/False (已得出结论)
+    或 None (仍在自举, 调用方按"环境尚未就绪"提示)"""
+    if timeout_ms is None:
+        timeout_ms = SHELL_WAIT_MS
+    promise = _shell_ensure_once(deps)
+    if promise["event"].wait(max(0.001, timeout_ms / 1000.0)):
+        return promise["result"]
+    return None
+
+
+def _shell_ensure_sync(timeout_ms=None, deps=None):
+    """同步入口 (工作线程/启动期): 有界等待并返回结论 (None = 超时仍无结论)"""
+    return _shell_ensure_bounded(timeout_ms, deps)
+
+
+def _host_capabilities():
+    """环境能力快照 (baseinfo.caps, docs/API.MD 4.1 / 4.4.2, P1-2): 全部是进程内状态的一次读取,
+    零探测 —— shell / 自举 / PTY 的结论一经得出就缓存在各自模块里, 这里只是拼装; 不进入 P/T 快照缓存"""
+    sh = _SHELL.snapshot()
+    # Python 终端用标准库 pty (POSIX) / ConPTY (Windows), 不涉及第三方 PTY 依赖
+    pty_state = "ready" if (not _IS_WINDOWS or _KERNEL32 is not None) else "unavailable"
+    return {
+        "runtime": "python",
+        "runtime_version": platform.python_version(),
+        "shell": sh["shell"],
+        "shell_mode": sh["mode"],
+        "shell_source": sh["source"],
+        "shell_reason": sh["reason"],
+        "pty": "stdlib" if not _IS_WINDOWS else ("conpty" if _KERNEL32 is not None else "pipe"),
+        "pty_state": pty_state,
+        "pty_reason": None if pty_state == "ready" else "pty_unavailable",
+        "rootfs": _ROOTFS.caps(),
+        "pty_deps": {"state": "skipped", "dir": None},
+        "managed": bool(_mgr_dir()),
+        "persistent": bool(_PERSISTENT_ENABLED),
+    }
+
+
+_PERSISTENT_ENABLED = False   # TaskStore 启用快照 (TaskStore._resolve_config 更新; caps 零探测读取)
+
+
+# ============================================================================
+# 🏔️ 环境自举: Alpine minirootfs (P1-1, 仅补 shell; js RootfsBootstrap 同构)
+# ----------------------------------------------------------------------------
+# 系统里找不到任何 shell 时 (distroless 类平台的 /bin 与 /usr/bin 全空), exec 与终端无从谈起。
+# 按需从 Alpine 官方 CDN 下载 minirootfs 到本进程专属目录, 解包后经 musl loader 启动其中的 busybox,
+# 为每个 applet 生成包装脚本并前置到 PATH —— 之后 exec / 终端 / 任务都能照常执行命令。
+#   * 不内嵌任何二进制: 源码保持干净, 依赖互联网; KISAMA_ROOTFS=off 关闭, 也可填整包 URL 覆盖缺省源
+#   * 完整性: 仅 HTTPS (证书校验保持运行时缺省, 不提供关闭开关; 非 https 源直接拒绝 rootfs_source_insecure)
+#     + 官方同名 .sha256 旁证文件, KISAMA_ROOTFS_SHA256 可指定必须匹配的校验值; 两者都没有则拒绝
+#   * 仅补 shell (busybox applets): 绝不补 Python 或第三方依赖
+#   * 任何一步失败都只降级为"无 shell + 原因码", 绝不阻塞启动; 失败后 ROOTFS_RETRY_MS 冷却后重试
+# ============================================================================
+ROOTFS_VERSION = "3.22.8"
+ROOTFS_BASE_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases"
+ROOTFS_MAX_BYTES = 64 * 1024 * 1024
+ROOTFS_MAX_TAR_BYTES = 512 * 1024 * 1024
+ROOTFS_TIMEOUT_S = 180
+ROOTFS_REDIRECTS = 3
+ROOTFS_MARKER = ".agent-rootfs.json"
+ROOTFS_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+)
+_ROOTFS_MAX_PATH_BYTES = 127    # shebang 解释器路径内核上限
+_ROOTFS_MAX_LINE_BYTES = 200    # shebang 整行内核上限
+
+
+class _Rootfs:
+    """rootfs 自举状态机 (js RootfsBootstrap 同构)。所有状态进程内缓存; caps 零探测读取"""
+    def __init__(self):
+        self.state = "idle"       # idle | disabled | pending | ready | failed
+        self.reason = None
+        self.detail = None
+        self.dir = None
+        self.bin_dir = None
+        self.loader = None
+        self.busybox = None
+        self.version = None
+        self.sha256 = None
+        self.failed_at = None     # 最近一次失败结论的 monotonic 时间 (冷却只对已有结论计时)
+        self._lock = threading.Lock()
+        self._busy = False
+
+    def caps(self):
+        return {"state": self.state, "version": self.version,
+                "reason": None if self.state == "ready" else self.reason, "dir": self.dir}
+
+    def shell_spec(self):
+        return ({"file": self.loader, "prefix_args": [self.busybox, "sh"]}
+                if self.loader and self.busybox else None)
+
+
+_ROOTFS = _Rootfs()
+
+
+def _rootfs_enabled(env=None):
+    env = env if env is not None else os.environ
+    return (env.get("KISAMA_ROOTFS") or "").strip().lower() != "off"
+
+
+def _rootfs_source_url(env=None):
+    """缺省源随架构推导; KISAMA_ROOTFS 填 https URL 时整包覆盖; 明文源一律拒绝 (D3: rootfs_source_insecure)"""
+    env = env if env is not None else os.environ
+    custom = (env.get("KISAMA_ROOTFS") or "").strip()
+    if custom:
+        if not custom.lower().startswith("https://"):
+            raise _RootfsError("rootfs_source_insecure", f"只允许 https 源, 拒绝明文: {custom}")
+        return {"url": custom, "version": "custom"}
+    arch = _ROOTFS_MUSL_ARCH.get(platform.machine()) or _ROOTFS_MUSL_ARCH.get(platform.machine().lower())
+    if not arch:
+        raise _RootfsError("rootfs_arch_unsupported", f"架构 {platform.machine()} 无对应 minirootfs")
+    return {"url": f"{ROOTFS_BASE_URL}/{arch}/alpine-minirootfs-{ROOTFS_VERSION}-{arch}.tar.gz",
+            "version": ROOTFS_VERSION}
+
+
+class _RootfsError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _rootfs_https_fetch(url, max_bytes=ROOTFS_MAX_BYTES, timeout_s=ROOTFS_TIMEOUT_S,
+                        redirects=ROOTFS_REDIRECTS):
+    """HTTPS 取回内存 (大小上限 + 总超时, 跟随 ≤3 次跳转且每跳仍须 https)。只允许 https —— 不给明文源留口子"""
+    parsed = urlsplit(url)
+    if parsed.scheme != "https":
+        raise _RootfsError("rootfs_source_insecure", f"只允许 https 源: {url}")
+    import http.client
+    import ssl as _ssl
+    last_err = None
+    for _hop in range(redirects + 1):
+        parsed = urlsplit(url)
+        if parsed.scheme != "https":
+            raise _RootfsError("rootfs_source_insecure", f"跳转后仍必须是 https: {url}")
+        conn = None
+        try:
+            ctx = _ssl.create_default_context()   # 系统缺省证书校验, 不提供关闭开关
+            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443,
+                                               timeout=timeout_s, context=ctx)
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            conn.request("GET", path, headers={"accept": "*/*",
+                                               "user-agent": f"kisama-agent/{Config.AGENT_VERSION}"})
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.getheader("Location")
+                resp.read()
+                if not location:
+                    raise _RootfsError("rootfs_download_failed", f"跳转缺少 Location: HTTP {resp.status}")
+                url = urllib.parse.urljoin(url, location)
+                continue
+            if resp.status != 200:
+                raise _RootfsError("rootfs_download_failed", f"下载失败: HTTP {resp.status}")
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise _RootfsError("rootfs_download_failed", f"响应超过大小上限 ({max_bytes} 字节)")
+            return data
+        except _RootfsError:
+            raise
+        except OSError as exc:
+            last_err = exc
+            raise _RootfsError("rootfs_download_failed", f"下载失败: {exc}") from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    raise _RootfsError("rootfs_download_failed", f"跳转超过上限 ({redirects}); 最后错误: {last_err}")
+
+
+def _rootfs_parse_sha256_file(text):
+    m = re.match(r"^\s*([0-9a-fA-F]{64})\b", str(text or "").strip())
+    return m.group(1).lower() if m else None
+
+
+def _rootfs_inflate(buf):
+    """.tar.gz → tar: 带解压输出上限 (gzip 炸弹防线)。已是裸 tar 则原样返回"""
+    if len(buf) < 2 or buf[0] != 0x1F or buf[1] != 0x8B:
+        return buf
+    import zlib
+    try:
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)   # gzip 容器
+        out = decomp.decompress(buf, ROOTFS_MAX_TAR_BYTES + 1)
+        if len(out) > ROOTFS_MAX_TAR_BYTES:
+            raise _RootfsError("rootfs_extract_failed", "解压输出超过上限")
+        # 未消费完说明输出会超过上限 (或流截断), 直接按超限处理
+        if not decomp.eof:
+            more = decomp.decompress(b"", 1)
+            if more:
+                raise _RootfsError("rootfs_extract_failed", "解压输出超过上限")
+            raise _RootfsError("rootfs_extract_failed", "gzip 数据截断")
+        return out
+    except _RootfsError:
+        raise
+    except Exception as exc:
+        raise _RootfsError("rootfs_extract_failed", f"gzip 解压失败: {exc}") from exc
+
+
+def _rootfs_extract_tar(buf, dest):
+    """最小 tar 解包 (ustar / GNU 长文件名 / pax 头跳过): 只创建普通文件、目录与符号链接;
+    拒绝 .. 与绝对路径落点逃逸, 绝对链接目标重写为根内相对, 权限去掉 setuid/setgid/sticky 位。
+    返回统计 { files, dirs, links, skipped }"""
+    stats = {"files": 0, "dirs": 0, "links": 0, "skipped": 0}
+    dest_abs = os.path.abspath(dest)
+    total_written = 0
+
+    def target_of(name):
+        parts = []
+        for seg in str(name or "").replace("\\", "/").split("/"):
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                return None
+            parts.append(seg)
+        if not parts:
+            return None
+        abs_path = os.path.join(dest_abs, *parts)
+        rel = os.path.relpath(abs_path, dest_abs)
+        if rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel):
+            return None
+        return abs_path
+
+    field = lambda h, start, ln: h[start:start + ln].split(b"\0")[0].decode("utf-8", "replace")
+    off = 0
+    long_name = None
+    long_link = None
+    while off + 512 <= len(buf):
+        h = buf[off:off + 512]
+        if h.count(0) == 512:
+            break
+        try:
+            size = int(field(h, 124, 12).strip() or "0", 8) or 0
+        except ValueError:
+            size = 0
+        type_flag = chr(h[156]) if h[156] else "0"
+        data_off = off + 512
+        padded = ((size + 511) // 512) * 512
+        data = lambda: buf[data_off:data_off + size].split(b"\0")[0].decode("utf-8", "replace")
+        if type_flag == "L":
+            long_name = data()
+        elif type_flag == "K":
+            long_link = data()
+        elif type_flag not in ("x", "g"):
+            prefix = field(h, 345, 155)
+            name = long_name or ((prefix.rstrip("/") + "/" + field(h, 0, 100)) if prefix else field(h, 0, 100))
+            linkname = long_link or field(h, 157, 100)
+            target = target_of(name)
+            if target is None:
+                if type_flag != "5":
+                    stats["skipped"] += 1
+            elif type_flag == "5":
+                os.makedirs(target, exist_ok=True)
+                stats["dirs"] += 1
+            elif type_flag == "2":
+                lt = linkname
+                if linkname.startswith("/"):
+                    abs_target = target_of(linkname)
+                    if abs_target is None:
+                        stats["skipped"] += 1
+                        lt = None
+                    else:
+                        lt = os.path.relpath(abs_target, os.path.dirname(target))
+                elif lt:
+                    resolved = os.path.abspath(os.path.join(os.path.dirname(target), lt))
+                    rel = os.path.relpath(resolved, dest_abs)
+                    if rel == ".." or rel.startswith(".." + os.sep):
+                        stats["skipped"] += 1
+                        lt = None
+                if lt:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    try:
+                        os.remove(target)
+                    except OSError:
+                        pass
+                    try:
+                        os.symlink(lt, target)
+                        stats["links"] += 1
+                    except OSError:
+                        # Windows 无特权时以占位文件落地 (内容为目标路径), 语义由单测另行注入验证
+                        try:
+                            with open(target, "w", encoding="utf-8") as f:
+                                f.write(lt)
+                            stats["links"] += 1
+                        except OSError:
+                            stats["skipped"] += 1
+            elif type_flag in ("0", "\0", "7"):
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                try:
+                    mode = int(field(h, 100, 8).strip() or "644", 8)
+                except ValueError:
+                    mode = 0o644
+                payload = buf[data_off:data_off + size]
+                total_written += len(payload)
+                if total_written > ROOTFS_MAX_TAR_BYTES:
+                    raise _RootfsError("rootfs_extract_failed", "解压输出超过上限")
+                with open(target, "wb") as f:
+                    f.write(payload)
+                os.chmod(target, 0o755 if mode & 0o111 else 0o644)   # 剥离 setuid/setgid/sticky
+                stats["files"] += 1
+            elif type_flag == "1" and linkname:
+                src = target_of(linkname)
+                if not src or not os.path.isfile(src):
+                    stats["skipped"] += 1
+                else:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    shutil.copyfile(src, target)
+                    stats["files"] += 1
+            else:
+                stats["skipped"] += 1
+            long_name = None
+            long_link = None
+        off = data_off + padded
+    return stats
+
+
+def _rootfs_candidate_dirs(env=None):
+    """候选自举目录: KISAMA_ROOTFS_DIR 指定 → <DATA>/kisama-rootfs → $XDG_CACHE_HOME/kisama-rootfs
+    → $HOME/.cache/kisama-rootfs → 系统临时目录/kisama-rootfs (js candidateDirs 同构)"""
+    env = env if env is not None else os.environ
+    explicit = (env.get("KISAMA_ROOTFS_DIR") or "").strip()
+    if explicit:
+        return [os.path.abspath(explicit)]
+    bases = []
+    managed = env.get("KISAMA_MANAGED")
+    if managed:
+        bases.append(managed)
+    xdg = env.get("XDG_CACHE_HOME")
+    if xdg:
+        bases.append(xdg)
+    home = env.get("HOME") or env.get("USERPROFILE")
+    if home:
+        bases.append(os.path.join(home, ".cache"))
+    bases.append(tempfile.gettempdir())
+    seen, out = set(), []
+    for b in bases:
+        if b and b not in seen:
+            seen.add(b)
+            out.append(os.path.join(b, "kisama-rootfs"))
+    return out
+
+
+def _rootfs_prepare_dir(dir_path):
+    """目录可建、可写且属于当前用户 → None; 否则返回原因文本"""
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+    except OSError as exc:
+        return f"mkdir {exc}"
+    try:
+        st = os.stat(dir_path)
+        if not stat.S_ISDIR(st.st_mode):
+            return "not a directory"
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and st.st_uid != geteuid():
+            return f"owned by uid {st.st_uid}"
+    except OSError as exc:
+        return f"stat {exc}"
+    probe = os.path.join(dir_path, f".probe-{os.getpid()}")
+    try:
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        os.remove(probe)
+    except OSError as exc:
+        return f"write {exc}"
+    return None
+
+
+def _rootfs_path_problem(dir_path):
+    """目录形态是否容得下 shebang 包装: 内核对解释器路径与整行都有上限, 含空白的路径直接不可用。
+    可用返回 None, 否则返回原因码"""
+    arch = _ROOTFS_MUSL_ARCH.get(platform.machine()) or _ROOTFS_MUSL_ARCH.get(platform.machine().lower())
+    rootfs = os.path.join(dir_path, "rootfs")
+    loader = os.path.join(rootfs, "lib", f"ld-musl-{arch}.so.1")
+
+    def fits(arg):
+        return (len(loader.encode("utf-8")) <= _ROOTFS_MAX_PATH_BYTES
+                and len(f"#!{loader} {arg}".encode("utf-8")) <= _ROOTFS_MAX_LINE_BYTES)
+
+    if re.search(r"\s", dir_path):
+        return "rootfs_path_invalid"
+    if not fits(os.path.join(rootfs, "bin", "busybox")) or not fits(os.path.join(dir_path, "sh")):
+        return "rootfs_path_too_long"
+    return None
+
+
+def _rootfs_run(loader, busybox, args, timeout=20):
+    """试跑 / busybox --list (subprocess.run, 不经 shell)。返回 {status, stdout, stderr, error_code}"""
+    try:
+        res = subprocess.run([loader, busybox, *args], capture_output=True, timeout=timeout)
+        return {"status": res.returncode,
+                "stdout": res.stdout.decode("utf-8", "replace"),
+                "stderr": res.stderr.decode("utf-8", "replace"),
+                "error_code": None}
+    except PermissionError as exc:
+        return {"status": None, "stdout": "", "stderr": "", "error_code": "EACCES"}
+    except FileNotFoundError as exc:
+        return {"status": None, "stdout": "", "stderr": "", "error_code": "ENOENT"}
+    except subprocess.TimeoutExpired:
+        return {"status": None, "stdout": "", "stderr": "", "error_code": "ETIMEDOUT"}
+    except OSError as exc:
+        code = getattr(exc, "errno", None)
+        return {"status": None, "stdout": "", "stderr": "",
+                "error_code": "EACCES" if code == errno.EACCES else str(code)}
+
+
+def _rootfs_write_wrappers(rootfs_dir, applets):
+    """包装: bin/ 下每个 applet 一个单行 shebang 脚本 + sh 垫片 (符号链接, Windows 无特权时普通文件占位)"""
+    bin_dir = os.path.join(rootfs_dir, "bin")
+    shim = os.path.join(rootfs_dir, "sh")
+    line = f"#!{_ROOTFS.loader} {_ROOTFS.busybox}"
+    os.makedirs(bin_dir, exist_ok=True)
+    try:
+        os.remove(shim)
+    except OSError:
+        pass
+    try:
+        os.symlink(_ROOTFS.busybox, shim)
+    except OSError:
+        with open(shim, "w", encoding="utf-8") as f:
+            f.write(_ROOTFS.busybox)
+    for a in applets:
+        wrapper = os.path.join(bin_dir, a)
+        with open(wrapper, "w", encoding="utf-8") as f:
+            f.write(line + "\n")
+        os.chmod(wrapper, 0o755)
+    _ROOTFS.bin_dir = bin_dir
+    return len(applets)
+
+
+def _rootfs_apply_env(env=None):
+    """自举结果对整个进程生效: 包装目录前置到 PATH, SHELL 指向其中的 sh (之后的子进程都按名字找得到命令)"""
+    env = env if env is not None else os.environ
+    bin_dir = _ROOTFS.bin_dir
+    sep = ";" if os.name == "nt" else ":"
+    current = env.get("PATH") or ""
+    if bin_dir not in current.split(sep):
+        env["PATH"] = bin_dir + sep + (current or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env["SHELL"] = os.path.join(bin_dir, "sh")
+
+
+def _rootfs_bootstrap_once(env=None):
+    """单次自举流程 (下载 → 校验 → 解包 → 试跑 → 包装 → PATH/SHELL → marker)。失败抛 _RootfsError"""
+    env = env if env is not None else os.environ
+    arch = _ROOTFS_MUSL_ARCH.get(platform.machine()) or _ROOTFS_MUSL_ARCH.get(platform.machine().lower())
+    pin = (env.get("KISAMA_ROOTFS_SHA256") or "").strip().lower()
+    source = _rootfs_source_url(env)
+    candidates = _rootfs_candidate_dirs(env)
+    rejected = []
+    download = None   # 惰性下载: 首个需要解包的候选目录触发, 各候选共用同一份
+
+    for dir_path in candidates:
+        problem = _rootfs_path_problem(dir_path) or _rootfs_prepare_dir(dir_path)
+        if problem:
+            rejected.append((dir_path, problem, ""))
+            continue
+        rootfs = os.path.join(dir_path, "rootfs")
+        marker_path = os.path.join(dir_path, ROOTFS_MARKER)
+        marker = None
+        try:
+            with open(marker_path, "r", encoding="utf-8") as f:
+                marker = json.loads(f.read())
+        except (OSError, ValueError):
+            marker = None
+        reusable = bool(marker and marker.get("url") == source["url"]
+                        and (not pin or marker.get("sha256") == pin)
+                        and os.path.isdir(rootfs))
+        if reusable:
+            sha256 = marker.get("sha256")
+        else:
+            if download is None:
+                tarball = _rootfs_https_fetch(source["url"])
+                sha256 = hashlib.sha256(tarball).hexdigest()
+                sidecar = None
+                try:
+                    sidecar = _rootfs_parse_sha256_file(
+                        _rootfs_https_fetch(source["url"] + ".sha256").decode("utf-8", "replace"))
+                except _RootfsError:
+                    sidecar = None
+                if pin and pin != sha256:
+                    raise _RootfsError("rootfs_checksum_mismatch",
+                                       f"sha256 {sha256} 与 KISAMA_ROOTFS_SHA256 不符")
+                if not sidecar and not pin:
+                    raise _RootfsError("rootfs_checksum_unavailable",
+                                       "官方 .sha256 旁证文件无法获取或解析 (自定义源可设 KISAMA_ROOTFS_SHA256)")
+                if sidecar and sidecar != sha256:
+                    raise _RootfsError("rootfs_checksum_mismatch",
+                                       f"sha256 {sha256} 与官方旁证 {sidecar} 不符")
+                download = (tarball, sha256)
+            tarball, sha256 = download
+            staging = os.path.join(dir_path, f"rootfs.staging-{os.getpid()}")
+            try:
+                shutil.rmtree(staging, ignore_errors=True)
+                stats = _rootfs_extract_tar(_rootfs_inflate(tarball), staging)
+                if not stats["files"]:
+                    raise _RootfsError("rootfs_extract_failed", "解包结果不含任何文件")
+                shutil.rmtree(rootfs, ignore_errors=True)
+                os.replace(staging, rootfs)
+            except _RootfsError:
+                shutil.rmtree(staging, ignore_errors=True)
+                rejected.append((dir_path, "rootfs_extract_failed", ""))
+                continue
+            except OSError as exc:
+                shutil.rmtree(staging, ignore_errors=True)
+                rejected.append((dir_path, "rootfs_extract_failed", str(exc)))
+                continue
+
+        loader = os.path.join(rootfs, "lib", f"ld-musl-{arch}.so.1")
+        busybox = os.path.join(rootfs, "bin", "busybox")
+        if not (os.path.isfile(loader) and os.path.isfile(busybox)):
+            rejected.append((dir_path, "rootfs_incomplete", ""))
+            continue
+        trial = _rootfs_run(loader, busybox, ["sh", "-c", "exit 0"])
+        if trial["error_code"] == "EACCES" or (trial["status"] is not None and trial["status"] == 126):
+            rejected.append((dir_path, "rootfs_noexec", ""))
+            continue
+        if trial["status"] != 0:
+            rejected.append((dir_path, "rootfs_exec_failed",
+                             f"exit {trial['status']} {trial['stderr'].strip()}"))
+            continue
+        _ROOTFS.dir = dir_path
+        _ROOTFS.loader = loader
+        _ROOTFS.busybox = busybox
+        _ROOTFS.sha256 = sha256
+        _ROOTFS.version = source["version"]
+        break
+
+    if not _ROOTFS.loader:
+        codes = [c for _, c, _ in rejected]
+        if codes and all(not c.startswith("rootfs_") for c in codes):
+            reason = "rootfs_no_writable_dir"
+        elif "rootfs_noexec" in codes:
+            reason = "rootfs_noexec"
+        else:
+            reason = next((c for c in codes if c.startswith("rootfs_")), "rootfs_no_writable_dir")
+        detail = "; ".join(f"{d} ({c})" for d, c, _ in rejected) or "没有候选自举目录"
+        raise _RootfsError(reason, f"没有可用的自举目录: {detail}")
+
+    listed = _rootfs_run(_ROOTFS.loader, _ROOTFS.busybox, ["--list"])
+    applets = [s.strip() for s in (listed.get("stdout") or "").split("\n") if s.strip()]
+    applets = [a for a in applets if re.fullmatch(r"[\w.+-]+", a)]
+    if not applets:
+        raise _RootfsError("rootfs_applets_unavailable", "busybox --list 无输出")
+    _rootfs_write_wrappers(_ROOTFS.dir, applets)
+    _rootfs_apply_env(env)
+    try:
+        with open(os.path.join(_ROOTFS.dir, ROOTFS_MARKER), "w", encoding="utf-8") as f:
+            json.dump({"url": source["url"], "sha256": _ROOTFS.sha256, "arch": arch,
+                       "at": int(time.time())}, f)
+    except OSError:
+        pass   # marker 写失败不阻断: 下次启动会重新下载
+    return True
+
+
+def _rootfs_ensure(env=None):
+    """触发自举 (single-flight, 成败都缓存在进程内)。成功时 shell 已切换为 rootfs 的 busybox sh。
+    失败不是永久判死: 冷却 ROOTFS_RETRY_MS 之后的下一次调用重试; KISAMA_ROOTFS=off 恒 disabled"""
+    if _ROOTFS.state == "ready":
+        return True
+    now = time.monotonic()
+    if _ROOTFS.failed_at is not None and _ROOTFS.state != "disabled" \
+            and (now - _ROOTFS.failed_at) * 1000 > ROOTFS_RETRY_MS:
+        _ROOTFS.failed_at = None
+        with _ROOTFS._lock:
+            _ROOTFS._busy = False
+    with _ROOTFS._lock:
+        if _ROOTFS._busy:
+            return _ROOTFS.state == "ready"   # single-flight: 并发调用直接取当前结论
+        _ROOTFS._busy = True
+    try:
+        if not _rootfs_enabled(env):
+            _ROOTFS.state = "disabled"
+            _ROOTFS.reason = "rootfs_disabled"
+            Logger.info("[Rootfs] KISAMA_ROOTFS=off, 环境自举已关闭")
+            return False
+        _ROOTFS.state = "pending"
+        _ROOTFS.reason = None
+        _ROOTFS.detail = None
+        try:
+            _rootfs_bootstrap_once(env)
+        except _RootfsError as exc:
+            _ROOTFS.state = "failed"
+            _ROOTFS.reason = exc.code
+            _ROOTFS.detail = exc.message
+            _ROOTFS.failed_at = time.monotonic()
+            Logger.error(f"[Rootfs] 自举失败 ({exc.code}): {exc.message}")
+            return False
+        except Exception as exc:
+            _ROOTFS.state = "failed"
+            _ROOTFS.reason = "rootfs_error"
+            _ROOTFS.detail = str(exc)
+            _ROOTFS.failed_at = time.monotonic()
+            Logger.error(f"[Rootfs] 自举异常: {exc}")
+            return False
+        _ROOTFS.state = "ready"
+        _ROOTFS.reason = None
+        Logger.info(f"[Rootfs] 自举完成: {_ROOTFS.dir} (Alpine {_ROOTFS.version})")
+        _shell_apply_rootfs(_ROOTFS.shell_spec())
+        return True
+    finally:
+        with _ROOTFS._lock:
+            _ROOTFS._busy = False
+
+
+def _rootfs_bootstrap_hook():
+    """P0-4 resolver 的自举入口 (系统无 shell 且未显式 EXEC_SHELL 时调用)"""
+    try:
+        _rootfs_ensure()
+    except Exception as exc:
+        Logger.error(f"[Shell] 环境自举异常: {exc}")
+
+
+# 接线: Shell resolver 无系统 shell 时触发 rootfs 自举 (P1-1; 仅补 shell, 绝不补 Python/依赖)
+_SHELL_BOOTSTRAP_FN = _rootfs_bootstrap_hook
+
 
 # ============================================================================
 #  日志类
@@ -1574,6 +2862,11 @@ class Logger:
         """错误日志"""
         if cls._enabled(cls.LEVEL_ERROR):
             cls._log(message, "ERROR")
+
+    @classmethod
+    def fatal(cls, message: str, exc=None):
+        """致命错误 (P0-7): 无条件写 stderr, 不受 LOG_LEVEL 限制; 不抛出"""
+        _fatal_write(message, exc)
 
 # ============================================================================
 # 🌐 内置加密 DNS (DoH): KISAMA_DNS=on 启用 (docs/API.MD 3.5)
@@ -1893,24 +3186,30 @@ class CryptoManager:
     @staticmethod
     def _load_ecdsa_pubkey(pem_or_der: str) -> VerifyingKey:
         """
-        加载ECDSA公钥，支持PEM、DER(X.509)以及纯SEC1压缩/非压缩格式
+        加载ECDSA公钥，支持PEM、DER(X.509)以及纯SEC1压缩/非SEC1压缩格式
         """
         pubkey_str = pem_or_der.strip()
-        
+
         # 尝试1: PEM格式
         if "-----BEGIN PUBLIC KEY-----" in pubkey_str:
             try:
                 return VerifyingKey.from_pem(pubkey_str)
             except Exception as e:
                 raise ValueError(f"Invalid PEM public key: {e}")
-        
+
         # 将无标头的数据统一提取出 bytes 供后续判断
+        # 占位/非 latin1 内容 (如缺省 "ECDSA公钥内容") 的 encode('latin1') 会抛 UnicodeEncodeError ——
+        # 转为可读的 ValueError (提示公钥缺失/非法), 不再让原始编码栈冒出来 (P0-7)
         try:
             clean_str = "".join(pubkey_str.split())
             key_bytes = base64.b64decode(clean_str, validate=True)
         except (binascii.Error, ValueError):
-            # 如果不是 Base64，当做原始 latin1 字节流回退处理
-            key_bytes = pubkey_str.encode('latin1')
+            try:
+                key_bytes = pubkey_str.encode('latin1')
+            except UnicodeEncodeError:
+                raise ValueError(
+                    "ECDSA 公钥缺失或非法 (内容不是 PEM / Base64 / DER / SEC1, "
+                    "疑似未配置的占位值); 请设置 ECDSA_PUBKEY 或提供 keys/agent_ecdsa_pub.pem")
 
         # 尝试2: 标准 DER (X.509 ASN.1) 格式
         try:
@@ -2191,11 +3490,31 @@ class CryptoManager:
 crypto = None
 
 
-def init_crypto():
-    """初始化全局加密管理器，确保密钥在验证后再加载。"""
+def init_crypto(raise_error: bool = False):
+    """初始化全局加密管理器。
+
+    非 DEBUG 下密钥缺失/非法 → 抛 _StartupError (独立入口转 [FATAL] + 退出 1, fail-closed 绝不降级明文);
+    仅 DEBUG=true 时, 占位/非法公钥记录 WARN 并保持 crypto=None (既有免签明文行为, P0-7 明确化)。"""
     global crypto
-    if crypto is None:
+    if crypto is not None:
+        return crypto
+    if Config.DEBUG:
+        try:
+            crypto = CryptoManager(Config.ECDSA_PUBLIC_KEY_PEM, Config.ECIES_PUBLIC_KEY_PEM)
+        except Exception as exc:
+            # DEBUG 降级: 占位/非法公钥不阻断启动 (认证整体豁免, 明文响应由中间件盖 x-encrypted: false);
+            # 所有 crypto 调用点必须对 None 防护
+            Logger.warning(f"⚠️ DEBUG 模式: 公钥加载失败, 加密管理器保持未初始化 (明文降级): {exc}")
+            crypto = None
+        return crypto
+    try:
         crypto = CryptoManager(Config.ECDSA_PUBLIC_KEY_PEM, Config.ECIES_PUBLIC_KEY_PEM)
+    except Exception as exc:
+        crypto = None
+        if raise_error:
+            raise _StartupError(f"加密管理器初始化失败 (非DEBUG模式必须配置有效密钥): {exc}") from exc
+        _fatal_write(f"加密管理器初始化失败 (非DEBUG模式必须配置有效密钥): {exc}")
+        sys.exit(1)
     return crypto
 
 
@@ -2519,9 +3838,14 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
             if tkm is not None:
                 temp_vk = tkm.get_active_ecdsa_vk()
 
-            key_source = await asyncio.to_thread(
-                crypto.identify_signer, request.method, path, body_hash,
-                nonce, timestamp, auth_token, temp_vk)
+            if crypto is None:
+                # 🔐 DEBUG 降级 (crypto=None, P0-7): 认证整体豁免是 DEBUG 既有语义, 静态视同
+                # DEBUG 不标 key_source 的口径一致; 非 DEBUG 永远到不了这里 (fail-closed 拒启)
+                key_source = "static"
+            else:
+                key_source = await asyncio.to_thread(
+                    crypto.identify_signer, request.method, path, body_hash,
+                    nonce, timestamp, auth_token, temp_vk)
 
             # ✨ 唯一步骤：只有当椭圆曲线点乘验签彻底通过时，才在此处将身份显式改为 True
             request.state.is_authenticated = True
@@ -2603,6 +3927,12 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
             try:
                 # 根据中间件最终确立的真伪身份标签，决定是否在出口裹上密文外衣
                 if getattr(request.state, "is_authenticated", False):
+                    if crypto is None:
+                        # 🔐 DEBUG 降级 (crypto=None, P0-7): 明文直出, 中间件入口已盖 x-encrypted: false
+                        encoded = original_body
+                        response.body_iterator = self._async_iter([encoded])
+                        response.headers["content-length"] = str(len(encoded))
+                        return response
                     # 🔐 0.5.6 响应加密分流 (docs/API.MD 2.4): /api/baseinfo 恒走 ECIES
                     # (密钥分发握手, 静态签名->静态公钥 / 临时签名->临时公钥); 其余认证端点
                     # 用 session_key 对原始响应字节做 AES-256-GCM 加密 (省一次 parse/stringify)
@@ -3012,36 +4342,68 @@ class SystemInfoCollector:
         return _marks_cap_eff_bit(12)
 
     async def get_realtime_info(self) -> Dict[str, Any]:
-        """获取实时监控信息"""
-        cpu_usage = await self._get_cpu_usage()
-        network_stats = await self._get_network_stats()
-        memory_info = await self._get_memory_info()
-        disk_info = await self._get_disk_info()
-        try: 
-            process_count = len(psutil.pids()) 
-        except Exception as e: 
+        """获取实时监控信息 (P1-3: 逐采集器兜底 —— 任一失败只降级该字段并记日志, 其余照常返回,
+        整体恒返回完整固定骨架、不抛异常; HTTP 层因此不会 500)"""
+        async def _safe(coro_fn, fallback, label):
+            try:
+                return await coro_fn()
+            except Exception as exc:
+                Logger.debug(f"status 采集失败 [{label}]: {exc}", 12)
+                return fallback
+
+        cpu_usage = await _safe(self._get_cpu_usage, 0.0, "cpu")
+        network_stats = await _safe(self._get_network_stats,
+                                    {"up": 0, "down": 0, "total_up": 0, "total_down": 0}, "network")
+        memory_info = await _safe(self._get_memory_info,
+                                  {"ram_total": 0, "ram_used": 0, "swap_total": 0, "swap_used": 0}, "ram")
+        disk_info = await _safe(self._get_disk_info, {"total": 0, "used": 0}, "disk")
+
+        # load: 只调用一次 psutil.getloadavg(); 捕获异常/不可用返回 0 (原实现每字段各调一次共 3 次)
+        load1 = load5 = load15 = 0.0
+        try:
+            la = psutil.getloadavg() if hasattr(psutil, "getloadavg") else None
+            if la:
+                load1, load5, load15 = (round(float(la[0]), 2), round(float(la[1]), 2), round(float(la[2]), 2))
+        except Exception as exc:
+            Logger.debug(f"status 采集失败 [load]: {exc}", 12)
+
+        try:
+            process_count = len(psutil.pids())
+        except Exception as exc:
             process_count = 0
-            Logger.debug(f"获取进程数失败：{e}", 11)
+            Logger.debug(f"获取进程数失败：{exc}", 11)
+
+        try:
+            uptime = int(time.time() - psutil.boot_time())
+        except Exception as exc:
+            uptime = 0
+            Logger.debug(f"status 采集失败 [uptime]: {exc}", 12)
+
+        connections = {
+            "tcp": await _safe(self._get_tcp_connections, 0, "connections.tcp"),
+            "udp": await _safe(self._get_udp_connections, 0, "connections.udp"),
+        }
+
         info = {
             "cpu": {
                 "usage": cpu_usage
             },
             "ram": {
-                "total": memory_info["ram_total"],    
-                "used": memory_info["ram_used"]       
+                "total": memory_info["ram_total"],
+                "used": memory_info["ram_used"]
             },
             "swap": {
-                "total": memory_info["swap_total"],   
-                "used": memory_info["swap_used"]      
+                "total": memory_info["swap_total"],
+                "used": memory_info["swap_used"]
             },
             "load": {
-                "load1": round(psutil.getloadavg()[0] if hasattr(psutil, 'getloadavg') and psutil.getloadavg() else 0, 2),
-                "load5": round(psutil.getloadavg()[1] if hasattr(psutil, 'getloadavg') and psutil.getloadavg() else 0, 2),
-                "load15": round(psutil.getloadavg()[2] if hasattr(psutil, 'getloadavg') and psutil.getloadavg() else 0, 2)
+                "load1": load1,
+                "load5": load5,
+                "load15": load15
             },
             "disk": {
-                "total": disk_info["total"],          
-                "used": disk_info["used"]             
+                "total": disk_info["total"],
+                "used": disk_info["used"]
             },
             "network": {
                 "up": network_stats["up"],
@@ -3049,15 +4411,12 @@ class SystemInfoCollector:
                 "totalUp": network_stats["total_up"],
                 "totalDown": network_stats["total_down"]
             },
-            "connections": {
-                "tcp": await self._get_tcp_connections(),
-                "udp": await self._get_udp_connections()
-            },
-            "uptime": int(time.time() - psutil.boot_time()),
+            "connections": connections,
+            "uptime": uptime,
             "process": process_count,
             "message": ""
         }
-        
+
         Logger.debug(f"实时监控数据: {json.dumps(info, indent=2)}", 12)
         return info
     
@@ -3322,6 +4681,8 @@ class SystemInfoCollector:
     async def _get_tcp_connections(self) -> int:
         try:
             if platform.system() == "Windows":
+                if _which_cached("netstat") is None:
+                    return 0   # P1-5 fail-soft: 外部命令缺失时降级
                 # 🚀 性能: netstat 子进程移入线程池, 不阻塞事件循环
                 result = await asyncio.to_thread(
                     subprocess.run, ['netstat', '-n', '-p', 'tcp'],
@@ -3336,6 +4697,8 @@ class SystemInfoCollector:
     async def _get_udp_connections(self) -> int:
         try:
             if platform.system() == "Windows":
+                if _which_cached("netstat") is None:
+                    return 0   # P1-5 fail-soft
                 # 🚀 性能: netstat 子进程移入线程池, 不阻塞事件循环
                 result = await asyncio.to_thread(
                     subprocess.run, ['netstat', '-n', '-p', 'udp'],
@@ -3392,29 +4755,55 @@ class SystemInfoCollector:
             Logger.debug(f"获取虚拟化信息失败(非致命): {e}", 11)
         return 'None'
     
+    # 常规回显服务全失败后的兜底: Cloudflare /cdn-cgi/trace 大厂域名 (响应为 key=value 多行文本, 取 ip= 行)
+    _PUBLIC_IP_FALLBACK_SERVICES = [
+        'https://api.openai.com/cdn-cgi/trace',
+        'https://api.anthropic.com/cdn-cgi/trace',
+        'https://api.groq.com/cdn-cgi/trace',
+        'https://api.mistral.ai/cdn-cgi/trace',
+        'https://gateway.discord.gg/cdn-cgi/trace',
+    ]
+
     async def _get_public_ip_v4(self) -> Optional[str]:
-        services = ['https://api.ipify.org', 'https://icanhazip.com', 'https://checkip.amazonaws.com', 'https://ifconfig.me/ip']
+        services = [
+            'https://api.ipify.org', 'https://icanhazip.com', 'https://checkip.amazonaws.com', 'https://ifconfig.me/ip',
+            *self._PUBLIC_IP_FALLBACK_SERVICES,
+        ]
         for service in services:
             try:
-                ip = await self._fetch_ip(service)
+                ip = await self._fetch_ip(service, socket.AF_INET)
                 if ip and self._is_valid_ipv4(ip): return ip
             except Exception: continue
         return None
     
     async def _get_public_ip_v6(self) -> Optional[str]:
-        services = ['https://api6.ipify.org', 'https://icanhazip.com']
+        services = [
+            'https://api6.ipify.org', 'https://icanhazip.com',
+            *self._PUBLIC_IP_FALLBACK_SERVICES,
+        ]
         for service in services:
             try:
-                ip = await self._fetch_ip(service)
+                ip = await self._fetch_ip(service, socket.AF_INET6)
                 if ip and self._is_valid_ipv6(ip): return ip
             except Exception: continue
         return None
     
-    async def _fetch_ip(self, url: str) -> str:
+    @staticmethod
+    def _extract_ip_from_body(body: str) -> str:
+        """从回显响应提取 IP: /cdn-cgi/trace 取 ip= 行, 普通纯文本响应原样返回"""
+        text = (body or '').strip()
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith('ip='):
+                return line[3:].strip()
+        return text
+
+    async def _fetch_ip(self, url: str, family: int = 0) -> str:
         timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        connector = aiohttp.TCPConnector(family=family) if family else None
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             async with session.get(url, headers={'user-agent': Config.AGENT_VERSION}) as response:
-                if response.status == 200: return (await response.text()).strip()
+                if response.status == 200: return self._extract_ip_from_body(await response.text())
                 raise Exception(f"HTTP {response.status}")
     
     def _is_valid_ipv4(self, ip: str) -> bool:
@@ -3529,7 +4918,7 @@ class FileManager:
         """审计日志"""
         if self.audit:
             entry = {
-                "ts": datetime.utcnow().isoformat(),
+                "ts": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                 "action": action,
                 "path": path,
                 "result": result,
@@ -4570,8 +5959,11 @@ if _IS_WINDOWS:
         return ctypes.create_unicode_buffer(block)
 
     def _taskkill(pid: int):
-        """taskkill 强制结束整个进程树 (等价于 Unix 的进程组击杀)"""
+        """taskkill 强制结束整个进程树 (等价于 Unix 的进程组击杀); P1-5: 命令缺失时跳过并记录"""
         if not pid:
+            return
+        if _which_cached("taskkill") is None:
+            Logger.debug("[终端] taskkill 缺失, 跳过进程树强杀", 13)
             return
         try:
             subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)],
@@ -4776,8 +6168,8 @@ if _IS_WINDOWS:
         return _PipeTerminal(shell, env, rows, cols, cwd, args)
 
     def _windows_default_shell() -> str:
-        """优先 PowerShell, 退而求其次使用系统默认 cmd.exe (对齐 Go defaultTerminalShell)"""
-        ps = shutil.which('powershell.exe')
+        """优先 PowerShell, 退而求其次使用系统默认 cmd.exe (对齐 Go defaultTerminalShell; P1-5 缓存查询)"""
+        ps = _which_cached('powershell.exe')
         if ps:
             return ps
         comspec = os.environ.get('COMSPEC')
@@ -4794,12 +6186,124 @@ else:
 
 
 # ==================== 2. 终端会话处理器 ====================
+# P0-6 (对齐 js): 终端不可用时的 WS close reason (1011) —— 带错误码便于日志检索与报障归类
+# (真实 reason 全文走 ERROR 日志); close reason 上限 123 字节, 只放短码不放全文。
+# PTY 不可用本身不再导致拒绝 (会话回落管道模式), 只有连 shell 都没有时才以固定原因码拒绝
+SHELL_CLOSE_REASON = "terminal unavailable: no usable shell [shell_unavailable]"
+SPAWN_CLOSE_REASON = "terminal unavailable: shell spawn failed [shell_spawn_failed]"
+BOOTSTRAP_CLOSE_REASON = "terminal unavailable: environment bootstrap pending [shell_pending]"
+PTY_CLOSE_REASON = "terminal unavailable: pty probe failed [pty_unavailable]"
+
+# Unix 管道回退后端 (无 PTY 实现 / PTY 探测失败时): 与 Windows _PipeTerminal 同构,
+# 输入归一 CR/CRLF → LF (真实终端里这一步由内核行规程完成, 管道没有), resize 为 no-op
+if not _IS_WINDOWS:
+    class _UnixPipeTerminal:
+        def __init__(self, shell_spec, env, cwd=None):
+            self.shell_spec = shell_spec
+            self.env = env
+            self.cwd = cwd
+            self._proc = None
+            self._out_r = None
+            self._in_w = None
+            self.pid = 0
+            self._cr_pending = False    # 跨帧 CR 拆分状态: 上一帧以 \r 结尾、下一帧以 \n 开头不产生双 LF
+
+        def start(self):
+            argv = [self.shell_spec["file"], *self.shell_spec.get("prefix_args", [])]
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            self._proc = subprocess.Popen(
+                argv, stdin=in_r, stdout=out_w, stderr=out_w,
+                env=self.env, cwd=self.cwd)
+            os.close(in_r)
+            os.close(out_w)
+            self._in_w = in_w
+            self._out_r = out_r
+            os.set_blocking(self._out_r, False)
+            self.pid = self._proc.pid
+            return self
+
+        def _normalize_input(self, data: bytes) -> bytes:
+            # 仅归一 CR/CRLF → LF (二进制安全: 不破坏其它字节)。帧尾的孤立 CR 立即输出 LF
+            # (面板单独按回车会被切成只含 CR 的一帧, 挂起等待下一帧会让输入卡住), 同时记住本帧
+            # 以 CR 结束; 下一帧若以 LF 开头则丢弃该 LF, 不产生双 LF (跨帧 CRLF 拆分)
+            out = bytearray()
+            i = 0
+            if self._cr_pending and data[:1] == bytes([10]):
+                i = 1
+            self._cr_pending = False
+            n = len(data)
+            while i < n:
+                b = data[i]
+                if b == 0x0D:
+                    if i + 1 < n and data[i + 1] == 0x0A:
+                        out.append(0x0A)
+                        i += 2
+                        continue
+                    out.append(0x0A)
+                    if i + 1 == n:
+                        self._cr_pending = True
+                    i += 1
+                    continue
+                out.append(b)
+                i += 1
+            return bytes(out)
+
+        def read(self, size: int):
+            try:
+                return os.read(self._out_r, size)
+            except BlockingIOError:
+                return None
+            except OSError:
+                return b''
+
+        def write(self, data: bytes):
+            if self._in_w is None:
+                return 0
+            try:
+                return os.write(self._in_w, self._normalize_input(data))
+            except OSError:
+                return 0
+
+        def set_size(self, rows, cols):
+            return None   # 管道回退无真实终端, resize 为 no-op
+
+        def close(self):
+            for fd in (self._in_w, self._out_r):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+            self._in_w = self._out_r = None
+            if self._proc is not None:
+                try:
+                    if self._proc.poll() is None:
+                        self._proc.terminate()
+                except Exception:
+                    pass
+                self._proc = None
+
+        def kill_tree(self):
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                    else:
+                        self._proc.kill()
+                except Exception:
+                    pass
+
+
 class TerminalSessionHandler:
     def __init__(self):
         self.process = None
         self.master_fd = None
         self.slave_fd = None
         self.terminal = None  # Windows 终端后端 (ConPTY/管道回退)
+        self.pipe_backend = None   # Unix 管道回退后端 (无 PTY 时)
+        self.pty_mode = "pty"      # 本次会话后端: 'pty' | 'pipe' (welcome 帧上报)
+        self.close_sent = False    # P0-6 关闭状态守卫: 1011 已发后 cleanup 不得再发 1000 覆盖
         self.meta_requested = False        # 面板请求 welcome 元数据帧 (meta=1)
         self.incognito_requested = False   # 面板请求原生无痕会话 (incognito=1)
         self.websocket: WebSocket = None
@@ -4828,18 +6332,25 @@ class TerminalSessionHandler:
             Logger.error(f"读取密钥文件 {filepath} 失败: {e}")
             return None
 
-    async def cleanup(self):
-        """彻底清理终端资源"""
+    async def cleanup(self, close_code: int = 1000, close_reason: str = "Cleanly closed"):
+        """彻底清理终端资源。close_code/close_reason 缺省为"正常清理"; 终端基础设施不可用时
+        由调用方给 1011 + 固定原因码。close_sent 守卫: 已发过非正常关闭后不得用 1000 覆盖 (P0-6)"""
         if self.request_id:
             Logger.info(f"[{self.request_id}] 执行终端资源清理...")
-        
+
         # Windows 后端: taskkill 进程树 + 关闭 ConPTY/管道
         backend = getattr(self, 'terminal', None)
         if backend is not None:
             backend.kill_tree()
             backend.close()
             self.terminal = None
-        
+
+        # Unix 管道回退后端
+        pipe = getattr(self, 'pipe_backend', None)
+        if pipe is not None:
+            pipe.close()
+            self.pipe_backend = None
+
         if self.process:
             try:
                 if hasattr(os, 'killpg'):
@@ -4862,10 +6373,16 @@ class TerminalSessionHandler:
                 except Exception:
                     pass
                 setattr(self, fd_name, None)
-        
+
         if self.websocket:
             try:
-                await self.websocket.close(code=1000)
+                if close_code != 1000 and not self.close_sent:
+                    self.close_sent = True
+                    reason = (close_reason or "")[:123]
+                    await self.websocket.close(code=close_code, reason=reason)
+                elif not self.close_sent:
+                    self.close_sent = True
+                    await self.websocket.close(code=1000, reason=close_reason)
             except Exception:
                 pass
             finally:
@@ -4940,16 +6457,13 @@ class TerminalSessionHandler:
 
     @staticmethod
     def get_available_shell():
-        if _IS_WINDOWS:
-            return _windows_default_shell()
-        for sh_name in ['bash', 'zsh', 'ash']:
-            sh_path = shutil.which(sh_name)
-            if sh_path:
-                return sh_path
-        env_shell = os.environ.get('SHELL')
-        if env_shell and os.path.exists(env_shell) and os.access(env_shell, os.X_OK):
-            return env_shell
-        return shutil.which('sh') or '/bin/sh'
+        # 兼容保留 (P0-4): 统一结论取自 _Shell resolver —— 已解析时直接复用, 否则即时同步解析。
+        # 既有单测以 monkeypatch 覆盖本方法的路径不受影响 (本方法不再被 _run_terminal 消费)
+        if _SHELL.terminal is not None:
+            return _SHELL.terminal["file"]
+        if _shell_resolve_sync():
+            return _SHELL.terminal["file"]
+        return None
 
     @staticmethod
     def _normalize_shell_name(shell_path: str) -> str:
@@ -4970,7 +6484,8 @@ class TerminalSessionHandler:
 
     async def _send_welcome(self, websocket: WebSocket, shell_path: str):
         """meta=1 时在 PTY 输出泵启动前主动推 welcome 元数据帧 (复刻心跳回包的加密发送路径)。
-        WS 帧有序: 面板保证先收到本帧再见到首字节 shell 回显"""
+        WS 帧有序: 面板保证先收到本帧再见到首字节 shell 回显。管道回退模式同样发送 (mode: "pipe"),
+        面板据此禁用依赖 TTY 的操作 (P0-6)"""
         if not self.meta_requested:
             return
         payload = json.dumps({
@@ -4978,6 +6493,7 @@ class TerminalSessionHandler:
             "shell": self._normalize_shell_name(shell_path),
             "path": shell_path,
             "incognito": bool(self.incognito_requested and self._incognito_native_applied(shell_path)),
+            "mode": self.pty_mode or "pty",
         }).encode('utf-8')
         await self._send_ws_bytes(websocket, payload)
 
@@ -4996,7 +6512,10 @@ class TerminalSessionHandler:
     async def _run_terminal(self, websocket: WebSocket, request_id: str, log):
         self.master_fd = None
         self.slave_fd = None
-        
+        self.pipe_backend = None
+        self.pty_mode = "pty"
+        self.close_sent = False
+
         try:
             env = os.environ.copy()
             env.pop('PROMPT_COMMAND', None)
@@ -5008,79 +6527,236 @@ class TerminalSessionHandler:
                 await self._run_terminal_windows(websocket, request_id, log, env)
                 return
 
+            # 🐚 shell 规格统一取自 _Shell (P0-4/P0-6), 有上限地等待其结论 (首次自举可达分钟级);
+            #    超时按"环境仍在自举"以固定原因码 1011 关闭, 如实告知 (不再无 welcome 直接 1000 关闭)
+            shell_ready = await asyncio.to_thread(_shell_ensure_sync)
+            if shell_ready is None:
+                reason = '环境自举尚未完成 (shell 仍不可用)'
+                log(f"❌ 终端暂不可用: {reason}")
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1011, reason=BOOTSTRAP_CLOSE_REASON)
+                except Exception:
+                    pass
+                raise RuntimeError(reason)
+            shell_spec = _SHELL.terminal
+            if not shell_spec:
+                reason = _SHELL.reason or 'no usable shell'
+                log(f"❌ 终端不可用: 没有可用的 shell ({reason})")
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1011, reason=SHELL_CLOSE_REASON)
+                except Exception:
+                    pass
+                raise RuntimeError(reason)
+
+            shell = shell_spec["file"]
+            log(f"🐚 使用 Shell 路径: {shell}")
+
             # 🕶️ 原生无痕模式 (0.5.5): 面板经 WS query incognito=1 请求后，在 spawn 现场
             # 注入 HISTFILE=/dev/null —— bash/zsh/ash 均认该变量，退出时历史写往 /dev/null，
             # 内存内 ↑↑ 历史保留；替代旧版面板的命令注入 hack
             if self.incognito_requested:
                 env['HISTFILE'] = '/dev/null'
 
-            self.master_fd, self.slave_fd = pty.openpty()
-            self.set_pty_size(24, 80)
+            # 逐级降级 (P0-6): PTY → 管道模式 (不要求 PTY) → 拒绝。PTY 探测/启动失败回落管道,
+            # 只有连管道都无法建立 (无 shell / spawn 失败) 才以 1011 [shell_spawn_failed] 关闭
+            spawn_argv = [shell_spec["file"], *shell_spec.get("prefix_args", [])]
+            try:
+                self.master_fd, self.slave_fd = pty.openpty()
+                self.set_pty_size(24, 80)
 
-            shell = self.get_available_shell()
-            log(f"🐚 使用 Shell 路径: {shell}")
+                def pty_preexec():
+                    import termios, fcntl
+                    os.setsid()
+                    try:
+                        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                    except Exception:
+                        pass
 
-            def pty_preexec():
-                import termios, fcntl
-                os.setsid()
-                try:
-                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-                except Exception:
-                    pass
+                self.process = await asyncio.create_subprocess_exec(
+                    *spawn_argv, stdin=self.slave_fd, stdout=self.slave_fd, stderr=self.slave_fd,
+                    env=env, preexec_fn=pty_preexec
+                )
+                log(f"🚀 终端进程已启动 (PID: {self.process.pid}, PTY 模式)")
+            except (OSError, RuntimeError) as exc:
+                # PTY 探测/启动失败 → 管道模式回退 (真实原因记 ERROR 日志一次, 不进关闭帧)
+                log(f"⚠️ PTY 启动失败, 回退管道模式: {type(exc).__name__} - {exc}")
+                Logger.error(f"[终端会话 {request_id}] PTY 不可用, 会话以管道模式运行: {exc}")
+                self._cleanup_pty_fds()
+                self.pty_mode = "pipe"
+                cwd = _resolve_safe_cwd()
+                self.pipe_backend = _UnixPipeTerminal(shell_spec, env, cwd).start()
+                self.process = None
+                log(f"🚀 终端进程已启动 (PID: {self.pipe_backend.pid}, 管道模式)")
 
-            self.process = await asyncio.create_subprocess_exec(
-                shell, stdin=self.slave_fd, stdout=self.slave_fd, stderr=self.slave_fd,
-                env=env, preexec_fn=pty_preexec
-            )
-            log(f"🚀 终端进程已启动 (PID: {self.process.pid})")
-
-            # welcome 帧先于输出泵: 面板永远先拿到 shell 元数据再见到首字节回显
+            # welcome 帧先于输出泵: 面板永远先拿到 shell 元数据 (含 mode) 再见到首字节回显
             await self._send_welcome(websocket, shell)
 
-            if self.slave_fd is not None:
-                os.close(self.slave_fd)
-                self.slave_fd = None
+            if self.pty_mode == "pipe":
+                tasks = [
+                    asyncio.create_task(self._handle_pipe_output(websocket, self.pipe_backend, log)),
+                    asyncio.create_task(self._handle_pipe_input(websocket, self.pipe_backend, log)),
+                ]
+            else:
+                if self.slave_fd is not None:
+                    os.close(self.slave_fd)
+                    self.slave_fd = None
 
-            fl = fcntl.fcntl(self.master_fd, fcntl.F_GETFL)
-            fcntl.fcntl(self.master_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+                fl = fcntl.fcntl(self.master_fd, fcntl.F_GETFL)
+                fcntl.fcntl(self.master_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
 
-            tasks = [
-                asyncio.create_task(self._handle_pty_output(websocket, self.master_fd, log)),
-                asyncio.create_task(self._handle_websocket_input(websocket, self.master_fd, log)),
-                asyncio.create_task(self._monitor_process(self.process, log)),
-            ]
-            
+                tasks = [
+                    asyncio.create_task(self._handle_pty_output(websocket, self.master_fd, log)),
+                    asyncio.create_task(self._handle_websocket_input(websocket, self.master_fd, log)),
+                    asyncio.create_task(self._monitor_process(self.process, log)),
+                ]
+
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for t in pending:
                 t.cancel()
-            try:
-                await websocket.close(code=1000, reason="Terminal exited normally")
-            except Exception:
-                pass
+            # 正常退出以 1000 关闭; close_sent (1011 已发) 时不覆盖
+            if not self.close_sent:
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1000, reason="Terminal exited normally")
+                except Exception:
+                    pass
 
+        except RuntimeError as e:
+            # 固定原因码路径 (shell_pending / shell_unavailable): 上报日志并向上传播, cleanup 由 start_session 兜底
+            log(f"💥 终端会话不可用: {str(e)}")
+            raise
         except Exception as e:
             log(f"💥 启动终端失败: {type(e).__name__} - {str(e)}")
+            Logger.error(f"[终端会话 {request_id}] 启动终端失败: {e}")
+            # 真实异常不以全文进关闭帧 (避免泄密/超长); spawn 类失败以固定原因码关闭
+            if not self.close_sent:
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1011, reason=SPAWN_CLOSE_REASON)
+                except Exception:
+                    pass
             await self.cleanup()
             raise
 
-    async def _run_terminal_windows(self, websocket: WebSocket, request_id: str, log, env: dict):
-        """Windows 分支: ConPTY 优先 / 管道回退, 输出经工作线程桥接 (select 不支持管道 fd)"""
+    def _cleanup_pty_fds(self):
+        """PTY 回退管道时回收半开的 fd (异常路径不泄漏)"""
+        for fd_name in ['master_fd', 'slave_fd']:
+            fd = getattr(self, fd_name)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+                setattr(self, fd_name, None)
+
+    async def _handle_pipe_output(self, websocket: WebSocket, backend, log):
+        """管道模式输出泵: 非阻塞轮询 (与 PTY 输出泵同风格), 经 _send_ws_bytes 加密发送"""
         try:
-            shell = self.get_available_shell()
+            while backend._out_r is not None:
+                data = backend.read(8192)
+                if data is None:
+                    await asyncio.sleep(0.01)
+                    continue
+                if not data:
+                    break
+                await self._send_ws_bytes(websocket, data)
+        except (OSError, WebSocketDisconnect, ConnectionResetError):
+            pass
+
+    async def _handle_pipe_input(self, websocket: WebSocket, backend, log):
+        """管道模式输入泵: 解密后的字节经 backend.write (CR/CRLF 归一在 backend 内完成)"""
+        try:
+            async for payload in websocket.iter_bytes():
+                if backend._in_w is None:
+                    break
+                if self.use_noise:
+                    try:
+                        decrypted = self.cipher.decrypt(payload)
+                    except Exception as e:
+                        log(f"⚠️ 解密失败，收到非法包: {e}")
+                        break
+                else:
+                    decrypted = payload
+                try:
+                    text_msg = decrypted.decode('utf-8')
+                    if text_msg.strip().startswith('{'):
+                        data = json.loads(text_msg)
+                        msg_type = data.get('type') if isinstance(data, dict) else None
+                        if msg_type == 'heartbeat':
+                            reply = json.dumps({"type": "heartbeat"}).encode()
+                            await self._send_ws_bytes(websocket, reply)
+                            continue
+                        if msg_type == 'resize':
+                            continue   # 管道无终端语义, resize 为 no-op
+                        if msg_type == 'input' and 'data' in data:
+                            input_data = data['data']
+                            if data.get('encoding') == 'base64':
+                                input_bytes = base64.b64decode(input_data)
+                            else:
+                                input_bytes = input_data.encode('utf-8')
+                            backend.write(input_bytes)
+                            continue
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+                backend.write(decrypted)
+        except WebSocketDisconnect:
+            log("🔌 客户端断开，停止接收输入")
+        except OSError:
+            pass
+
+    async def _run_terminal_windows(self, websocket: WebSocket, request_id: str, log, env: dict):
+        """Windows 分支: ConPTY 优先 / 管道回退, 输出经工作线程桥接 (select 不支持管道 fd)。
+        shell 规格统一取自 _Shell resolver (P0-4); 有界等待 + 固定 1011 原因码 (P0-6)"""
+        self.close_sent = False
+        try:
+            shell_ready = await asyncio.to_thread(_shell_ensure_sync)
+            if shell_ready is None:
+                reason = '环境自举尚未完成 (shell 仍不可用)'
+                log(f"❌ 终端暂不可用: {reason}")
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1011, reason=BOOTSTRAP_CLOSE_REASON)
+                except Exception:
+                    pass
+                raise RuntimeError(reason)
+            shell_spec = _SHELL.terminal
+            if not shell_spec:
+                reason = _SHELL.reason or 'no usable shell'
+                log(f"❌ 终端不可用: 没有可用的 shell ({reason})")
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1011, reason=SHELL_CLOSE_REASON)
+                except Exception:
+                    pass
+                raise RuntimeError(reason)
+            shell = shell_spec["file"]
             log(f"🐚 使用 Shell 路径: {shell}")
 
             # 🕶️ 原生无痕 (0.5.5): PowerShell 经启动参数禁用 PSReadLine 历史落盘
             # (-Command 在 profile 之后执行, 可覆盖用户配置); cmd.exe 无持久历史, 无需处理
-            shell_args = []
+            shell_args = list(shell_spec.get("prefix_args", []))
             if self.incognito_requested and os.path.basename(shell).lower() == 'powershell.exe':
-                shell_args = ['-NoExit', '-Command', 'Set-PSReadLineOption -HistorySaveStyle SaveNothing']
+                shell_args += ['-NoExit', '-Command', 'Set-PSReadLineOption -HistorySaveStyle SaveNothing']
 
             cwd = _resolve_safe_cwd()
             backend = _create_windows_backend(shell, env, 24, 80, cwd, shell_args)
-            backend.start()
+            try:
+                backend.start()
+            except Exception as exc:
+                log(f"❌ shell 启动失败: {type(exc).__name__} - {exc}")
+                Logger.error(f"[终端会话 {request_id}] Windows shell 启动失败: {exc}")
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1011, reason=SPAWN_CLOSE_REASON)
+                except Exception:
+                    pass
+                raise RuntimeError(f"shell spawn failed: {exc}") from exc
             self.terminal = backend
             self.process = None
-            log(f"🚀 终端进程已启动 (PID: {backend.pid})")
+            self.pty_mode = "pty" if isinstance(backend, _ConPtyTerminal) else "pipe"
+            log(f"🚀 终端进程已启动 (PID: {backend.pid}, {self.pty_mode} 模式)")
 
             # welcome 帧先于输出泵: 面板永远先拿到 shell 元数据再见到首字节回显
             await self._send_welcome(websocket, shell)
@@ -5093,19 +6769,30 @@ class TerminalSessionHandler:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for t in pending:
                 t.cancel()
-            try:
-                await websocket.close(code=1000, reason="Terminal exited normally")
-            except Exception:
-                pass
+            if not self.close_sent:
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1000, reason="Terminal exited normally")
+                except Exception:
+                    pass
 
+        except RuntimeError:
+            raise
         except Exception as e:
             log(f"💥 启动终端失败: {type(e).__name__} - {str(e)}")
+            Logger.error(f"[终端会话 {request_id}] 启动终端失败: {e}")
+            if not self.close_sent:
+                self.close_sent = True
+                try:
+                    await websocket.close(code=1011, reason=SPAWN_CLOSE_REASON)
+                except Exception:
+                    pass
             await self.cleanup()
             raise
 
     @staticmethod
     def _write_terminal(target, data: bytes):
-        """向终端写入: POSIX 传 master fd(int), Windows 传后端对象"""
+        """向终端写入: POSIX 传 master fd(int), Windows 传后端对象; Unix 管道回退传 _UnixPipeTerminal"""
         if isinstance(target, int):
             os.write(target, data)
         else:
@@ -11067,7 +12754,7 @@ async def get_smart_payload(request: Request) -> ExecRequestJSON:
         # 这样下游业务逻辑永远拿到的都是 ExecRequestJSON 对象
         return ExecRequestJSON(cmd=body_str)
 
-@app.get("/api/baseinfo", response_model=BaseInfoResponse)
+@app.get("/api/baseinfo", response_model=BaseInfoResponse, response_model_exclude_unset=True)
 async def get_baseinfo(request: Request):
     """
     获取代理端基础信息
@@ -11085,6 +12772,9 @@ async def get_baseinfo(request: Request):
     if getattr(request.state, "is_authenticated", False):
         basic_info["session_key"] = Config.SESSION_KEY
         basic_info["noise_key"] = Config.NOISE_KEY
+        # P1-2: caps 仅随已认证响应下发 (含主机布局绝对路径); 每请求读进程内状态、零探测、
+        # 不进 P/T 快照缓存 (PTY / 自举结论可能晚于首次 baseinfo)
+        basic_info["caps"] = _host_capabilities()
     else:
         basic_info["session_key"] = None
         basic_info["noise_key"] = None
@@ -11102,28 +12792,57 @@ async def get_realtime_status(request: Request):
     获取代理端实时监控信息
     🔐 带 30 秒防刷缓存机制，完美平衡面板数据实时性与 CPU 算力损耗
     🔐 有认证头时返回加密密文，无认证头时直接放行返回明文 JSON
+    P1-3: 逐采集器兜底 + 整体异常时返回完整固定骨架 (全 0) HTTP 200, 不返回 500,
+    也不把骨架写入缓存/更新时间戳/遗留 in-flight 标志 (下次请求可重试)
     """
     now = time.time()
-    
+
     # 确保异步锁已安全初始化
     if Config._status_lock is None:
         Config._status_lock = asyncio.Lock()
-        
+
     async with Config._status_lock:
         # 检查 30 秒状态缓存是否过期
-        if (Config._status_cache is None or 
+        if (Config._status_cache is None or
                 now - Config._status_cache_time > Config.STATUS_CACHE_TTL):
-            
-            # 重新获取消耗资源的磁盘 IO / 进程网卡快照
-            Config._status_cache = await SystemInfoCollector().get_realtime_info()
-            Config._status_cache_time = now
-            Logger.debug("🔄 [Cache] Status 实时监控缓存已过期，已重新生成度量快照。")
+            try:
+                # 重新获取消耗资源的磁盘 IO / 进程网卡快照
+                fresh = await SystemInfoCollector().get_realtime_info()
+                # 整体异常 (如 Unexpected) 已在 get_realtime_info 内逐项兜底为固定骨架;
+                # 只有结果形态完整才写缓存 (防御性: 不完整/异常结果不污染缓存)
+                if isinstance(fresh, dict) and all(
+                        k in fresh for k in ("cpu", "ram", "swap", "load", "disk",
+                                              "network", "connections", "uptime", "process")):
+                    Config._status_cache = fresh
+                    Config._status_cache_time = now
+                    Logger.debug("🔄 [Cache] Status 实时监控缓存已过期，已重新生成度量快照。")
+                else:
+                    return _status_skeleton()
+            except Exception as exc:
+                Logger.debug(f"status 采集整体异常, 返回固定骨架 (不写缓存): {exc}", 12)
+                return _status_skeleton()
         else:
             Logger.debug("📦 [Cache] Status 命中监控缓存。")
-            
+
         status_info = Config._status_cache.copy()
-        
+
     return status_info
+
+
+def _status_skeleton() -> Dict[str, Any]:
+    """P1-3 整体失败时的固定骨架 (各字段按既有类型给 0, 避免客户端类型波动)"""
+    return {
+        "cpu": {"usage": 0.0},
+        "ram": {"total": 0, "used": 0},
+        "swap": {"total": 0, "used": 0},
+        "load": {"load1": 0.0, "load5": 0.0, "load15": 0.0},
+        "disk": {"total": 0, "used": 0},
+        "network": {"up": 0, "down": 0, "totalUp": 0, "totalDown": 0},
+        "connections": {"tcp": 0, "udp": 0},
+        "uptime": 0,
+        "process": 0,
+        "message": ""
+    }
 
 # exec 别名路由（0.5.7）：部分平台 WAF/审计规则对路径中的 exec 敏感，
 # 受限环境优先 /api/do，备选 /api/run、/api/work；与 /api/exec 完全等价（签名用实际请求路径）。
@@ -11145,8 +12864,73 @@ async def exec_command(
 
     # 3. 准备执行参数
     timeout = Config.Rtimeout
+
+    # Unix: shell 规格统一取自 _Shell (P0-4/P0-5) —— 不再写死 shell=True。
+    # direct 模式 (EXEC_SHELL=false) 把 cmd 按 POSIX 规则切成 argv 直接 spawn;
+    # 无 shell 时返回带原因码与设置提示的 [ERROR] (HTTP 200, 响应字段结构不变)
+    if not _IS_WINDOWS:
+        if not cmd.strip():
+            return {"result": "[ERROR] 空命令", "exitcode": -1, "timeout": False, "cmd": cmd}
+        shell_ready = await asyncio.to_thread(_shell_ensure_sync)
+        if shell_ready is None:
+            return {"result": "[ERROR] 环境自举尚未完成 (shell 仍不可用), 请稍后重试",
+                    "exitcode": -1, "timeout": False, "cmd": cmd}
+        argv = _shell_command_argv(cmd)
+        if not argv:
+            return {"result": f"[ERROR] 无可用 shell ({_SHELL.reason or 'none'}): 请设置 EXEC_SHELL=<shell 路径>, 或 EXEC_SHELL=false 直接按 argv 执行",
+                    "exitcode": -1, "timeout": False, "cmd": cmd}
+        exec_kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+            "timeout": timeout,
+            "text": True,
+            "errors": "replace",
+            "cwd": cwd,
+        }
+        if env_override:
+            exec_kwargs["env"] = {**os.environ, **env_override}
+        try:
+            # 🚀 性能: spawn 为阻塞调用, 移入线程池执行, 长命令不再冻结事件循环
+            res = await asyncio.to_thread(subprocess.run, argv, **exec_kwargs)
+            return {
+                "result": res.stdout,
+                "exitcode": res.returncode,
+                "timeout": False,
+                "cmd": cmd
+            }
+        except subprocess.TimeoutExpired as e:
+            return {
+                "result": f"[TIMEOUT]\n{e.output or ''}",
+                "exitcode": 124,
+                "timeout": True,
+                "cmd": cmd
+            }
+        except FileNotFoundError as e:
+            return {
+                "result": f"[ERROR] spawn {argv[0]} ENOENT (程序或其解释器不存在)",
+                "exitcode": -1,
+                "timeout": False,
+                "cmd": cmd
+            }
+        except PermissionError as e:
+            return {
+                "result": f"[ERROR] spawn {argv[0]} EACCES (工作目录不可进入, 或该程序无执行权限)",
+                "exitcode": -1,
+                "timeout": False,
+                "cmd": cmd
+            }
+        except Exception as e:
+            return {
+                "result": f"[ERROR] {str(e)}",
+                "exitcode": -1,
+                "timeout": False,
+                "cmd": cmd
+            }
+
+    # Windows: 维持既有 shell=True / ComSpec 语义 (与改造前逐字一致)
     use_shell = Config.EXEC_SHELL_MODE
-    
+
     exec_kwargs = {
         "shell": use_shell,
         "stdout": subprocess.PIPE,
@@ -11244,12 +13028,12 @@ async def get_tempkey(
             public_key=key["ecies_public_key"]
         )
 
-    expires_iso = datetime.utcfromtimestamp(key["expires_at"]).isoformat() + "Z"
+    expires_iso = datetime.fromtimestamp(key["expires_at"], timezone.utc).isoformat().replace("+00:00", "Z")
     return TempKeyResponse(
         status="ok",
         key_id=key["key_id"],
         ttl_seconds=key["ttl_seconds"],
-        created_at=datetime.utcfromtimestamp(key["created_at"]).isoformat() + "Z",
+        created_at=datetime.fromtimestamp(key["created_at"], timezone.utc).isoformat().replace("+00:00", "Z"),
         expires_at=expires_iso,
         ecdsa=ecdsa_pair,
         ecies=ecies_pair,
@@ -11262,7 +13046,8 @@ async def get_tempkey(
 # 💾 任务持久化 (0.5.7, docs/API.MD 7.1)
 # - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
 #   持久化关闭 (fail-closed, 绝不明文落盘)
-# - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc
+# - KSTORE 为运行时数据根目录 (任务库 <root>/store.enc, 缺省 $HOME/.tmp), off/0/none/false
+#   显式关闭持久化; 兼容旧语义 (以 store.enc 结尾的文件路径取所在目录)
 # - 文件内容复用 0.5.6 响应加密容器 Base64(JSON{nonce,tag,ciphertext}),
 #   明文为 {"magic","version","saved_at","data":{onetasks,crontasks}}
 # - 仅持久化任务定义 (不含执行日志); 原子写 (tmp+fsync+replace)
@@ -11298,8 +13083,11 @@ class TaskStore:
             Logger.info("[TaskStore] 💾 KSTORE=off, 任务持久化已显式关闭")
             return
         raw_key = os.getenv("KSTORE_KEY", "").strip()
-        if not raw_path:
-            raw_path = os.path.join(self._home_dir(), ".tmp", "store.enc")
+        if raw_path:
+            root = _kstore_root_dir(raw_path)
+        else:
+            root = os.path.join(self._home_dir(), ".tmp")
+        raw_path = os.path.join(root, "store.enc")
         key = self._parse_key(raw_key)
         if key is None:
             if raw_key:
@@ -11310,6 +13098,8 @@ class TaskStore:
         self.path = raw_path
         self.key = key
         self.enabled = True
+        global _PERSISTENT_ENABLED
+        _PERSISTENT_ENABLED = True
         Logger.info(f"[TaskStore] 💾 任务持久化已启用: {self.path}")
 
     @staticmethod
@@ -11514,7 +13304,7 @@ class TaskStore:
                 doc = {
                     "magic": self.MAGIC,
                     "version": self.VERSION,
-                    "saved_at": datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    "saved_at": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                     "data": {"onetasks": list(onetasks or []), "crontasks": dict(crontasks or {}),
                              "hubregs": list(self.hubregs or []),
                              "argobinds": list(self.argobinds or []),
@@ -11754,22 +13544,45 @@ class TaskManager:
     
     # ================= 启动任务 (带日志) =================
 
+    @staticmethod
+    def _spawn_command_sync(cmd, shell_ready, timeout, env=None):
+        """Unix 命令同步 spawn (P0-5): 按 resolver 结论返回 CompletedProcess 或抛 RuntimeError
+        (消息以 [ERROR] 开头, 调用方按失败结果记日志)"""
+        argv = _shell_command_argv(cmd)
+        if not argv or not any(a.strip() for a in argv):
+            raise RuntimeError(
+                f"[ERROR] 无可用 shell ({_SHELL.reason or 'none'}): 请设置 EXEC_SHELL=<shell 路径>, 或 EXEC_SHELL=false 直接按 argv 执行")
+        return subprocess.run(
+            argv,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout, text=True, errors="replace",
+            env=env,
+        )
+
     def _execute_onetime_list(self, tasks: List[str]) -> List[dict]:
         """执行给定启动任务快照并记录日志; 调用方须持有 _onetime_lock"""
         results = []
         self._onetime_launching = True
+        # P0-5: Unix 上命令统一按 resolver 结论 spawn (shell 模式 [file, *prefix, "-c", cmd] /
+        # direct 模式 argv); 无 shell 时逐任务写明原因入日志, 调度器继续。本方法运行在工作线程,
+        # 有界同步等待不阻塞事件循环
+        posix_shell_ready = None if _IS_WINDOWS else _shell_ensure_sync()
         try:
             for i, cmd in enumerate(list(tasks or [])):
                 try:
                     if Config.DEBUG:
                         Logger.debug(f"🚀 [OneTime-{i+1}] Executing: {cmd[:100]}...")
-                    
-                    result = subprocess.run(
-                        cmd, shell=True,
-                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        stdin=subprocess.DEVNULL,
-                        timeout=self.timeout, text=True, errors="replace"
-                    )
+
+                    if not _IS_WINDOWS:
+                        result = self._spawn_command_sync(cmd, posix_shell_ready, timeout=self.timeout)
+                    else:
+                        result = subprocess.run(
+                            cmd, shell=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL,
+                            timeout=self.timeout, text=True, errors="replace"
+                        )
                     
                     output = result.stdout[:2000]  # 限制输出长度防日志爆炸
                     exitcode = result.returncode
@@ -11863,14 +13676,45 @@ class TaskManager:
                     
                     if Config.DEBUG:
                         Logger.info(f"⏰ [Cron] Triggered: {cron_expr} → {cmd[:50]}... (Lag: {time_passed:.2f}s)")
-                    
-                    # 5. 执行异步子进程
-                    proc = await asyncio.create_subprocess_shell(
-                        cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        stdin=asyncio.subprocess.DEVNULL
-                    )
+
+                    # 5. 执行异步子进程 (P0-5: Unix 按 resolver 结论 spawn; 无 shell 写明原因入日志, 调度循环继续)
+                    if not _IS_WINDOWS:
+                        shell_ready = await asyncio.to_thread(_shell_ensure_sync)
+                        if shell_ready is None:
+                            output = "[ERROR] 环境自举尚未完成 (shell 仍不可用)"
+                            exitcode = -1
+                            log_entry = self._format_log_entry(cmd, output, exitcode, "cron", cron_expr)
+                            Config.crontasks_log = self._append_task_log(
+                                Config.crontasks_log, log_entry, self.max_log_size
+                            )
+                            self._executed_crons.add(task_hash)
+                            asyncio.get_event_loop().call_later(120, self._executed_crons.discard, task_hash)
+                            continue
+                        argv = _shell_command_argv(cmd)
+                        if not argv:
+                            output = (f"[ERROR] 无可用 shell ({_SHELL.reason or 'none'}): "
+                                      "请设置 EXEC_SHELL=<shell 路径>, 或 EXEC_SHELL=false 直接按 argv 执行")
+                            exitcode = -1
+                            log_entry = self._format_log_entry(cmd, output, exitcode, "cron", cron_expr)
+                            Config.crontasks_log = self._append_task_log(
+                                Config.crontasks_log, log_entry, self.max_log_size
+                            )
+                            self._executed_crons.add(task_hash)
+                            asyncio.get_event_loop().call_later(120, self._executed_crons.discard, task_hash)
+                            continue
+                        proc = await asyncio.create_subprocess_exec(
+                            *argv,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.STDOUT,
+                            stdin=asyncio.subprocess.DEVNULL
+                        )
+                    else:
+                        proc = await asyncio.create_subprocess_shell(
+                            cmd,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.STDOUT,
+                            stdin=asyncio.subprocess.DEVNULL
+                        )
                     
                     try:
                         # 等待执行结果
@@ -12056,14 +13900,14 @@ class TaskManager:
         :return: 标准日志 dict
         """
         return {
-            "ts": datetime.utcnow().isoformat() + "Z",  # UTC 时间
+            "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),  # UTC 时间
             "cmd": cmd,
             "output": output,
             "exitcode": exitcode,
             "type": task_type,  # "onetime" or "cron"
             "cron": cron_expr,   # 仅定时任务有
             # 可读格式: "2024-01-15T10:30:45Z ---- echo hello ---- exitcode=0\nhello"
-            "formatted": f"{datetime.utcnow().isoformat()}Z ---- {cmd} ---- exitcode={exitcode}\n{output.strip()}"
+            "formatted": f"{datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')} ---- {cmd} ---- exitcode={exitcode}\n{output.strip()}"
         }
     # ================= 工具方法 =================
     
@@ -13026,12 +14870,6 @@ async def mcp_endpoint(request: Request):
 # 如实返回 mode=alone, 两个 POST 一律 409 unsupported_mode。POST 仅接受控制端静态
 # 密钥签名 (tempkey / MCP 持有者一律 403) —— 升级即替换运行代码, 权限对齐 exec。
 # ----------------------------------------------------------------------------
-_MGR_HEADER_KEYS = ("ECDSA_PUBKEY", "ECIES_PUBKEY", "KMODE", "KPATH", "KNAME", "KNAME_KEY",
-                    "KHUB", "KHUB_PORTS", "KHUB_GROUP", "KSTORE_KEY", "KSTORE")   # 同 panel PERSIST_ENV_KEYS + 公钥键
-# 整行形态 (panel PY_ENV_LINE_RE 同款): 整行仅由注入赋值构成, agent 体内夹杂的同名键读写不会命中
-_MGR_PY_ENV_LINE_RE = re.compile(
-    r'^[\t ]*(?:_os\.environ\["(?:[^"\\]|\\.)*"\]\s*=\s*"(?:[^"\\]|\\.)*"\s*;?[\t ]*)+$')
-_MGR_PY_ENV_PAIR_RE = re.compile(r'_os\.environ\["((?:[^"\\]|\\.)*)"\]\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?')
 _MGR_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
 _MGR_MAX_PAYLOAD = 64 * 1024 * 1024   # python 载荷为单个脚本文本, 64 MiB 足够; 超出即拒
 
@@ -13093,19 +14931,6 @@ def _mgr_version_key(version):
     """版本号 → 可比较键: 纯数字段按整数比较 (0.7.10 > 0.7.9), 端后缀 (-python) 不参与"""
     return tuple((0, int(p), "") if p.isdigit() else (1, 0, p)
                  for p in re.split(r"[-+]", str(version), maxsplit=1)[0].split("."))
-
-
-def _mgr_extract_env_header(text):
-    """提取 py 文件头部的环境变量注入行 (口径同 panel extractPersistEnvEntries: 整行形态 + 键限白名单, 首次出现优先)"""
-    entries = {}
-    for line in text.split("\n"):
-        if not _MGR_PY_ENV_LINE_RE.match(line):
-            continue
-        for m in _MGR_PY_ENV_PAIR_RE.finditer(line):
-            key = json.loads(f'"{m.group(1)}"')
-            if key in _MGR_HEADER_KEYS and key not in entries:
-                entries[key] = json.loads(f'"{m.group(2)}"')
-    return entries
 
 
 def _mgr_build_env_header(content, entries):
@@ -13198,14 +15023,18 @@ async def _mgr_download(url):
 
 @app.get("/api/upgrade")
 async def get_upgrade_status(request: Request):
-    # 升级状态 (docs/API.MD 十五): mode / 当前版本 / 进行中的切换 / 最近一次结果 / 数据目录与暂存路径
+    # 升级状态 (docs/API.MD 十五): mode / 当前版本 / 进行中的切换 / 最近一次结果 / 数据目录与暂存路径;
+    # switchable / switch_reason: 载荷可替换性预检结论 (只读探测: 目录可写 + 粘滞目录下文件属主),
+    # 控制端据此决定走 upgrade 还是改用 restart。alone 模式两键为 null (additive, 缺省视为可切换)
     data = _mgr_dir()
     body = {"status": "ok", "mode": "managed" if data else "alone", "version": Config.AGENT_VERSION,
             "pid": os.getpid() if data else None,      # 控制端据此确认"进程确实换过了" (restart 的可靠判据)
-            "pending": None, "last": None, "data_dir": None, "staging": None}
+            "pending": None, "last": None, "data_dir": None, "staging": None,
+            "switchable": None, "switch_reason": None}
     if data:
         body.update(pending=_mgr_read_json(_mgr_path(".switch")), last=_mgr_read_json(_mgr_path(".last")),
                     data_dir=data, staging=_mgr_path(".new"))
+        body.update(_mgr_payload_switchable())
     else:
         body["message"] = "当前为 --alone 单进程模式, 不支持在线升级/重启"
     return body
@@ -13247,6 +15076,12 @@ async def upgrade_agent(request: Request):
                                    f"{payload.version} 低于当前 {current}; 确需降级请带 allow_downgrade=true")
         if _mgr_version_key(payload.version) == _mgr_version_key(current):
             return {"status": "ok", "mode": "managed", "result": "already_current", "version": current}
+        # 载荷可替换性预检 (进入切换窗口之前, P1-4): 换不掉就明确拒绝并提示改用 restart,
+        # 不做一次注定失败的重启; 被拒请求不写任何协议文件、不发起下载
+        sw = _mgr_payload_switchable()
+        if not sw["switchable"]:
+            raise _MgrUpgradeError(409, sw["switch_reason"],
+                                   f"当前部署位置的载荷无法被替换 ({sw['switch_reason']}): 在线升级不可用, 可改用 POST /api/restart 重启当前版本")
         if payload.path:
             src = await asyncio.to_thread(_mgr_resolve_in_data, payload.path)
             raw = await asyncio.to_thread(_mgr_read_capped, src)
@@ -13362,6 +15197,10 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 # ============================================================================
 # 🚀 程序入口
 # ============================================================================
+_SERVER_STARTUP_RESULT = {"ready": False, "error": None}   # 监听线程 → 主线程的单向结论 (P0-7 有界握手)
+_MAIN_READY_TIMEOUT = min(_MGR_READY_TIMEOUT, 30)          # 嵌入式/alone 启动握手等待上限 (秒)
+
+
 class NoSignalsUvicornServer(uvicorn.Server):
     """
     自定义 Uvicorn 服务器类
@@ -13372,15 +15211,36 @@ class NoSignalsUvicornServer(uvicorn.Server):
         pass
 
     async def startup(self, *args, **kwargs) -> None:
-        # 监听建立即写 .ready (管理器据此判定启动成功, docs/API.MD 十五)。管理器模式下端口被占等
-        # 启动失败 (uvicorn 在本守护线程里 SystemExit, 只结束线程、主进程照旧挂着) 改为直接退出,
-        # 交由管理器退避重试; --alone 模式保持原行为不动。
+        # 监听建立即写 .ready (管理器据此判定启动成功, docs/API.MD 十五)。监听失败 (uvicorn 在本守护线程里
+        # SystemExit, 只结束线程 —— 管理器模式下进程直接退出交由退避重试; --alone / 嵌入式则把结果写回
+        # _SERVER_STARTUP_RESULT, 由 main() 的有界握手转成退出 1 / 抛 _StartupError, 不再主线程挂死 (P0-7))
         try:
             await super().startup(*args, **kwargs)
-        except SystemExit:
+        except SystemExit as exc:
+            self.should_exit = True   # 让 uvicorn _serve 跳过 main_loop, 立刻收尾返回 (不再挂住线程)
             if _mgr_dir():
                 os._exit(1)
-            raise
+            _SERVER_STARTUP_RESULT["error"] = f"监听失败: uvicorn 启动退出 (code={exc.code})"
+            return
+        except OSError as exc:
+            self.should_exit = True
+            if _mgr_dir():
+                os._exit(1)
+            _SERVER_STARTUP_RESULT["error"] = f"监听失败: {exc}"
+            return
+        except Exception as exc:
+            self.should_exit = True
+            if _mgr_dir():
+                os._exit(1)
+            _SERVER_STARTUP_RESULT["error"] = f"监听失败: {type(exc).__name__}: {exc}"
+            return
+        if not self.started:
+            self.should_exit = True
+            if _mgr_dir():
+                os._exit(1)
+            _SERVER_STARTUP_RESULT["error"] = "监听失败: 服务未进入就绪状态"
+            return
+        _SERVER_STARTUP_RESULT["ready"] = True
         _mgr_notify_ready()
 
 def _start_uvicorn_server(app_obj, host, port, log_level):
@@ -13402,15 +15262,32 @@ def _start_uvicorn_server(app_obj, host, port, log_level):
     server = NoSignalsUvicornServer(config)
     server.run()
 
-def main(blocking: bool = False):
+def main(blocking: bool = False, raise_error: bool = False):
     """
     主入口（已优化为非阻塞后台运行）
     :param blocking: 是否阻塞主线程。外挂引入时传 False，独立运行时传 True。
+    :param raise_error: 嵌入式宿主形态: 启动失败时抛 _StartupError 可读异常, 绝不 sys.exit/os._exit 杀宿主。
+    独立进程 (blocking=True 或脚本入口) 在监听失败时以退出码 1 结束 (不再主线程 while True 挂死, P0-7);
+    main() 对"监听成功或失败"做有界握手后再返回 —— 成功返回即代表服务已就绪可接请求。
     """
 
-    # 🔍 启动前校验
-    Config.validate()
-    init_crypto()
+    # 🔍 启动前校验 (预检 + 密钥 fail-closed); 嵌入式宿主抛可读异常, 不杀宿主
+    _pf = _preflight_runtime()
+    for _w in _pf["warnings"]:
+        Logger.warning(f"⚠️ {_w}")
+    if not _pf["ok"]:
+        if raise_error or not blocking:
+            raise _StartupError(_pf["message"])
+        _fatal_write(_pf["message"])
+        sys.exit(1)
+    try:
+        Config.validate(raise_error=raise_error or not blocking)
+        init_crypto(raise_error=raise_error or not blocking)
+    except _StartupError as exc:
+        if raise_error or not blocking:
+            raise
+        _fatal_write(str(exc))
+        sys.exit(1)
 
     log_level = "debug" if Config.DEBUG else "info"
 
@@ -13421,7 +15298,20 @@ def main(blocking: bool = False):
 
     Logger.info(" 🚀 Kisama Agent 开始在后台守护线程中启动...")
 
+    # P1-5: 启动时汇总一次缺失的外部命令 (ps / netstat / taskkill / powershell, 按平台);
+    # 仅 INFO/WARN 日志, 不暴露 PATH 值。P0-4: 后台预取 shell 解析结论 (有自举时尽早开始)
+    try:
+        _ext_cmd_summary_once(lambda m: Logger.warning(m))
+    except Exception:
+        pass
+    try:
+        threading.Thread(target=_shell_ensure_sync, daemon=True, name="kisama-shell-prefetch").start()
+    except Exception:
+        pass
+
     # 🧵 创建并启动后台守护线程
+    _SERVER_STARTUP_RESULT["ready"] = False
+    _SERVER_STARTUP_RESULT["error"] = None
     agent_thread = threading.Thread(
         target=_start_uvicorn_server,
         args=(app, Config.HOST, Config.PORT, log_level),
@@ -13429,7 +15319,37 @@ def main(blocking: bool = False):
     )
     agent_thread.start()
 
-    Logger.info(f" [-] 后台服务已成功挂载，正在监听端口: {Config.PORT}")
+    # 🌟 有界握手: 等监听线程给出"成功/失败"结论再返回 —— 成功返回即代表已就绪, 失败如实上抛/退出,
+    #    不再出现"以为挂载成功实则端口没起来"的假就绪 (P0-7)
+    deadline = time.monotonic() + _MAIN_READY_TIMEOUT
+    while time.monotonic() < deadline:
+        if _SERVER_STARTUP_RESULT["ready"]:
+            break
+        if _SERVER_STARTUP_RESULT["error"]:
+            reason = _SERVER_STARTUP_RESULT["error"]
+            if raise_error or not blocking:
+                raise _StartupError(reason)
+            Logger.error(f"❌ {reason}")
+            _fatal_write(f"{reason} (HOST={Config.HOST}, PORT={Config.PORT})")
+            sys.exit(1)
+        if not agent_thread.is_alive() and not _SERVER_STARTUP_RESULT["ready"]:
+            reason = _SERVER_STARTUP_RESULT["error"] or "服务线程已退出且未就绪"
+            if raise_error or not blocking:
+                raise _StartupError(reason)
+            Logger.error(f"❌ {reason}")
+            _fatal_write(f"{reason} (HOST={Config.HOST}, PORT={Config.PORT})")
+            sys.exit(1)
+        time.sleep(0.05)
+    else:
+        if not _SERVER_STARTUP_RESULT["ready"]:
+            reason = f"服务在 {_MAIN_READY_TIMEOUT}s 内未就绪 (无失败结论, 可能仍初始化中)"
+            if raise_error or not blocking:
+                raise _StartupError(reason)
+            Logger.error(f"❌ {reason}")
+            _fatal_write(reason)
+            sys.exit(1)
+
+    Logger.info(f" [-] 后台服务已就绪，正在监听端口: {Config.PORT}")
 
     # 🌟 如果是独立运行，用死循环钉住主线程，不让进程退出
     if blocking:
@@ -13444,7 +15364,18 @@ def cli():
     if "--alone" not in sys.argv[1:]:
         # pypi 控制台入口: 模块已被整体导入, 此处才分流到管理器 (直接 python agent.py 在文件顶部已分流)
         sys.exit(_manager_main([a for a in sys.argv[1:] if a != "--alone"]))
-    main(blocking=True)
+    # 顶层兜底 (P0-7): 未捕获异常统一 [FATAL] + traceback + 退出 1; KeyboardInterrupt/SystemExit 不吞
+    def _fatal_excepthook(tp, val, tb):
+        if issubclass(tp, KeyboardInterrupt):
+            Logger.info("🛑 收到终止信号，Kisama Agent 守护进程已安全退出。")
+            return
+        _fatal_write("main() 未捕获异常, 进程退出:", val)
+    sys.excepthook = _fatal_excepthook
+    try:
+        main(blocking=True)
+    except _StartupError as exc:
+        _fatal_write(str(exc))
+        sys.exit(1)
 
 if __name__ == "__main__":
     cli()

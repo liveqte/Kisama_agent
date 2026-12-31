@@ -72,7 +72,18 @@ async function testKeyParsing() {
     assert.strictEqual(TaskStore.state.enabled, false, `KSTORE=${off} 应显式关闭持久化`);
   }
 
-  console.log('✅ KSTORE_KEY 解析与开关语义');
+  // KSTORE 0.7.4 定义: 值为运行时数据根目录, 任务库固定 <root>/store.enc; 旧语义 store.enc 路径兼容
+  const rootDir = tempDir('ks_root_');
+  resetState();
+  makeStore(rootDir, TEST_KEY_HEX, rootDir);
+  assert.strictEqual(TaskStore.state.enabled, true, 'KSTORE 根目录应启用持久化');
+  assert.strictEqual(path.resolve(TaskStore.state.path), path.join(rootDir, 'store.enc'), '任务库应位于 <root>/store.enc');
+  TaskStore.save(['echo root'], {});
+  resetState();
+  makeStore(rootDir, TEST_KEY_HEX, path.join(rootDir, 'store.enc'));
+  assert.deepStrictEqual(TaskStore.load().onetasks, ['echo root'], '旧 store.enc 路径应兼容为同一任务库');
+
+  console.log('✅ KSTORE_KEY 解析与开关语义 (KSTORE 根目录 + 旧 store.enc 兼容)');
 }
 
 async function testSaveLoadRoundtrip() {

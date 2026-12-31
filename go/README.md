@@ -168,7 +168,7 @@ API端点的实现，分为多个文件按功能模块划分:
   - 不带 `--alone` 启动时由 `main.go` 分流进入：单实例锁、清理遗留子进程、准备载荷副本、看护子进程（崩溃退避重启、120 秒未就绪判失败）
   - 退出码 80 / 81 协议：健康门控的版本切换（就绪并稳定 30 秒才算成功）与失败回滚
   - agent 一侧：`GET/POST /api/upgrade`、`POST /api/restart` 的校验、下载与暂存逻辑
-  - 数据目录 = `KSTORE` 所在目录；载荷副本为 `<DATA>/kisama-agent-go/agent[.exe]`，`.env` 经 `KISAMA_HOME` 回到启动文件目录
+  - 数据目录 = `KSTORE` 根目录（默认 `$HOME/.tmp`；兼容旧语义 `store.enc` 文件路径取所在目录）；载荷副本为 `<DATA>/kisama-agent-go/agent[.exe]`，`.env` 经 `KISAMA_HOME` 回到启动文件目录
   - 只依赖标准库，不 import 任何业务包；与 py / js / java / java11 的同名实现逐项对齐（协议见 `docs/API.MD` 十五）
 
 ## 环境变量配置
@@ -211,7 +211,7 @@ KISAMA_DOH_SERVERS=     # 逗号分隔 DoH JSON API 基地址链；空=缺省链
 
 # 管理器模式（0.7.3 起，docs/API.MD 十五；均由管理器注入给子进程，勿手工设置）
 KISAMA_HOME=<启动文件所在目录>   # 子进程据此找到 .env
-KISAMA_MANAGED=<DATA>            # 协议目录 = KSTORE 所在目录；存在即 managed 语义
+KISAMA_MANAGED=<DATA>            # 协议目录 = KSTORE 根目录（默认 $HOME/.tmp）；存在即 managed 语义
 
 # 加密
 ECDSA_PUBKEY=...        # ECDSA公钥(可选，或从文件读取)
@@ -243,7 +243,7 @@ docker-compose up -d
 DEBUG=true LOG_LEVEL=0 ./agent
 ```
 
-管理器模式下二进制运行期间被系统锁住，所以升级（`POST /api/upgrade`）只替换载荷副本 `<KSTORE 所在目录>/kisama-agent-go/agent`，启动文件保持原样；手工替换启动文件后重启管理器即可刷新副本（按 mtime 判定）。服务脚本 `kisama_service.sh` / `kisama_service.ps1` 的 `stop` / `status` 已按载荷进程识别。cgo 库形态（`exports_cgo.go`）不经 `main`，恒为单进程语义（升级 / 重启路由返回 409）。
+管理器模式下二进制运行期间被系统锁住，所以升级（`POST /api/upgrade`）只替换载荷副本 `<KSTORE 根目录>/kisama-agent-go/agent`，启动文件保持原样；手工替换启动文件后重启管理器即可刷新副本（按 mtime 判定）。服务脚本 `kisama_service.sh` / `kisama_service.ps1` 的 `stop` / `status` 已按载荷进程识别。cgo 库形态（`exports_cgo.go`）不经 `main`，恒为单进程语义（升级 / 重启路由返回 409）。
 
 ## API调用示例
 

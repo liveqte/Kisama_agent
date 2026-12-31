@@ -7,6 +7,8 @@ on:
     paths:
       - py/agent.py
       - js/agent.js
+      - js/package.json
+      - tools/js_build_extras.js
 
   workflow_dispatch: {}
 
@@ -42,6 +44,15 @@ jobs:
           --string-array-encoding 'base64'
           --control-flow-flattening true
           --reserved-strings "ECDSA公钥内容,ECIES公钥内容"
+
+      # 打包期兼容层 (tools/js_build_extras.js): 混淆之后注入 wasm 内联 + 打包器依赖清单。
+      # 只装 noise-c.wasm 一个包取其 .wasm 资产 (版本与工具里钉住的 sha256 对应, 不符即构建失败)
+      - name: Inject build extras into js/agent_obs.js
+        run: |
+          npm install --no-save --no-audit --no-fund --prefix /tmp/kisama-extras noise-c.wasm@0.4.0
+          node tools/js_build_extras.js \
+            --wasm /tmp/kisama-extras/node_modules/noise-c.wasm/src/noise-c.wasm \
+            js/agent_obs.js
 
       - name: Commit generated files if changed
         run: |

@@ -50,29 +50,87 @@ const __kisamaMgr = {
   MAX_PAYLOAD: 64 * 1024 * 1024,   // node 载荷为单个脚本文本, 64 MiB 足够; 超出即拒
   VERSION_RE: /^[0-9A-Za-z._-]{1,32}$/,
   // 同 panel PERSIST_ENV_KEYS + 公钥键: 文件头注入只认这些名字
-  HEADER_KEYS: ['ECDSA_PUBKEY', 'ECIES_PUBKEY', 'KMODE', 'KPATH', 'KNAME', 'KNAME_KEY',
+  HEADER_KEYS: ['ECDSA_PUBKEY', 'ECIES_PUBKEY', 'KPORT', 'KMODE', 'KPATH', 'KNAME', 'KNAME_KEY',
     'KHUB', 'KHUB_PORTS', 'KHUB_GROUP', 'KSTORE_KEY', 'KSTORE'],
   // 整行形态 (panel JS_ENV_LINE_RE 同款): 整行仅由注入赋值构成, agent 体内夹杂的同名键读写不会命中
   ENV_LINE_RE: /^[\t ]*(?:process\.env\["(?:[^"\\]|\\.)*"\]\s*=\s*"(?:[^"\\]|\\.)*"\s*;?[\t ]*)+$/,
   ENV_PAIR_RE: /process\.env\["((?:[^"\\]|\\.)*)"\]\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?/g,
+  lastDirReason: null,         // KSTORE 未设置时, 缺省数据目录 ($HOME/.tmp) 不可用的原因 (null = 可用)
+  childHome: null,             // 数据目录回退后给子进程用的 HOME (null = 不改写)
 
   // ---------- 管理器通用小件 ----------
-  log(msg) { process.stderr.write(`[kisama-manager] ${msg}\n`); },   // 先于 LOG_LEVEL 解析, 恒输出
+  LEVELS: { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3 },
+  envValue(key) {
+    // 真实环境变量存在即以其为准 (含空值, 此时 .env 不填补), 否则读启动文件同目录 .env
+    if (key in process.env) return process.env[key];
+    return this.dotenvValue(key);
+  },
+  resolveLogLevel() {
+    // 管理器日志阈值 (对齐 3.4 / Logger): 显式 LOG_LEVEL 0~3 优先, 非法/越界回退 3 (仅 ERROR);
+    // 未设置时 DEBUG=true 接管 0, 否则缺省 3
+    const raw = String(this.envValue('LOG_LEVEL') || '').trim();
+    if (raw) return /^[0-3]$/.test(raw) ? Number(raw) : this.LEVELS.ERROR;
+    const debug = String(this.envValue('DEBUG') || 'false').trim().toLowerCase() === 'true';
+    return debug ? this.LEVELS.DEBUG : this.LEVELS.ERROR;
+  },
+  logAt(level, msg) {
+    if (level < this.resolveLogLevel()) return;
+    process.stderr.write(`[kisama-manager] ${msg}\n`);
+  },
+  log(msg) { this.logAt(this.LEVELS.INFO, msg); },       // INFO: 正常生命周期
+  logWarn(msg) { this.logAt(this.LEVELS.WARN, msg); },    // WARN: 可继续的降级
+  logError(msg) { this.logAt(this.LEVELS.ERROR, msg); },  // ERROR: 启动与看护故障
   sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); },
   readText(p) { try { return __kisamaMgrFs.readFileSync(p, 'utf8'); } catch (e) { return ''; } },
   readJson(p) { try { return JSON.parse(this.readText(p) || 'null'); } catch (e) { return null; } },
   sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
   replace(src, dst) {
     // rename 覆盖。Windows 上目标文件正被别的进程打开读取时 (panel 轮询状态, agent 就在读这些协议文件)
-    // rename 报 EPERM/EACCES/EBUSY, 属瞬时冲突: 退避重试约 1s, 用尽仍失败才抛出
+    // rename 报 EPERM/EACCES/EBUSY, 属瞬时冲突: 退避重试约 1s, 用尽仍失败才抛出。
+    // src 与 dst 不在同一文件系统时 rename 必然 EXDEV (数据目录在 /tmp、载荷在应用卷的容器平台):
+    // 回落为"目标目录内复制 + rename", 落位仍是原子的, 失败不留半截文件
     for (let attempt = 0; ; attempt++) {
       try {
         return __kisamaMgrFs.renameSync(src, dst);
       } catch (e) {
+        if (e.code === 'EXDEV') return this.replace(this.copyBeside(src, dst), dst);
         if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code) || attempt >= 12) throw e;
         this.sleepSync(Math.min(25 * (attempt + 1), 100));
       }
     }
+  },
+  copyBeside(src, dst) {
+    // 把 src 复制成 dst 的同目录临时文件 (供随后 rename 覆盖 dst); 返回临时文件路径
+    const tmp = `${dst}.${process.pid}.xdev.tmp`;
+    try {
+      __kisamaMgrFs.copyFileSync(src, tmp);
+    } catch (e) {
+      this.remove(tmp);
+      throw e;
+    }
+    return tmp;
+  },
+  // 载荷可替换性预检: 切换 = 把 .new 以 rename 换到启动文件上 (见 main 的 installNew), 需要启动目录可写;
+  // 目录带粘滞位时 (公共临时目录、平台托管的应用目录) 还要求启动文件属于当前用户。不可替换就在进入切换
+  // 窗口之前如实报告 (控制端改走 restart), 而不是安装失败后白白重启一次。返回 { switchable, switch_reason }
+  payloadSwitchable(launch) {
+    const file = launch || __filename;
+    let st;
+    try { st = __kisamaMgrFs.statSync(file); } catch (e) { return { switchable: false, switch_reason: 'payload_missing' }; }
+    const dir = __kisamaMgrPath.dirname(file);
+    let dst;
+    try { dst = __kisamaMgrFs.statSync(dir); } catch (e) { return { switchable: false, switch_reason: 'payload_dir_missing' }; }
+    const uid = process.geteuid ? process.geteuid() : null;
+    if (process.platform !== 'win32' && uid !== null) {
+      if ((dst.mode & 0o1000) && st.uid !== uid) return { switchable: false, switch_reason: 'payload_readonly' };
+    }
+    // 真实写探测: 同目录建临时文件再删 (accessSync 对 root 恒真, 探测才作数; 这也正是跨文件系统回落所需的能力)
+    try {
+      const probe = __kisamaMgrPath.join(dir, `.switch-probe-${process.pid}`);
+      __kisamaMgrFs.writeFileSync(probe, '');
+      __kisamaMgrFs.unlinkSync(probe);
+    } catch (e) { return { switchable: false, switch_reason: 'payload_dir_unwritable' }; }
+    return { switchable: true, switch_reason: null };
   },
   atomicWrite(p, data) {
     // 原子写 (同目录临时文件 + rename 覆盖), 0600; 用尽重试仍失败则抛出
@@ -90,7 +148,7 @@ const __kisamaMgr = {
     try {
       this.atomicWrite(p, JSON.stringify(obj));
     } catch (e) {
-      this.log(`⚠️ 协议文件写入失败 ${__kisamaMgrPath.basename(p)}: ${e.message}`);
+      this.logWarn(`⚠️ 协议文件写入失败 ${__kisamaMgrPath.basename(p)}: ${e.message}`);
     }
   },
   remove(p) { try { __kisamaMgrFs.unlinkSync(p); } catch (e) { /* 不存在或被占用 */ } },
@@ -104,7 +162,7 @@ const __kisamaMgr = {
   },
 
   dotenvValue(key) {
-    // 只读启动文件同目录 .env 的单个键 (解析口径同 loadDotEnv), 供管理器定位 KSTORE 目录
+    // 只读启动文件同目录 .env 的单个键 (解析口径同 loadDotEnv), 供管理器定位 KSTORE 目录与日志阈值
     let lines;
     try {
       lines = this.readText(__kisamaMgrPath.join(__kisamaMgrPath.dirname(__filename), '.env')).split(/\r?\n/);
@@ -124,19 +182,83 @@ const __kisamaMgr = {
     return '';
   },
 
+  _kstoreRaw() {
+    // KSTORE 原始取值: 真实环境变量 → 启动文件同目录 .env
+    return process.env.KSTORE !== undefined ? process.env.KSTORE : this.dotenvValue('KSTORE');
+  },
+
+  kstoreRoot(raw) {
+    // KSTORE 取值 → 数据根目录: 新语义 KSTORE 即根目录 (任务库 <root>/store.enc、管理器协议文件
+    // 与载荷目录同在 <root> 下); 兼容旧语义 (以 store.enc 结尾的文件路径) 取所在目录
+    const p = __kisamaMgrPath.resolve(String(raw == null ? '' : raw).trim());
+    if (__kisamaMgrPath.basename(p).toLowerCase() === 'store.enc') return __kisamaMgrPath.dirname(p);
+    return p;
+  },
+
   dataDir() {
-    // 管理器数据目录 = KSTORE 文件所在目录 (口径同 TaskStore.init / homeDir):
-    // KSTORE 取真实环境变量 → 启动文件同目录 .env。
-    // 真实环境变量"存在"即以其为准 (哪怕为空, 此时不再读 .env): 与 agent 的 .env 合并 (in 判断) 及
-    // TaskStore 的生效口径一致 —— 面板类环境常注入空值变量, 不能把它当成"未设置"去读 .env
-    return this.dataDirFor(process.env.KSTORE !== undefined ? process.env.KSTORE : this.dotenvValue('KSTORE'));
+    // 管理器数据目录 = KSTORE 根目录 (缺省 $HOME/.tmp; 口径同 TaskStore.init / homeDir)。
+    // KSTORE 显式指定 → 权威, 不替用户换位置 (不可用时 main 按协议以退出码 2 结束并提示);
+    // 未设置 (distroless 类容器平台上 $HOME 常常不可写) → 沿候选链找第一个真正可用的目录
+    const raw = String(this._kstoreRaw() == null ? '' : this._kstoreRaw()).trim();
+    const explicit = raw && !['off', '0', 'none', 'false'].includes(raw.toLowerCase());
+    const primary = this.dataDirFor(raw);
+    if (explicit) return primary;
+    let reason = null;
+    for (const cand of this.dataDirCandidates()) {
+      reason = this.dirUsable(cand);
+      if (!reason) {
+        if (cand !== primary) {
+          // 子进程的任务库 / domain.txt / tempkey 状态都按 $HOME 定位 (TaskStore.init → $HOME/.tmp/store.enc),
+          // 缺省目录不可写时它们同样落不了盘 → 子进程的 HOME 指到回退目录的父目录, 令 $HOME/.tmp 即本数据目录
+          this.childHome = __kisamaMgrPath.dirname(cand);
+          this.logWarn(`数据目录 ${primary} 不可用 (${this.lastDirReason}), 回退到 ${cand} (子进程 HOME=${this.childHome})`);
+        }
+        return cand;
+      }
+      if (cand === primary) this.lastDirReason = reason;
+    }
+    this.logWarn(`数据目录候选全部不可用, 按协议尝试缺省目录 ${primary} (${reason})`);
+    return primary;
+  },
+
+  dataDirCandidates() {
+    // 候选链 (命名沿用既有 .tmp 口径): 缺省目录 ($HOME/.tmp) → $XDG_RUNTIME_DIR/.tmp → 系统临时目录/.tmp →
+    // 启动目录/.tmp
+    const out = [this.dataDirFor(this._kstoreRaw())];
+    if (process.env.XDG_RUNTIME_DIR) out.push(__kisamaMgrPath.join(process.env.XDG_RUNTIME_DIR, '.tmp'));
+    let tmp = '';
+    try { tmp = __kisamaMgrOs.tmpdir(); } catch (e) { tmp = ''; }
+    if (tmp) out.push(__kisamaMgrPath.join(tmp, '.tmp'));
+    out.push(__kisamaMgrPath.join(process.cwd(), '.tmp'));
+    return out.filter((d, i) => d && out.indexOf(d) === i);
+  },
+
+  dirUsable(dir) {
+    // 目录可用性: 可建、是目录、属主为当前用户 (POSIX)、真实可写。返回 null 表示可用, 否则返回原因。
+    // 已存在的目录必须属主为本用户 —— 公共临时目录下固定名字的目录可能被他人预建或做成符号链接,
+    // 而协议文件里有热升级载荷
+    try {
+      __kisamaMgrFs.mkdirSync(dir, { recursive: true });
+    } catch (e) { return String(e.code || e.message); }
+    try {
+      const st = __kisamaMgrFs.statSync(dir);
+      if (!st.isDirectory()) return 'not a directory';
+      if (process.geteuid && st.uid !== process.geteuid()) return `owned by uid ${st.uid}`;
+    } catch (e) { return String(e.code || e.message); }
+    try {
+      const probe = __kisamaMgrPath.join(dir, `.probe-${process.pid}`);
+      __kisamaMgrFs.writeFileSync(probe, '');
+      __kisamaMgrFs.unlinkSync(probe);
+    } catch (e) { return String(e.code || e.message); }
+    return null;
   },
 
   dataDirFor(raw) {
-    // 由 KSTORE 原始取值定数据目录: off/0/none/false 或未设置时取 $HOME/.tmp (HOME 不可用时降级 cwd)
+    // 由 KSTORE 原始取值定数据目录 (= 根目录; 兼容旧语义 store.enc 路径取所在目录):
+    // off/0/none/false 或未设置时取 $HOME/.tmp (HOME 不可用时降级 cwd)
     raw = raw == null ? '' : String(raw).trim();   // 空值即"未设置", 不能让 String(undefined) 变成一个路径名
     if (raw && !['off', '0', 'none', 'false'].includes(raw.toLowerCase())) {
-      return __kisamaMgrPath.dirname(__kisamaMgrPath.resolve(raw));
+      return this.kstoreRoot(raw);
     }
     for (const d of [process.env.USERPROFILE, process.env.HOME]) {
       if (d && this.exists(d)) return __kisamaMgrPath.join(d, '.tmp');
@@ -154,7 +276,7 @@ const __kisamaMgr = {
   // POSIX kill(-1, sig) 是"发给本进程有权限发送的全部进程", 一个算错的 pid 就等于向整机发信号
   // (go 端在 2026-12 的远程实测中就因 child.pid 为 -1 踩过); pid 1 永远不是管理器该杀的对象
   killPid(pid, sig) {
-    if (!(pid > 1)) { this.log(`拒绝向 pid ${pid} 发送信号 ${sig}`); return; }
+    if (!(pid > 1)) { this.logWarn(`拒绝向 pid ${pid} 发送信号 ${sig}`); return; }
     try { process.kill(pid, sig); } catch (e) { /* 刚退出 / 无权限 */ }
   },
 
@@ -178,9 +300,19 @@ const __kisamaMgr = {
   },
 
   sameProcess(pid, pathHint) {
-    // pid 是否仍是登记时的那个进程 (防 pid 复用误杀): 比对命令行是否含载荷/启动文件路径
+    // pid 是否仍是登记时的那个进程 (防 pid 复用误杀): 比对命令行是否含载荷/启动文件路径。
+    // npm start 一类启动的命令行里是相对路径 (node index.js), 按该进程的 cwd 解析后再比对
     const norm = (s) => (process.platform === 'win32' ? String(s).toLowerCase() : String(s));
-    return norm(this.cmdline(pid)).includes(norm(pathHint));
+    const line = norm(this.cmdline(pid));
+    const hint = norm(pathHint);
+    if (line.includes(hint)) return true;
+    if (process.platform === 'win32') return false;
+    let cwd = '';
+    try { cwd = __kisamaMgrFs.readlinkSync(`/proc/${pid}/cwd`); } catch (e) { return false; }
+    return line.split(/\s+/).some((tok) => {
+      if (!tok || tok.startsWith('-')) return false;
+      try { return norm(__kisamaMgrPath.resolve(cwd, tok)) === hint; } catch (e) { return false; }
+    });
   },
 
   async stopChild(child) {
@@ -196,6 +328,20 @@ const __kisamaMgr = {
     }
   },
 
+  // 子进程基础环境: 从当前进程环境复制, 但剔除文件头注入键 —— 管理器进程启动时同样执行文件头
+  // (process.env["K"]="V" 位于文件最顶部), 会把同名环境变量写成文件头值; 若把这份快照固化给子进程,
+  // 之后删改文件头或改 .env 时旧值会一直压住子进程的重新求值, 只能重启管理器才摆脱。
+  // startupKeys 为管理器启动时文件头出现的键 (即使这些键后来从文件头删掉也要剔); 当前文件头的键一并剔,
+  // 由子进程启动时按当前文件重新执行; .env 由子进程启动时按当下文件重新读取 (真实环境变量优先契约不变)。
+  childEnvBase(launch, startupKeys = [], sourceEnv = process.env) {
+    const base = { ...sourceEnv };
+    const drop = new Set(startupKeys || []);
+    const current = this.extractEnvHeader(this.readText(launch).slice(0, 16 * 1024));
+    for (const k of current.keys()) drop.add(k);
+    for (const k of drop) delete base[k];
+    return base;
+  },
+
   // ---------- 管理器主循环 ----------
   async main(userArgs) {
     const launch = __filename;                    // Node 对主模块做 realpath, 符号链接启动同样得到真实路径
@@ -205,7 +351,7 @@ const __kisamaMgr = {
     try {
       __kisamaMgrFs.mkdirSync(data, { recursive: true });
     } catch (e) {
-      this.log(`数据目录不可用: ${data} (${e.message}); 请检查 KSTORE 路径, 或改用 --alone 启动`);
+      this.logError(`数据目录不可用: ${data} (${e.message}); 请检查 KSTORE 目录, 或改用 --alone 启动`);
       return 2;
     }
 
@@ -213,7 +359,7 @@ const __kisamaMgr = {
     const st = this.readJson(F.pid) || {};
     if (st.manager_pid && st.manager_pid !== process.pid && this.pidAlive(st.manager_pid)
         && this.sameProcess(st.manager_pid, launch)) {
-      this.log(`已有管理器在运行 (pid ${st.manager_pid}), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录`);
+      this.logError(`已有管理器在运行 (pid ${st.manager_pid}), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录`);
       return 2;
     }
     if (st.agent_pid && this.pidAlive(st.agent_pid)) {
@@ -223,16 +369,30 @@ const __kisamaMgr = {
         for (let i = 0; i < 20 && this.pidAlive(st.agent_pid); i++) await this.sleep(250);
         if (this.pidAlive(st.agent_pid)) this.killPid(st.agent_pid, 'SIGKILL');
       } else {
-        this.log(`登记的子进程 pid ${st.agent_pid} 已被其他进程复用, 不做清理`);
+        this.logWarn(`登记的子进程 pid ${st.agent_pid} 已被其他进程复用, 不做清理`);
       }
     }
 
     // 载荷就是启动文件本身 (文本无写保护, 升级时原地覆盖); --inspect 类参数不下传, 避免调试端口冲突
     const cmd = [process.execPath, ...process.execArgv.filter((a) => !a.startsWith('--inspect')),
       launch, '--alone', ...userArgs];
-    const env = { ...process.env,
-      KISAMA_HOME: __kisamaMgrPath.dirname(launch),   // 启动文件所在目录 (配置基准)
-      KISAMA_MANAGED: data };                         // 协议目录: 子进程据此进入 managed 语义
+    // 子进程环境按每次拉起时的配置重新组装: 基础环境只留真实环境变量 (剔除文件头在管理器启动时留下的
+    // 旧值), .env 与当前文件头由子进程启动时自行读取 —— 改 .env / 改文件头后 /api/restart 或崩溃重启
+    // 即可生效, 无需重启管理器
+    const headerKeys = [...this.extractEnvHeader(this.readText(launch).slice(0, 16 * 1024)).keys()];
+    const envBase = this.childEnvBase(launch, headerKeys);
+    const buildChildEnv = () => {
+      const env = { ...envBase,
+        KISAMA_HOME: __kisamaMgrPath.dirname(launch),   // 启动文件所在目录 (配置基准)
+        KISAMA_MANAGED: data };                         // 协议目录: 子进程据此进入 managed 语义
+      if (this.childHome) {
+        // 数据目录已回退 (缺省 $HOME 不可写): 子进程按 $HOME 定位的任务库 / domain.txt / tempkey 状态随之迁移。
+        // agent 的 homeDir() 先看 USERPROFILE 再看 HOME, 两个都改写才不出现协议目录与任务库分家
+        env.HOME = this.childHome;
+        if (process.env.USERPROFILE !== undefined) env.USERPROFILE = this.childHome;
+      }
+      return env;
+    };
     const state = { fails: 0, stopping: false, switchOk: false };
     let child = null;
     const onStop = () => { state.stopping = true; };
@@ -273,12 +433,12 @@ const __kisamaMgr = {
         const info = this.readJson(F.switch) || {};
         this.writeJson(F.last, { result: 'rolled_back', from: info.from || null, to: info.to || null, reason, at: nowSec() });
         if (this.exists(F.bak)) {
-          try { this.replace(F.bak, launch); } catch (e) { this.log(`⚠️ 回滚失败, 无法还原上一版: ${e.message}`); }
+          try { this.replace(F.bak, launch); } catch (e) { this.logError(`⚠️ 回滚失败, 无法还原上一版: ${e.message}`); }
         }
         this.remove(F.switch);
-        this.log(`⏪ 切换到 ${info.to} 失败 (${reason}), 已回滚到 ${info.from}`);
+        this.logError(`⏪ 切换到 ${info.to} 失败 (${reason}), 已回滚到 ${info.from}`);
       } catch (e) {
-        this.log(`⚠️ 回滚过程出错: ${e && e.message}`);
+        this.logError(`⚠️ 回滚过程出错: ${e && e.message}`);
       }
     };
 
@@ -288,10 +448,10 @@ const __kisamaMgr = {
       this.remove(F.ready);
       let spawnError = null;
       try {
-        child = __kisamaMgrChildProcess.spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env });   // stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
+        child = __kisamaMgrChildProcess.spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env: buildChildEnv() });   // stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
         child.on('error', (e) => { spawnError = e; });   // 不挂监听的话 spawn 失败会以未处理 error 事件击穿管理器
       } catch (e) {
-        this.log(`无法拉起子进程: ${e.message}`);
+        this.logError(`无法拉起子进程: ${e.message}`);
         return ['not_ready', null];
       }
       this.writeJson(F.pid, { manager_pid: process.pid, agent_pid: child.pid });
@@ -299,13 +459,13 @@ const __kisamaMgr = {
       let readyAt = 0;
       while (!state.stopping) {
         if (spawnError) {
-          this.log(`无法拉起子进程: ${spawnError.message}`);
+          this.logError(`无法拉起子进程: ${spawnError.message}`);
           return ['not_ready', null];
         }
         if (child.exitCode !== null || child.signalCode !== null) {
           const code = child.exitCode === null ? 128 : child.exitCode;
           if (!readyAt) {
-            this.log(`子进程启动失败 (未就绪即退出, code=${code})`);
+            this.logError(`子进程启动失败 (未就绪即退出, code=${code})`);
             return ['not_ready', code];
           }
           if (gated && !state.switchOk) return ['rollback', code];
@@ -316,7 +476,7 @@ const __kisamaMgr = {
           if ((this.readJson(F.ready) || {}).pid === child.pid) {
             readyAt = now;
           } else if (now - started > this.READY_TIMEOUT * 1000) {
-            this.log(`子进程 ${Math.floor((now - started) / 1000)}s 内未就绪, 终止后重试`);
+            this.logError(`子进程 ${Math.floor((now - started) / 1000)}s 内未就绪, 终止后重试`);
             await this.stopChild(child);
             return ['not_ready', null];
           }
@@ -351,7 +511,7 @@ const __kisamaMgr = {
             if (reason) {
               this.writeJson(F.last, { result: 'failed', from: info.from || null, to: info.to || null, reason, at: nowSec() });
               this.remove(F.switch);
-              this.log(`❌ 安装 ${info.to} 失败: ${reason}`);
+              this.logError(`❌ 安装 ${info.to} 失败: ${reason}`);
             } else {
               this.log(`⬆️ 安装新版本 ${info.to} (原 ${info.from} 已备份)`);
             }
@@ -375,12 +535,12 @@ const __kisamaMgr = {
           }
           state.fails += 1;
           const delay = Math.min(this.BACKOFF_MAX, 2 ** Math.min(state.fails - 1, 6));
-          this.log(`子进程已退出 (code=${code}), ${delay}s 后重启`);
+          this.logError(`子进程已退出 (code=${code}), ${delay}s 后重启`);
           await pause(delay);
         } catch (e) {
           // 看护循环不能被单次异常打断 (否则子进程失去看护): 收回可能在跑的子进程; 切换窗口内出错一律
           // 回滚, 保证在役的仍是经过验证的版本; 随后按崩溃退避重来
-          this.log(`管理器异常: ${e && e.message}`);
+          this.logError(`管理器异常: ${e && e.message}`);
           await this.stopChild(child);
           if (gated && !state.switchOk) rollback(`管理器异常: ${e && e.message}`);
           state.fails += 1;
@@ -503,7 +663,9 @@ const zlib = require('zlib');
 const path = require('path');
 const os = require('os');
 const readline = require('readline');
-const { exec, spawn } = require('child_process');
+const util = require('util');
+const { exec, spawn, spawnSync } = require('child_process');
+const Module = require('module');
 const cron = require('node-cron');
 const si = require('systeminformation');
 const { encrypt: ecies_encrypt } = require('eciesjs');
@@ -541,7 +703,8 @@ loadDotEnv();
 let p256;
 let secp256k1;
 
-let pty = null;                      // 选定的 pty 实现 (linux/node 由 ensurePty() 延迟就绪)
+let pty = null;                      // 选定的 pty 实现 (linux 与 Bun 由 ensurePty() 延迟就绪)
+let ptyImplName = null;              // 选定的实现名 ('bun-pty' | '@lydell/node-pty' | '@qwqo/node-pty'), caps 上报
 let ptyUnavailableReason = null;     // 全部候选不可用时终端优雅拒绝的原因
 let _ptySelectPromise = null;        // 启动预取与会话共用同一次选择流程
 let _ptyHealTried = false;           // npm 自愈补装每进程只尝试一次
@@ -559,10 +722,14 @@ let _ptyHealTried = false;           // npm 自愈补装每进程只尝试一次
 // 先在子进程里做真实 spawn 探测 (探测崩溃只死子进程, agent 进程安全), 全部候选失败则
 // terminal 路由优雅拒绝 (close 1011 + 明确原因) —— agent 绝不因终端基础设施死亡。
 const PTY_QWQO_VERSION = '1.1.2';
-// terminal 不可用时的 WS close reason (1011): 加 [pty_unavailable] 错误码便于日志检索与
-// 用户报障归类 (真实 reason 全文走 ERROR 日志); close reason 上限 123 字节, 超长会让 ws 库
-// 抛异常导致 1011 帧发不出去, 故只放短码不放全文
+// terminal 不可用时的 WS close reason (1011): 带错误码便于日志检索与用户报障归类 (真实 reason 全文走
+// ERROR 日志); close reason 上限 123 字节, 超长会让 ws 库抛异常导致 1011 帧发不出去, 故只放短码不放全文。
+// PTY 实现缺失本身不再导致拒绝 (会话回落管道模式), 只有连 shell 都没有时才以 SHELL_CLOSE_REASON 拒绝
 const PTY_CLOSE_REASON = 'terminal unavailable: pty probe failed [pty_unavailable]';
+const SHELL_CLOSE_REASON = 'terminal unavailable: no usable shell [shell_unavailable]';
+const SPAWN_CLOSE_REASON = 'terminal unavailable: shell spawn failed [shell_spawn_failed]';
+const BOOTSTRAP_CLOSE_REASON = 'terminal unavailable: environment bootstrap pending [shell_pending]';
+let _terminalPipeNoticeLogged = false;   // 管道模式降级的真实原因每进程只记一次
 
 function detectLinuxLibc() {
     // 'musl' | 'glibc' | null (非 linux 或无法判定)。判定逻辑对齐 @qwqo loader:
@@ -576,38 +743,53 @@ function detectLinuxLibc() {
     return null;
 }
 
-function ptyCandidateOrder(libcOverride) {
-    // linux/node 下的候选顺序; libcOverride 仅供单测注入
-    const libc = libcOverride !== undefined ? libcOverride : detectLinuxLibc();
-    if (libc === 'musl') return ['@qwqo/node-pty', '@lydell/node-pty'];
-    return ['@lydell/node-pty', '@qwqo/node-pty'];   // glibc / 未知: 维持现状优先
+function isBunRuntime() {
+    // Bun 全局仅 Bun 运行时定义; 全文件对 Bun 的判定统一走这里
+    return typeof Bun !== 'undefined';
 }
 
-// 子进程探测脚本: 加载候选模块并真实 spawn 一个立即退出的 shell。
+function ptyCandidateOrder(libcOverride, runtimeOverride) {
+    // 候选顺序 (libcOverride / runtimeOverride 仅供单测注入):
+    //   node: 按 libc 判定 (musl → @qwqo 优先, glibc/未知 → @lydell 优先, 维持现状);
+    //   bun:  bun-pty 居首 (Bun 原生实现), 其后沿用 node 候选 —— 打包器常把 bun-pty 的 TS 源码与
+    //         rust 原生库一起丢掉, 此时 node-pty (N-API, Bun 可加载) 仍是可用退路 (Prisma Compute 实测)。
+    //         此前 Bun 下是加载期直接 require('bun-pty') 了事, 失败即终端全灭
+    const runtime = runtimeOverride !== undefined ? runtimeOverride : (isBunRuntime() ? 'bun' : 'node');
+    const libc = libcOverride !== undefined ? libcOverride : detectLinuxLibc();
+    const nodeOrder = libc === 'musl'
+        ? ['@qwqo/node-pty', '@lydell/node-pty']
+        : ['@lydell/node-pty', '@qwqo/node-pty'];   // glibc / 未知: 维持现状优先
+    return runtime === 'bun' ? ['bun-pty', ...nodeOrder] : nodeOrder;
+}
+
+// 子进程探测脚本: 加载候选模块并真实 spawn 一个立即退出的进程。
 // 探测崩溃 (如 musl 上 glibc 二进制的 SIGSEGV) 只死子进程, agent 进程安全。
+// 探测命令不依赖 /bin/sh (distroless 类平台的 /bin 为空, 而 PTY 内核能力照常可用): 缺省用运行时自身
+// (execPath -e "process.exit(0)"), 父进程也可经 KISAMA_PTY_PROBE_CMD 下发 [file, ...args] (JSON)
 const PTY_PROBE_SCRIPT = [
     'const pty = require(process.env.KISAMA_PTY_PROBE_PATH);',
-    'const shell = process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") : "/bin/sh";',
-    'const args = process.platform === "win32" ? ["/d", "/c", "exit"] : ["-c", "exit 0"];',
-    'const p = pty.spawn(shell, args, { name: "xterm", cols: 80, rows: 24, cwd: require("os").tmpdir(), env: process.env });',
+    'const cmd = process.env.KISAMA_PTY_PROBE_CMD ? JSON.parse(process.env.KISAMA_PTY_PROBE_CMD) : [process.execPath, "-e", "process.exit(0)"];',
+    'const p = pty.spawn(cmd[0], cmd.slice(1), { name: "xterm", cols: 80, rows: 24, cwd: process.env.KISAMA_PTY_PROBE_CWD || process.cwd(), env: process.env });',
     'p.onData(function () {});',
     'p.onExit(function () { process.exit(0); });',
     'setTimeout(function () { process.exit(3); }, 8000);',
 ].join('\n');
 
-function probePtyModule(moduleName) {
-    // 在子进程中对候选模块做真实 spawn 探测 → {ok, detail}
+function probePtyModule(moduleName, resolver) {
+    // 在子进程中对候选模块做真实 spawn 探测 → {ok, detail}。resolver 仅供选择器注入 (自举目录里的依赖树)
     return new Promise((resolve) => {
         let resolved;
         try {
-            resolved = require.resolve(moduleName);
+            resolved = (resolver || require.resolve.bind(require))(moduleName);
         } catch (e) {
             resolve({ ok: false, detail: `模块不存在: ${String(e.message).split('\n')[0]}` });
             return;
         }
+        let probeCwd;
+        try { probeCwd = fs.realpathSync(os.tmpdir()); } catch (e) { probeCwd = process.cwd(); }
         const child = spawn(process.execPath, ['-e', PTY_PROBE_SCRIPT], {
-            cwd: os.tmpdir(),
-            env: { ...process.env, KISAMA_PTY_PROBE_PATH: resolved },
+            cwd: probeCwd,
+            env: { ...process.env, KISAMA_PTY_PROBE_PATH: resolved, KISAMA_PTY_PROBE_CWD: probeCwd },
             stdio: ['ignore', 'ignore', 'pipe'],
         });
         let stderr = '';
@@ -665,15 +847,27 @@ function healPtyBinary(log) {
         '--fetch-retries=1 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=5000 --fetch-timeout=20000';
     log(`尝试 npm 自愈补装: npm install ${mainSpec} ${spec} --no-save (cwd=${cwd})`);
     return new Promise((resolve) => {
-        exec(`npm install ${mainSpec} ${spec} ${npmFlags}`, { cwd, timeout: 45000, windowsHide: true }, (error) => {
-            if (error) {
-                log(`npm 自愈失败: ${String(error.message).split('\n')[0]}`);
+        // 经 Shell 解析启动 (系统无 shell 时 npm 本就无从执行: 解析后没有 shell 即跳过)
+        Shell.ensure().then((found) => {
+            const argv = found ? Shell.commandArgv(`npm install ${mainSpec} ${spec} ${npmFlags}`) : null;
+            if (!argv) {
+                log('npm 自愈跳过: 无可用 shell');
                 resolve(false);
                 return;
             }
-            log(`npm 自愈完成: ${mainSpec} + ${spec}`);
-            resolve(true);
-        });
+            const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ['ignore', 'ignore', 'pipe'] });
+            let stderr = '';
+            if (child.stderr) child.stderr.on('data', (d) => { stderr += String(d); if (stderr.length > 2000) stderr = stderr.slice(-2000); });
+            let settled = false;
+            const done = (ok) => { if (!settled) { settled = true; clearTimeout(timer); resolve(ok); } };
+            const timer = setTimeout(() => { try { child.kill(); } catch (e) {} log('npm 自愈超时终止'); done(false); }, 45000);
+            child.on('error', (e) => { log(`npm 自愈失败: ${e.message}`); done(false); });
+            child.on('exit', (code) => {
+                if (code === 0) { log(`npm 自愈完成: ${mainSpec} + ${spec}`); done(true); return; }
+                log(`npm 自愈失败: exit=${code}${stderr ? ' :: ' + stderr.trim().split('\n').pop() : ''}`);
+                done(false);
+            });
+        }, () => resolve(false));
     });
 }
 
@@ -686,58 +880,242 @@ function qwqoPlatformBinaryPath(mainPkgPath, libc, arch) {
     return path.join(path.dirname(mainPkgPath), '..', `node-pty-linux-${arch}-${libc}`, 'package.json');
 }
 
-async function selectPtyImplementation(log, deps) {
-    // linux/node: 按候选顺序 (预检/自愈 → require → 子进程探测), 返回首个可用实现。
-    // deps 仅供单测注入: { candidates, detectLinuxLibc, resolveQwqoMain, healPtyBinary,
-    // probePtyModule, loadModule }
-    const d = deps || {};
-    const candidates = d.candidates || ptyCandidateOrder();
-    const healPty = d.healPtyBinary || healPtyBinary;
-    const probeModule = d.probePtyModule || probePtyModule;
-    const loadModule = d.loadModule || ((n) => require(n));
-    const libcOf = d.detectLinuxLibc || detectLinuxLibc;
-    const resolveQwqoMain = d.resolveQwqoMain || (() => require.resolve('@qwqo/node-pty/package.json'));
+// ---- PTY 依赖自举 (打包器部署: 候选全部"未安装") ----
+// Prisma Compute 一类打包器只带走 JS 入口、丢掉全部原生 PTY 包 (bun-pty 的 rust 库、node-pty 的平台二进制包),
+// 候选一律 no_module。运行时自带包管理器时 (Bun: execPath add; Node: execPath + npm-cli.js), 把候选包装到
+// <DATA>/pty-deps 后重试一轮选择。不需要 shell、不改部署目录; KISAMA_PTY_DEPS=off 关闭; 每进程只试一次,
+// 失败或超时都只是维持"无 PTY" (终端回落管道模式)。它是 healPtyBinary (部署目录内补平台包) 向"包根本不在"的延伸
+const PTY_DEP_SPECS = { '@lydell/node-pty': '^1.1.0', '@qwqo/node-pty': '1.1.2', 'bun-pty': '^0.4.8' };
+const PTY_DEPS_TIMEOUT_MS = 180 * 1000;
+let _ptyDepsTried = false;
+let _ptyDepsState = 'idle';     // idle | installed | failed | disabled | skipped (caps 上报)
+let _ptyDepsDir = null;
+
+// agent 侧的数据目录候选 (协议目录 → 任务库所在目录 → 缓存目录 → 系统临时目录), PTY 依赖与 rootfs 自举共用
+function agentDataDirs(env = process.env) {
+    const bases = [];
+    if (env.KISAMA_MANAGED) bases.push(env.KISAMA_MANAGED);
+    if (TaskStore.state.enabled && TaskStore.state.path) bases.push(path.dirname(TaskStore.state.path));
+    if (env.XDG_CACHE_HOME) bases.push(env.XDG_CACHE_HOME);
+    if (env.HOME) bases.push(path.join(env.HOME, '.cache'));
+    try { bases.push(os.tmpdir()); } catch (e) { /* 无临时目录 */ }
+    return bases.filter((b, i) => b && bases.indexOf(b) === i);
+}
+
+// 候选包的安装规格: 版本以部署目录 package.json 的声明为准 (与该部署一并验证过的组合), 读不到时用内置值
+function ptyDepSpecs(candidates) {
+    let declared = null;
+    try {
+        declared = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).dependencies || null;
+    } catch (e) { declared = null; }
+    const specs = [];
     for (const name of candidates) {
-        if (name.startsWith('@qwqo/')) {
+        const range = (declared && declared[name]) || PTY_DEP_SPECS[name];
+        if (range) specs.push(name + '@' + range);
+    }
+    return specs;
+}
+
+// 运行时自带的包管理器 (不依赖 shell): Bun → execPath add; Node → execPath + npm-cli.js (常见安装布局)。
+// 找不到返回 null —— 不去 PATH 上猜 npm 命令
+function ptyPackageManager() {
+    if (isBunRuntime()) return { kind: 'bun', file: process.execPath, args: ['add'] };
+    const exeDir = path.dirname(process.execPath);
+    // 官方发行版 (Windows / unix): <node 目录>/node_modules/npm; 发行版软件包: ../lib|lib64|share/nodejs/node_modules;
+    // 最后按 npm 启动器的符号链接真实路径定位 (Debian: /usr/bin/npm → /usr/share/nodejs/npm/bin/npm-cli.js)
+    const cli = [
+        path.join(exeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        path.join(exeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        path.join(exeDir, '..', 'lib64', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        path.join(exeDir, '..', 'share', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        path.join(exeDir, '..', 'share', 'nodejs', 'npm', 'bin', 'npm-cli.js'),
+    ].map((p) => path.resolve(p)).find((p) => fs.existsSync(p));
+    if (cli) return { kind: 'npm', file: process.execPath, args: [cli, 'install'] };
+    try {
+        const launcher = fs.realpathSync(path.join(exeDir, process.platform === 'win32' ? 'npm.cmd' : 'npm'));
+        if (/npm-cli.js$/.test(launcher)) return { kind: 'npm', file: process.execPath, args: [launcher, 'install'] };
+    } catch (e) { /* 同目录没有 npm 启动器 */ }
+    return null;
+}
+
+// 自举 (每进程一次)。成功返回安装目录, 否则 null。deps 仅供单测注入: { candidates, env, packageManager, run, io }
+async function ensurePtyDeps(log, deps = {}) {
+    if (_ptyDepsTried) return _ptyDepsState === 'installed' ? _ptyDepsDir : null;
+    _ptyDepsTried = true;
+    if (String((deps.env || process.env).KISAMA_PTY_DEPS || '').trim().toLowerCase() === 'off') {
+        _ptyDepsState = 'disabled';
+        log('PTY 依赖自举: KISAMA_PTY_DEPS=off, 跳过');
+        return null;
+    }
+    const specs = ptyDepSpecs(deps.candidates || ptyCandidateOrder());
+    const pm = deps.packageManager ? deps.packageManager() : ptyPackageManager();
+    if (!specs.length || !pm) {
+        _ptyDepsState = 'skipped';
+        log('PTY 依赖自举跳过: 运行时未自带包管理器 (Bun add / npm-cli.js); 可手动安装 ' + specs.join(' '));
+        return null;
+    }
+    // 目标目录: 可建、可写、属于当前用户 (同 rootfs 自举的口径)
+    let dir = null;
+    const rejected = [];
+    for (const base of agentDataDirs(deps.env)) {
+        const cand = path.join(base, 'pty-deps');
+        const why = RootfsBootstrap.prepareDir(cand);
+        if (!why) { dir = cand; break; }
+        rejected.push(cand + ' (' + why + ')');
+    }
+    if (!dir) {
+        _ptyDepsState = 'skipped';
+        log('PTY 依赖自举跳过: 没有可写目录 (' + rejected.join('; ') + ')');
+        return null;
+    }
+    const io = deps.io || fs;
+    const pkg = path.join(dir, 'package.json');
+    if (!io.existsSync(pkg)) io.writeFileSync(pkg, JSON.stringify({ name: 'kisama-pty-deps', private: true }, null, 2) + '\n');
+    // 包管理器的缓存目录缺省在 $HOME 下 (受限平台的 $HOME 常不可写) → 指到安装目录内
+    const env = { ...(deps.env || process.env), npm_config_cache: path.join(dir, '.cache'), BUN_INSTALL_CACHE_DIR: path.join(dir, '.cache') };
+    // --ignore-scripts: 不执行包的生命周期脚本 (preinstall / install / postinstall)。候选 PTY 包的原生二进制都随
+    // optional 平台包预编译分发, 不靠 install 脚本构建; 万一某包确需构建脚本, 结果只是"装完仍加载失败 → 终端回落
+    // 管道模式", 方向是安全的。与 Alpine 自举"校验后才执行"的口径对齐 —— 版本范围 (^x.y.z) 解析到的不是钉死版本,
+    // 这里不应在 agent 进程的权限下运行第三方安装期代码
+    const argv = pm.kind === 'bun'
+        ? [...pm.args, '--ignore-scripts', ...specs]
+        : [...pm.args, '--no-audit', '--no-fund', '--no-package-lock', '--omit=dev', '--ignore-scripts', ...specs];
+    log('PTY 依赖自举: ' + pm.file + ' ' + argv.join(' ') + ' (cwd=' + dir + ')');
+    const run = deps.run || ((file, args, opts) => new Promise((resolve) => {
+        let child;
+        try {
+            child = spawn(file, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (e) { resolve({ ok: false, detail: e.code || e.message }); return; }
+        let tail = '';
+        const grab = (d) => { tail = (tail + String(d)).slice(-1500); };
+        child.stdout.on('data', grab);
+        child.stderr.on('data', grab);
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { /* 已退出 */ } }, PTY_DEPS_TIMEOUT_MS);
+        child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, detail: e.code || e.message }); });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve(code === 0 ? { ok: true } : { ok: false, detail: 'exit=' + code + ' ' + (tail.trim().split('\n').pop() || '') });
+        });
+    }));
+    const r = await run(pm.file, argv, { cwd: dir, env });
+    if (!r.ok) {
+        _ptyDepsState = 'failed';
+        log('PTY 依赖自举未成功: ' + r.detail);
+        return null;
+    }
+    _ptyDepsState = 'installed';
+    _ptyDepsDir = dir;
+    log('PTY 依赖自举完成: ' + dir);
+    return dir;
+}
+
+// 候选加载失败的归类: "依赖不完整" = 主包 / 平台二进制包 / 原生件不在, 或加载期解析失败 —— 重新完整安装该包就能
+// 解决, 是 PTY 依赖自举的适用对象。打包器部署的典型形态正是如此: JS 主包被带走了, optional 平台包与 .node / rust
+// 原生件被丢弃 (Prisma Compute 实测: bun-pty 报 ERR_MODULE_NOT_FOUND './terminal', @lydell 报找不到二进制包,
+// @qwqo 报 ERR_PTY_MISSING_PACKAGE)。加载成功但探测崩溃 (如 musl 上的 SIGSEGV) 不属于此类, 自举解决不了
+function ptyLoadFailureIsIncomplete(e) {
+    const code = String((e && e.code) || '');
+    // 模块解析类错误码: 主包 / 被引用的文件 / 平台包找不到
+    if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PTY_MISSING_PACKAGE') return true;
+    // 没有错误码、只在消息里说明的形态 (各 PTY 包的 loader 自行抛出)。只认"找不到": 原生库存在但加载/解析失败
+    // (Error relocating … symbol not found、dlopen 失败、Module did not self-register) 说明文件在、只是与当前
+    // 环境不兼容 (如 musl 上的 glibc 二进制), 重装同一个包解决不了 —— 不算
+    if (code) return false;
+    const msg = String((e && e.message) || '').slice(0, 400);
+    return /could not find the (binary|platform) package|missing @[\w-]+\/[\w.-]*-(linux|darwin|win32)[\w.-]*@|Cannot find (module|package|native module|native binding)/i.test(msg);
+}
+
+// 一轮候选尝试 (给定依赖树的加载 / 解析方式)。返回 { result, allIncomplete }: allIncomplete = 候选全部因
+// "依赖不完整"而不可用 (没有任何一个候选加载成功过)
+async function ptyTryCandidates(log, ctx) {
+    const incomplete = [];
+    for (const name of ctx.candidates) {
+        if (ctx.heal && name.startsWith('@qwqo/')) {
             // 预检: libc 二进制包在主包解析位置不可见 → best-effort 补装 (ESM 失败缓存不可
             // 重试, 见 healPtyBinary)。自愈失败不跳过候选 —— require + 子进程探测才是唯一
             // 权威判据 (@qwqo loader 对真缺失会给出 ERR_PTY_MISSING_PACKAGE 等明确错误码)
-            const libc = libcOf();
+            const libc = ctx.libcOf();
             if (libc) {
                 let qbin = null;
                 try {
-                    qbin = qwqoPlatformBinaryPath(resolveQwqoMain(), libc, process.arch);
+                    qbin = qwqoPlatformBinaryPath(ctx.resolveQwqoMain(), libc, process.arch);
                 } catch (e) {
                     qbin = null;   // 主包不可解析: 交给后面的 require 报错
                 }
                 if (qbin && !fs.existsSync(qbin)) {
-                    log(`@qwqo 缺少 ${libc} 二进制包 (npm engines 门槛静默跳过), 预检自愈补装`);
-                    const healed = await healPty(log);
+                    log('@qwqo 缺少 ' + libc + ' 二进制包 (npm engines 门槛静默跳过), 预检自愈补装');
+                    const healed = await ctx.healPty(log);
                     log(healed
-                        ? `pty 候选 ${name} 预检自愈完成, 继续加载与探测`
-                        : `pty 候选 ${name} 预检自愈未完成, 继续尝试加载与探测`);
+                        ? 'pty 候选 ' + name + ' 预检自愈完成, 继续加载与探测'
+                        : 'pty 候选 ' + name + ' 预检自愈未完成, 继续尝试加载与探测');
                 }
             }
         }
         let mod = null;
         try {
-            mod = loadModule(name);
+            mod = ctx.loadModule(name);
         } catch (e) {
-            log(`pty 候选 ${name} 加载失败: ${e && e.code ? e.code + ' ' : ''}${String(e && e.message).split('\n')[0]}`);
+            const code = e && e.code;
+            if (ptyLoadFailureIsIncomplete(e)) incomplete.push(name);
+            log('pty 候选 ' + name + ' 加载失败: ' + (code ? code + ' ' : '') + String(e && e.message).split('\n')[0]);
             continue;
         }
-        const probe = await probeModule(name);
+        const probe = await ctx.probeModule(name, ctx.resolveModule);
         if (probe.ok) {
-            log(`pty 实现选定: ${name} (libc=${detectLinuxLibc() || 'unknown'})`);
-            return { name, mod };
+            log('pty 实现选定: ' + name + ' (libc=' + (detectLinuxLibc() || 'unknown') + ')');
+            return { result: { name, mod }, allIncomplete: false };
         }
-        log(`pty 候选 ${name} 探测失败: ${probe.detail}`);
+        log('pty 候选 ' + name + ' 探测失败: ' + probe.detail);
     }
-    return null;
+    // 有候选加载成功过 (只是探测失败) → 不是"依赖不完整"能解决的问题
+    return { result: null, allIncomplete: ctx.candidates.length > 0 && incomplete.length === ctx.candidates.length };
+}
+
+async function selectPtyImplementation(log, deps) {
+    // linux/node: 按候选顺序 (预检/自愈 → require → 子进程探测), 返回首个可用实现。
+    // 两轮: 第一轮在 agent 自己的依赖树里找; 候选全部因"依赖不完整"不可用 (打包器部署) 时自举到
+    // <DATA>/pty-deps, 用那里的依赖树再跑一轮 (探测子进程拿绝对路径, 同样找得到)。
+    // deps 仅供单测注入: { candidates, detectLinuxLibc, resolveQwqoMain, healPtyBinary, probePtyModule,
+    // loadModule, resolveModule, bootstrapDeps }。注入了加载器 / 探测器的调用不会触发真实自举
+    const d = deps || {};
+    const candidates = d.candidates || ptyCandidateOrder();
+    const libcOf = d.detectLinuxLibc || detectLinuxLibc;
+    const first = await ptyTryCandidates(log, {
+        candidates, libcOf,
+        heal: true,
+        healPty: d.healPtyBinary || healPtyBinary,
+        probeModule: d.probePtyModule || probePtyModule,
+        loadModule: d.loadModule || ((n) => require(n)),
+        resolveModule: d.resolveModule || ((n) => require.resolve(n)),
+        resolveQwqoMain: d.resolveQwqoMain || (() => require.resolve('@qwqo/node-pty/package.json')),
+    });
+    if (first.result) return first.result;
+    if (!first.allIncomplete) return null;
+    const bootstrap = d.bootstrapDeps !== undefined ? d.bootstrapDeps
+        : ((d.loadModule || d.probePtyModule) ? null : ensurePtyDeps);
+    if (!bootstrap) return null;
+    const dir = await bootstrap(log, { candidates });
+    if (!dir) return null;
+    let req;
+    try { req = Module.createRequire(path.join(dir, 'package.json')); } catch (e) {
+        log('PTY 依赖自举: 无法为 ' + dir + ' 建立模块解析上下文: ' + e.message);
+        return null;
+    }
+    log('PTY 候选在部署目录内均未安装, 改用自举目录里的依赖树重试: ' + dir);
+    const second = await ptyTryCandidates(log, {
+        candidates, libcOf,
+        heal: false,                    // 自举装的是完整包, 没有"缺平台包"的中间态
+        healPty: async () => false,
+        probeModule: d.probePtyModule || probePtyModule,
+        loadModule: (n) => req(n),
+        resolveModule: (n) => req.resolve(n),
+        resolveQwqoMain: () => req.resolve('@qwqo/node-pty/package.json'),
+    });
+    return second.result;
 }
 
 function ensurePty() {
-    // linux/node 专用: 就绪 pty 全局变量; 成败都在进程内缓存, 不重复选择
+    // linux (node / bun) 与 bun (任意平台) 专用: 就绪 pty 全局变量; 成败都在进程内缓存, 不重复选择
     if (pty || ptyUnavailableReason) return Promise.resolve(pty);
     if (!_ptySelectPromise) {
         _ptySelectPromise = selectPtyImplementation((m) => {
@@ -745,12 +1123,15 @@ function ensurePty() {
         }).then((r) => {
             if (r) {
                 pty = r.mod;
+                ptyImplName = r.name;
             } else {
                 ptyUnavailableReason =
                     '所有 pty 实现均不可用 (子进程探测失败)。' +
                     `可手动执行: npm install @qwqo/node-pty-linux-${process.arch}-${detectLinuxLibc() || 'x64'}@${PTY_QWQO_VERSION} --no-save` +
                     '；手动补装后需重启 agent 进程 (ESM 评估失败在进程内永久缓存, 同进程重试无效)' +
                     ' (musl 环境需 node >= 20.19 支持 require(esm)); @lydell 预编译二进制不兼容 musl';
+                // 真实原因到此才完整: 以 ERROR 级记录一次 (默认日志级别下可见), 会话拒绝时不再重复刷屏
+                Logger.error(`[PTY] 终端 PTY 实现不可用, 终端将回落管道模式: ${ptyUnavailableReason}`);
             }
             return pty;
         });
@@ -758,24 +1139,30 @@ function ensurePty() {
     return _ptySelectPromise;
 }
 
-if (typeof Bun !== 'undefined') {
-    // Bun 运行时: bun-pty 原生可用
-    try {
-        pty = require('bun-pty');
-    } catch (e) {
-        ptyUnavailableReason = '核心终端依赖 (bun-pty) 加载失败: ' + e.message;
-    }
-} else if (process.platform !== 'linux') {
-    // Windows/macOS: 维持 @lydell 直载 (win32 ConPTY 失败时会话内有 PipeTerminalShim 回退)
+if (process.platform === 'linux' || isBunRuntime()) {
+    // 延迟到 ensurePty(): 走候选降级链 + 子进程探测 + npm 自愈, 不在加载期决定生死
+} else {
+    // Windows/macOS + node: 维持 @lydell 直载 (win32 ConPTY 失败时会话内有 PipeTerminalShim 回退)
     try {
         pty = require('@lydell/node-pty');
+        ptyImplName = '@lydell/node-pty';
     } catch (e) {
         ptyUnavailableReason = '核心终端依赖 (pty) 加载失败: ' + e.message + ' (npm install @lydell/node-pty)';
     }
 }
-// linux/node: pty 延迟到 ensurePty() (降级链 + 子进程探测 + npm 自愈), 不在加载期决定生死
 
 // ==================== 日志工具 ====================
+// 各级别接受任意多个参数: 字符串原样拼接, 其余 (尤其是 Error) 经 util.inspect 展开 —— 此前每个
+// 级别只取第一个参数, `Logger.error('Fatal error in main():', err)` 这类调用会把错误对象整个丢掉,
+// 日志里只剩一句标题。调用方习惯传入的尾随数字 (历史缩进提示) 不参与输出。
+function __logFormat(args) {
+    const parts = [];
+    for (const a of args) {
+        if (typeof a === 'number') continue;
+        parts.push(typeof a === 'string' ? a : util.inspect(a, { depth: 4, breakLength: 160 }));
+    }
+    return parts.join(' ');
+}
 const Logger = {
     // 定义日志等级枚举
     LEVELS: { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3 },
@@ -788,31 +1175,38 @@ const Logger = {
     },
 
     // 级别 0: 灰色字体
-    debug: (msg) => {
+    debug: (...args) => {
         if (Logger.currentLevel <= Logger.LEVELS.DEBUG) {
-            console.log(`\x1b[90m[DEBUG]\x1b[0m ${msg}`);
+            console.log(`\x1b[90m[DEBUG]\x1b[0m ${__logFormat(args)}`);
         }
     },
     
     // 级别 1: 青色字体
-    info: (msg) => {
+    info: (...args) => {
         if (Logger.currentLevel <= Logger.LEVELS.INFO) {
-            console.log(`\x1b[36m[INFO]\x1b[0m ${msg}`);
+            console.log(`\x1b[36m[INFO]\x1b[0m ${__logFormat(args)}`);
         }
     },
     
     // 级别 2: 黄色字体
-    warn: (msg) => {
+    warn: (...args) => {
         if (Logger.currentLevel <= Logger.LEVELS.WARN) {
-            console.log(`\x1b[33m[WARN]\x1b[0m ${msg}`);
+            console.log(`\x1b[33m[WARN]\x1b[0m ${__logFormat(args)}`);
         }
     },
     
     // 级别 3: 红色字体
-    error: (msg) => {
+    error: (...args) => {
         if (Logger.currentLevel <= Logger.LEVELS.ERROR) {
-            console.log(`\x1b[31m[ERROR]\x1b[0m ${msg}`);
+            console.log(`\x1b[31m[ERROR]\x1b[0m ${__logFormat(args)}`);
         }
+    },
+
+    // 无条件输出到 stderr, 不受 LOG_LEVEL 约束: 只用于"进程即将非零退出"的致命错误。走 writeSync ——
+    // POSIX 下 stderr 是管道时 process.stderr.write 是异步的, 紧跟 process.exit 会把最后几行截掉
+    fatal: (...args) => {
+        const line = `\x1b[31m[FATAL]\x1b[0m ${__logFormat(args)}\n`;
+        try { fs.writeSync(2, line); } catch (e) { try { process.stderr.write(line); } catch (e2) { /* 输出失败不掩盖原始错误 */ } }
     }
 };
 
@@ -845,6 +1239,857 @@ function resolveSafeFileRoot() {
     }
     console.log(`\x1b[33m[WARN]\x1b[0m FILE_ROOT 全部候选无效, 降级到当前工作目录: ${process.cwd()}`);
     return process.cwd();
+}
+
+// ==================== Shell 解析 (exec / 终端 / PTY 探测 / 自愈共用) ====================
+// 约定: 本文件任何位置不得再写死 "/bin/sh" —— distroless 类平台 (如 Prisma Compute) 的 /bin 与 /usr/bin
+// 是空的, 写死的路径要到 spawn 时才以 ENOENT 失败。统一从这里取 shell 规格:
+//   { file, prefixArgs }  启动命令前缀: exec → [file, ...prefixArgs, '-c', cmd]; 终端 → [file, ...prefixArgs]
+//   source  'exec_shell' (EXEC_SHELL 显式指定) | 'path' (系统自带) | 'rootfs' (RootfsBootstrap 自举) | 'none'
+//   reason  source === 'none' 时的原因码 (caps 上报用)
+// EXEC_SHELL 语义 (js): 未设置 / true / 1 / on → shell 模式 + 自动解析; false / 0 / off → 直接 argv 执行
+// (对齐 py 的 shell=False; 此前 js 侧该配置声明后从未被读取); 其余取值视为显式程序, 可带参数
+// (如 "/data/bin/busybox sh")。exec 维持 /bin/sh 优先, 终端维持 bash → zsh → ash → $SHELL → sh 的既有偏好。
+
+// 简单 POSIX 风格切分 (单双引号与反斜杠转义), 供 EXEC_SHELL 取值与直接执行模式使用
+function splitArgv(str) {
+    const out = [];
+    let cur = '';
+    let has = false;
+    let quote = null;
+    for (let i = 0; i < str.length; i++) {
+        const c = str[i];
+        if (quote) {
+            if (c === quote) { quote = null; continue; }
+            if (c === '\\' && quote === '"' && i + 1 < str.length && '"\\$`'.includes(str[i + 1])) { cur += str[++i]; continue; }
+            cur += c;
+        } else if (c === "'" || c === '"') {
+            quote = c;
+            has = true;
+        } else if (c === '\\' && i + 1 < str.length) {
+            cur += str[++i];
+            has = true;
+        } else if (/\s/.test(c)) {
+            if (has) { out.push(cur); cur = ''; has = false; }
+        } else {
+            cur += c;
+            has = true;
+        }
+    }
+    if (has) out.push(cur);
+    return out;
+}
+
+function isExecutableFile(p) {
+    try { if (!fs.statSync(p).isFile()) return false; } catch (e) { return false; }
+    try { fs.accessSync(p, fs.constants.X_OK); return true; } catch (e) { return false; }
+}
+
+const Shell = {
+    mode: null,          // 'shell' | 'direct' (EXEC_SHELL=false)
+    explicit: null,      // EXEC_SHELL 显式指定: { file, prefixArgs }
+    exec: null,          // exec 接口 / 任务 / 自愈用的 shell 规格
+    terminal: null,      // 终端交互 shell 规格
+    source: 'none',
+    reason: null,
+    _promise: null,      // 首次解析 (含可能的自举等待) 的 single-flight
+    resolvedAt: null,     // 最近一次解析结论的时间; null = 尚无结论或正在解析 (冷却只对已有结论计时)
+
+    // EXEC_SHELL 原始取值 → { mode, explicit? }
+    parseSetting(raw) {
+        const v = String(raw == null ? '' : raw).trim();
+        if (!v || /^(true|1|on)$/i.test(v)) return { mode: 'shell' };
+        if (/^(false|0|off)$/i.test(v)) return { mode: 'direct' };
+        const argv = splitArgv(v);
+        return { mode: 'shell', explicit: argv.length ? { file: argv[0], prefixArgs: argv.slice(1) } : null };
+    },
+
+    // 同步解析系统自带的 shell。deps 仅供单测注入: { env, isExecutable, platform }
+    // 返回是否找到可用 shell; 结果写入 this.exec / this.terminal / this.source / this.reason
+    resolveSync(deps = {}) {
+        const env = deps.env || process.env;
+        const isExecutable = deps.isExecutable || isExecutableFile;
+        const platform = deps.platform || process.platform;
+        const findOnPath = (name) => {
+            for (const dir of String(env.PATH || '').split(path.delimiter)) {
+                if (!dir) continue;
+                const p = path.join(dir, name);
+                if (isExecutable(p)) return p;
+            }
+            return null;
+        };
+        this.exec = null;
+        this.terminal = null;
+        this.source = 'none';
+        this.reason = null;
+
+        // 显式 EXEC_SHELL: 操作者指定即权威 —— 不存在时如实报错, 不回落自举 (避免静默换掉指定程序)
+        if (this.explicit) {
+            if (isExecutable(this.explicit.file)) {
+                this.exec = this.explicit;
+                this.terminal = this.explicit;
+                this.source = 'exec_shell';
+                return true;
+            }
+            this.reason = 'exec_shell_missing: ' + this.explicit.file;
+            return false;
+        }
+
+        if (platform === 'win32') {
+            // Windows: exec 分支仍走 exec() 的缺省 shell (ComSpec), 此处只为终端与 caps 记录。
+            // 环境变量名两种大小写都认 (真实 process.env 在 Windows 上不区分大小写, 注入的普通对象区分)
+            const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+            const systemRoot = env.SystemRoot || 'C:\\Windows';
+            const windowsShells = [
+                path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+                comspec,
+                path.join(systemRoot, 'System32', 'cmd.exe'),
+            ];
+            const term = windowsShells.find((sh) => sh && isExecutable(sh));
+            this.exec = { file: comspec, prefixArgs: [] };
+            this.terminal = { file: term || 'cmd.exe', prefixArgs: [] };
+            this.source = 'path';
+            return true;
+        }
+
+        const sh = ['/bin/sh', '/usr/bin/sh'].find(isExecutable) || findOnPath('sh');
+        const advanced = ['/bin/bash', '/bin/zsh', '/bin/ash'].find(isExecutable);
+        const envShell = env.SHELL && isExecutable(env.SHELL) ? env.SHELL : null;
+        if (sh || advanced || envShell) {
+            this.exec = { file: sh || advanced || envShell, prefixArgs: [] };
+            this.terminal = { file: advanced || envShell || sh, prefixArgs: [] };
+            this.source = 'path';
+            return true;
+        }
+        this.reason = 'no_system_shell';
+        return false;
+    },
+
+    // 自举成功后由 RootfsBootstrap 调用: 整个进程的 shell 换成 rootfs 里的 busybox sh
+    applyRootfs(spec) {
+        this.exec = spec;
+        this.terminal = spec;
+        this.source = 'rootfs';
+        this.reason = null;
+    },
+
+    // 确保 shell 规格已就绪: 首次调用时解析; 系统无 shell 且允许自举时等待 RootfsBootstrap 的结论
+    // (exec / 终端 / 探测到来时都先 await 这里)。deps 仅供单测注入
+    ensure(deps = {}) {
+        if (!this.mode) {
+            const setting = this.parseSetting(deps.rawExecShell !== undefined ? deps.rawExecShell : process.env.EXEC_SHELL);
+            this.mode = setting.mode;
+            this.explicit = setting.explicit || null;
+        }
+        // 上次"无 shell"的结论已过冷却期 → 丢弃缓存, 重新解析 (给自举一次重试机会; 显式 EXEC_SHELL 与直接
+        // 执行模式下系统 shell 本就可用/不需要, 不在此列)
+        if (this._promise && this.resolvedAt !== null && this.source === 'none' && !this.explicit
+            && Date.now() - this.resolvedAt > ROOTFS_RETRY_MS) {
+            this._promise = null;
+        }
+        if (!this._promise) {
+            this.resolvedAt = null;          // 标记进行中: 并发调用共用这一次, 不被冷却条件丢弃
+            this._promise = this._run(deps).then((found) => {
+                this.resolvedAt = Date.now();
+                return found;
+            }).catch((e) => {
+                this.source = 'none';
+                this.reason = 'shell_resolve_error: ' + (e && e.message);
+                Logger.error('[Shell] 解析异常:', e);
+                this.resolvedAt = Date.now();
+                return false;
+            });
+        }
+        return this._promise;
+    },
+
+    // 有上限地等待解析结论: 首次自举要下载解包, 可达分钟级, 不能让 exec / 终端无限期挂着。
+    // 返回 true/false (已得出结论) 或 null (仍在自举, 调用方按"环境尚未就绪"提示)
+    ensureBounded(ms = SHELL_WAIT_MS) {
+        let timer = null;
+        const wait = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+        return Promise.race([this.ensure(), wait]).finally(() => clearTimeout(timer));
+    },
+
+    async _run(deps = {}) {
+        const found = this.resolveSync(deps);
+        if (found) return true;
+        // 系统里没有任何 shell: 终端仍然需要一个 (EXEC_SHELL 直接执行模式只影响 exec) → 尝试从 Alpine
+        // minirootfs 自举 (KISAMA_ROOTFS=off 时其内部直接跳过)。EXEC_SHELL 显式指定时不替换操作者的选择
+        if (this.explicit) return false;
+        const bootstrap = deps.bootstrap || ((opts) => RootfsBootstrap.ensure(opts));
+        await bootstrap({});
+        return !!this.terminal;
+    },
+
+    // exec 接口 / 任务 / 自愈的启动参数: 直接执行模式下把命令切成 argv
+    commandArgv(cmd) {
+        if (this.mode === 'direct') return splitArgv(cmd);
+        if (!this.exec) return null;
+        return [this.exec.file, ...this.exec.prefixArgs, '-c', cmd];
+    },
+
+    // 能力上报 (baseinfo.caps): 每次读取进程内状态, 零探测
+    snapshot() {
+        return {
+            mode: this.mode === 'direct' ? 'direct' : 'shell',
+            shell: this.terminal ? [this.terminal.file, ...this.terminal.prefixArgs].join(' ') : null,
+            source: this.source,
+            reason: this.reason,
+        };
+    },
+
+    // 仅供单测: 清空解析结论, 供下一用例重新解析
+    reset() {
+        this.mode = null;
+        this.explicit = null;
+        this.exec = null;
+        this.terminal = null;
+        this.source = 'none';
+        this.reason = null;
+        this._promise = null;
+        this.resolvedAt = null;
+    },
+};
+
+// exec / 终端等待 shell 解析结论的上限 (ms)
+const SHELL_WAIT_MS = 60 * 1000;
+
+// ==================== 环境自举: Alpine minirootfs (distroless / 无 shell 平台) ====================
+// 系统里找不到任何 shell 时 (distroless 类平台的 /bin 与 /usr/bin 全空), exec 与终端无从谈起。本节按需从
+// Alpine 官方 CDN 下载 minirootfs 到本进程专属目录, 解包后经 musl loader 启动其中的 busybox, 为每个
+// applet 生成包装脚本并前置到 PATH —— 之后 exec / 终端 / systeminformation 的子进程都能照常执行命令。
+//   * 不内嵌任何二进制: 源码保持干净, 依赖互联网; KISAMA_ROOTFS=off 关闭, 也可填整包 URL 覆盖缺省源
+//   * 完整性: 仅 HTTPS (证书校验保持运行时缺省, 不提供关闭开关) + 官方同名 .sha256 旁证文件,
+//     KISAMA_ROOTFS_SHA256 可指定必须匹配的校验值
+//   * musl 动态链接的二进制在 glibc 宿主上不能直接 exec (ELF 解释器 /lib/ld-musl-<arch>.so.1 不存在),
+//     一律经 loader 启动; applet 包装是单行 shebang (busybox 按 argv[0] 的 basename 选 applet),
+//     其余 ELF 二进制要带 --library-path, 用 "<loader> <sh 垫片>" 起一个 ash 再 exec (Debian 13 + uid 65532 实测)
+//   * 扩环境: 终端 / exec 里直接 `apk add <包>` —— apk 包装器固定以自举的 rootfs 为根, 装进来的软件经
+//     regen-wrappers 自动获得同名包装。没有 chroot: 程序读的是宿主的 /etc, 包内绝对路径 shebang 的脚本不可用
+//   * 任何一步失败都只降级为"无 shell + 原因码", 绝不阻塞启动; 下载在后台进行, exec / 终端到来时等待其结论
+const ROOTFS_VERSION = '3.22.8';          // Alpine v3.22 (LTS) 当前最新补丁版
+const ROOTFS_BASE_URL = 'https://dl-cdn.alpinelinux.org/alpine/v3.22/releases';
+const ROOTFS_MAX_BYTES = 64 * 1024 * 1024;
+const ROOTFS_MAX_TAR_BYTES = 512 * 1024 * 1024;   // 解压输出上限
+const ROOTFS_RETRY_MS = 5 * 60 * 1000;           // 自举失败后的重试冷却
+const ROOTFS_TIMEOUT_MS = 180 * 1000;
+const ROOTFS_MARKER = '.agent-rootfs.json';
+const ROOTFS_MUSL_ARCH = { x64: 'x86_64', arm64: 'aarch64' };
+// 宿主上常见的 CA 包路径 (Debian/Ubuntu、RHEL、Alpine、macOS …), 自举后 SSL_CERT_FILE 取第一个存在的
+const ROOTFS_CA_BUNDLES = [
+    '/etc/ssl/certs/ca-certificates.crt',
+    '/etc/pki/tls/certs/ca-bundle.crt',
+    '/etc/ssl/ca-bundle.pem',
+    '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem',
+    '/etc/ssl/cert.pem',
+];
+
+// 写进 ash 脚本的路径一律加单引号 (内部单引号按 POSIX 惯例拆分转义)
+function shellQuote(s) {
+    return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
+// HTTPS 取回内存 (大小上限 + 总超时, 跟随 ≤3 次跳转)。只允许 https: —— 不给明文源留口子
+function httpsFetch(url, opts = {}) {
+    const maxBytes = opts.maxBytes || ROOTFS_MAX_BYTES;
+    const timeoutMs = opts.timeoutMs || ROOTFS_TIMEOUT_MS;
+    const redirects = opts.redirects === undefined ? 3 : opts.redirects;
+    return new Promise((resolve, reject) => {
+        if (!/^https:\/\//i.test(url)) { reject(new Error('只允许 https 源: ' + url)); return; }
+        let req;
+        const finish = (err, data) => { clearTimeout(timer); err ? reject(err) : resolve(data); };
+        const timer = setTimeout(() => { try { req.destroy(new Error('下载超时')); } catch (e) { /* 已结束 */ } }, timeoutMs);
+        try { req = https.get(url, (res) => {
+            const status = res.statusCode || 0;
+            const location = res.headers.location;
+            if ([301, 302, 303, 307, 308].includes(status) && location && redirects > 0) {
+                res.resume();
+                clearTimeout(timer);
+                let next;
+                try { next = new URL(location, url).toString(); } catch (e) { finish(new Error('非法跳转地址')); return; }
+                httpsFetch(next, { maxBytes, timeoutMs, redirects: redirects - 1 }).then(resolve, reject);
+                return;
+            }
+            if (status !== 200) { res.resume(); finish(new Error(`HTTP ${status}`)); return; }
+            const chunks = [];
+            let total = 0;
+            res.on('data', (c) => {
+                total += c.length;
+                if (total > maxBytes) { try { req.destroy(new Error('响应超过大小上限')); } catch (e) { /* 已结束 */ } return; }
+                chunks.push(c);
+            });
+            res.on('end', () => finish(null, Buffer.concat(chunks)));
+            res.on('error', finish);
+        }); } catch (e) { finish(e); return; }
+        req.on('error', finish);
+    });
+}
+
+// .sha256 旁证文件内容 ("<64位hex>  <文件名>") → 小写 hex; 无法解析返回 null
+function parseSha256File(text) {
+    const m = /^([0-9a-f]{64})/i.exec(String(text || '').trim());
+    return m ? m[1].toLowerCase() : null;
+}
+
+// .tar.gz → tar: 带解压输出上限 (gzip 炸弹防线; 官方 minirootfs 解压后仅数 MiB)。已是裸 tar 则原样返回
+function rootfsInflate(buf) {
+    if (buf.length < 2 || buf[0] !== 0x1f || buf[1] !== 0x8b) return buf;
+    return zlib.gunzipSync(buf, { maxOutputLength: ROOTFS_MAX_TAR_BYTES });
+}
+
+// 最小 tar 解包 (ustar / GNU 长文件名 / pax 头跳过): 只创建普通文件、目录与符号链接; 拒绝 .. 与绝对路径,
+// 绝对链接目标重写为根内相对 (搬迁后的 rootfs 里 "bin/sh -> /bin/busybox" 这类绝对链接会指向宿主),
+// 权限去掉 setuid/setgid/sticky 位。返回统计 { files, dirs, links, skipped }
+function rootfsExtractTar(buf, dest, io) {
+    const fsp = io || fs;
+    const stats = { files: 0, dirs: 0, links: 0, skipped: 0 };
+    // 相对路径是否指向 dest 之外
+    const outside = (rel) => rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+    // 条目名 / 链接目标 → 目标绝对路径; 含 .. 或逃出 dest 时返回 null
+    const targetOf = (name) => {
+        const parts = [];
+        for (const seg of String(name || '').replace(/\\/g, '/').split('/')) {
+            if (!seg || seg === '.') continue;
+            if (seg === '..') return null;
+            parts.push(seg);
+        }
+        if (!parts.length) return null;
+        const abs = path.join(dest, ...parts);
+        return outside(path.relative(dest, abs)) ? null : abs;
+    };
+    const field = (h, start, len) => h.toString('utf8', start, start + len).replace(/\0[\s\S]*$/, '');
+    let off = 0;
+    let longName = null;
+    let longLink = null;
+    while (off + 512 <= buf.length) {
+        const h = buf.subarray(off, off + 512);
+        if (h.every((b) => b === 0)) break;   // 结尾全零块
+        const size = parseInt(field(h, 124, 12).trim(), 8) || 0;
+        const type = String.fromCharCode(h[156] || 48);
+        const dataOff = off + 512;
+        const padded = Math.ceil(size / 512) * 512;
+        const data = () => buf.toString('utf8', dataOff, dataOff + size).replace(/\0[\s\S]*$/, '');
+        if (type === 'L') { longName = data(); }
+        else if (type === 'K') { longLink = data(); }
+        else if (type !== 'x' && type !== 'g') {           // pax 头只跳过
+            const prefix = field(h, 345, 155);
+            const name = longName || (prefix ? prefix.replace(/\/$/, '') + '/' + field(h, 0, 100) : field(h, 0, 100));
+            const linkname = longLink || field(h, 157, 100);
+            const target = targetOf(name);
+            if (!target) {
+                // "./" 这类指根目录自身的目录条目无需创建 (解包目标就是它); 其余一律视为非法条目
+                if (type !== '5') stats.skipped++;
+            } else if (type === '5') {
+                fsp.mkdirSync(target, { recursive: true });
+                stats.dirs++;
+            } else if (type === '2') {
+                // 绝对目标重写为根内相对; 相对目标不得逃出 dest
+                let lt = linkname;
+                if (linkname.startsWith('/')) {
+                    const abs = targetOf(linkname);
+                    if (!abs) { stats.skipped++; lt = null; } else { lt = path.relative(path.dirname(target), abs); }
+                } else if (lt) {
+                    const resolved = path.resolve(path.dirname(target), lt);
+                    if (outside(path.relative(dest, resolved))) { stats.skipped++; lt = null; }
+                }
+                if (lt) {
+                    fsp.mkdirSync(path.dirname(target), { recursive: true });
+                    try { fsp.unlinkSync(target); } catch (e) { /* 不存在 */ }
+                    fsp.symlinkSync(lt, target);
+                    stats.links++;
+                }
+        } else if (type === '0' || type === '\0' || type === '7') {
+            fsp.mkdirSync(path.dirname(target), { recursive: true });
+            const mode = parseInt(field(h, 100, 8).trim(), 8) || 0;
+            fsp.writeFileSync(target, buf.subarray(dataOff, dataOff + size), { mode: (mode & 0o111) ? 0o755 : 0o644 });
+            stats.files++;
+        } else if (type === '1' && linkname) {
+            // 硬链接: 目标必须是已解出的根内普通文件 → 以副本落地 (跨候选目录搬迁后硬链接关系不再有意义)
+            const src = targetOf(linkname);
+            if (!src || !fsp.existsSync(src)) {
+                stats.skipped++;
+            } else {
+                fsp.mkdirSync(path.dirname(target), { recursive: true });
+                fsp.copyFileSync(src, target);
+                stats.files++;
+            }
+            } else {
+                stats.skipped++;    // 设备节点 / 管道 / 其它特殊类型: 不创建 (非 root 也创建不了)
+            }
+            longName = null;
+            longLink = null;
+        }
+        off = dataOff + padded;
+    }
+    return stats;
+}
+
+const RootfsBootstrap = {
+    state: 'idle',        // idle | disabled | pending | ready | failed
+    reason: null,         // 非 ready 时的原因码 (caps 上报)
+    detail: null,         // 失败时的错误原文 (日志用)
+    dir: null,            // 自举目录 (rootfs/、bin/、sh 垫片与 marker 所在)
+    binDir: null,         // 包装脚本目录 (已前置到 PATH)
+    shim: null,           // 通用 ELF 包装用的 sh 垫片
+    applets: [],          // 已生成包装的 applet 名
+    rootfs: null,
+    loader: null,
+    busybox: null,
+    version: null,
+    sha256: null,          // 实际落地的整包 sha256 (marker 同值)
+    failedAt: null,        // 最近一次失败结论的时间; null = 尚无结论或正在进行 (冷却只对已有结论计时)
+    _promise: null,
+
+    enabled(env = process.env) { return String(env.KISAMA_ROOTFS || '').trim().toLowerCase() !== 'off'; },
+
+    // 缺省源随架构推导; KISAMA_ROOTFS 填的是 https URL 时整包覆盖
+    sourceUrl(env = process.env) {
+        const custom = String(env.KISAMA_ROOTFS || '').trim();
+        if (/^https:\/\//i.test(custom)) return { url: custom, version: 'custom' };
+        const arch = ROOTFS_MUSL_ARCH[process.arch];
+        if (!arch) return null;
+        return {
+            url: `${ROOTFS_BASE_URL}/${arch}/alpine-minirootfs-${ROOTFS_VERSION}-${arch}.tar.gz`,
+            version: ROOTFS_VERSION,
+        };
+    },
+
+    shellSpec() {
+        return (this.loader && this.busybox) ? { file: this.loader, prefixArgs: [this.busybox, 'sh'] } : null;
+    },
+
+    caps() {
+        return { state: this.state, version: this.version, reason: this.state === 'ready' ? null : this.reason, dir: this.dir };
+    },
+
+    // 仅供单测: 清空自举状态
+    reset() {
+        this.state = 'idle';
+        this.reason = null;
+        this.detail = null;
+        this.dir = null;
+        this.binDir = null;
+        this.shim = null;
+        this.applets = [];
+        this.rootfs = null;
+        this.loader = null;
+        this.busybox = null;
+        this.version = null;
+        this.sha256 = null;
+        this.failedAt = null;
+        this._promise = null;
+    },
+
+    // 触发 (single-flight, 成败都缓存在进程内): 成功时 shell 已切换为 rootfs 的 busybox sh。deps 仅供单测注入。
+    // 失败后不是永久判死: 冷却 ROOTFS_RETRY_MS 之后的下一次调用重试 (容器启动初期网络未就绪、CDN 抖动时自愈)
+    ensure(deps = {}) {
+        if (this.state === 'ready') return Promise.resolve(true);
+        if (this._promise && this.failedAt !== null && this.state !== 'disabled' && Date.now() - this.failedAt > ROOTFS_RETRY_MS) this._promise = null;
+        if (!this._promise) {
+            this.failedAt = null;           // 标记进行中
+            this._promise = this._run(deps).then((ok) => {
+                if (!ok) this.failedAt = Date.now();
+                return ok;
+            }).catch((e) => {
+                this.state = 'failed';
+                this.reason = 'rootfs_error';
+                this.detail = String(e && e.message);
+                this.failedAt = Date.now();
+                Logger.error('[Rootfs] 自举异常:', e);
+                return false;
+            });
+        }
+        return this._promise;
+    },
+
+    async _run(deps = {}) {
+        const env = deps.env || process.env;
+        if (!this.enabled(env)) {
+            this.state = 'disabled';
+            this.reason = 'rootfs_disabled';
+            Logger.info('[Rootfs] KISAMA_ROOTFS=off, 环境自举已关闭');
+            return false;
+        }
+        const source = this.sourceUrl(env);
+        if (!source) {
+            this.state = 'failed';
+            this.reason = 'rootfs_arch_unsupported';
+            this.detail = process.arch;
+            Logger.warn(`[Rootfs] 架构 ${process.arch} 无对应 minirootfs, 跳过自举`);
+            return false;
+        }
+        this.state = 'pending';
+        this.reason = null;
+        this.detail = null;
+        const started = Date.now();
+        try {
+            await this._bootstrap(source, deps);
+        } catch (e) {
+            this.state = 'failed';
+            if (!this.reason) this.reason = 'rootfs_failed';
+            this.detail = String(e && e.message);
+            Logger.error(`[Rootfs] 自举失败 (${this.reason}): ${this.detail}`);
+            return false;
+        }
+        this.state = 'ready';
+        this.reason = null;
+        Logger.info(`[Rootfs] 自举完成: ${this.dir} (Alpine ${this.version}, ${((Date.now() - started) / 1000).toFixed(1)}s)`);
+        return true;
+    },
+
+    fail(code, message) {
+        this.reason = code;
+        throw new Error(message);
+    },
+
+    // 候选自举目录: KISAMA_ROOTFS_DIR 指定 → <DATA>/kisama-rootfs → $XDG_CACHE_HOME / $HOME/.cache / 系统临时目录。
+    // <DATA> = 协议目录 (管理器拉起时) 或任务库所在目录; 两者都没有 (KSTORE=off 且非托管) 时跳过这一级。
+    // 已存在的目录必须属于当前用户 (公共临时目录下固定名字的目录可能被他人预建或做成符号链接)
+    candidateDirs(io, env) {
+        const e = env || process.env;
+        const explicit = String(e.KISAMA_ROOTFS_DIR || '').trim();
+        if (explicit) return [path.resolve(explicit)];
+        return agentDataDirs(e).map((b) => path.join(b, 'kisama-rootfs'));
+    },
+
+    // 目录可建、可写且属于当前用户 → true; 否则返回原因文本
+    prepareDir(dir, io = fs) {
+        try {
+            io.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        } catch (e) { return 'mkdir ' + (e.code || e.message); }
+        try {
+            const st = io.statSync(dir);
+            if (!st.isDirectory()) return 'not a directory';
+            if (process.geteuid && st.uid !== process.geteuid()) return 'owned by uid ' + st.uid;
+        } catch (e) { return 'stat ' + (e.code || e.message); }
+        try {
+            const probe = path.join(dir, `.probe-${process.pid}`);
+            io.writeFileSync(probe, '');
+            io.unlinkSync(probe);
+        } catch (e) { return 'write ' + (e.code || e.message); }
+        return null;
+    },
+
+    // 下载 + 校验 → { tarball, sha256 }。完整性依赖二选一 (都在则都必须对得上): 官方同名 .sha256 旁证,
+    // 或操作者给的 KISAMA_ROOTFS_SHA256; 两者都没有则拒绝 —— 不做无校验的下载执行
+    async _download(source, deps, pin) {
+        const fetch = deps.fetch || httpsFetch;
+        let tarball;
+        try {
+            tarball = await fetch(source.url);
+        } catch (e) { this.fail('rootfs_download_failed', `${source.url}: ${e && e.message}`); }
+        const sha256 = crypto.createHash('sha256').update(tarball).digest('hex');
+        let sidecar = null;
+        try { sidecar = parseSha256File(String(await fetch(source.url + '.sha256'))); } catch (e) { sidecar = null; }
+        if (pin && pin !== sha256) this.fail('rootfs_checksum_mismatch', `sha256 ${sha256} 与 KISAMA_ROOTFS_SHA256 不符`);
+        if (!sidecar && !pin) {
+            this.fail('rootfs_checksum_unavailable', '官方 .sha256 旁证文件无法获取或解析 (自定义源可设 KISAMA_ROOTFS_SHA256)');
+        }
+        if (sidecar && sidecar !== sha256) this.fail('rootfs_checksum_mismatch', `sha256 ${sha256} 与官方旁证 ${sidecar} 不符`);
+        return { tarball, sha256 };
+    },
+
+    // 目录形态是否容得下 shebang 包装: 内核对解释器路径 (≤127 字节) 与整行 (≤256 字节) 都有上限, 且 shebang
+    // 里的路径无法加引号 —— 含空白的路径直接不可用。可用返回 null, 否则返回原因码
+    pathProblem(dir) {
+        const rootfs = path.join(dir, 'rootfs');
+        const loader = path.join(rootfs, 'lib', `ld-musl-${ROOTFS_MUSL_ARCH[process.arch]}.so.1`);
+        const fits = (arg) => Buffer.byteLength(loader) <= 127 && Buffer.byteLength(`#!${loader} ${arg}`) <= 200;
+        if (/\s/.test(dir)) return 'rootfs_path_invalid';
+        if (!fits(path.join(rootfs, 'bin', 'busybox')) || !fits(path.join(dir, 'sh'))) return 'rootfs_path_too_long';
+        return null;
+    },
+
+    async _bootstrap(source, deps = {}) {
+        const io = deps.io || fs;
+        const env = deps.env || process.env;
+        const run = deps.run || ((file, args) => spawnSync(file, args, { encoding: 'utf8', timeout: 20000 }));
+        const extract = deps.extract || rootfsExtractTar;
+        const muslArch = ROOTFS_MUSL_ARCH[process.arch];
+        const pin = String(env.KISAMA_ROOTFS_SHA256 || '').trim().toLowerCase();
+        const candidates = this.candidateDirs(io, env);
+        const markerOf = (dir) => {
+            try { return JSON.parse(io.readFileSync(path.join(dir, ROOTFS_MARKER), 'utf8')); } catch (e) { return null; }
+        };
+        // marker 记录的来源与校验值都对得上、且 rootfs 目录还在 → 直接复用已解包内容 (免下载)
+        const reusable = (dir) => {
+            const m = markerOf(dir);
+            return !!(m && m.url === source.url && (!pin || m.sha256 === pin) && io.existsSync(path.join(dir, 'rootfs')));
+        };
+        // 惰性下载: 首个需要解包的候选目录触发, 各候选目录共用同一份
+        let download = null;
+        const getDownload = () => (download || (download = this._download(source, deps, pin)));
+
+        // 逐候选目录尝试: 不可写 / 路径形态不可用 / 挂载 noexec 都换下一个。下载与校验的失败与目录无关, 直接抛出
+        const rejected = [];
+        for (const dir of candidates) {
+            const problem = this.pathProblem(dir) || this.prepareDir(dir, io);
+            if (problem) { rejected.push({ dir, code: problem }); continue; }
+            const rootfs = path.join(dir, 'rootfs');
+            let sha256 = null;
+            if (reusable(dir)) {
+                sha256 = markerOf(dir).sha256;
+            } else {
+                // 下载 / 校验失败与目录无关: 不换目录重试 (换目录只会重复下载同一个坏包), 异常直接上抛
+                const payload = await getDownload();
+                // 解包到临时目录后整体换入 (解到一半失败不会留下"看似完整"的 rootfs)
+                const staging = path.join(dir, `rootfs.staging-${process.pid}`);
+                try { io.rmSync(staging, { recursive: true, force: true }); } catch (e) { /* 不存在 */ }
+                let stats = null;
+                try {
+                    stats = extract(rootfsInflate(payload.tarball), staging, io);
+                    if (!stats.files) throw new Error('解包结果不含任何文件');
+                    io.rmSync(rootfs, { recursive: true, force: true });
+                    io.renameSync(staging, rootfs);
+                } catch (e) {
+                    try { io.rmSync(staging, { recursive: true, force: true }); } catch (e2) { /* 忽略 */ }
+                    rejected.push({ dir, code: 'rootfs_extract_failed', detail: e.code || e.message });
+                    continue;
+                }
+                sha256 = payload.sha256;
+            }
+
+            // 定位 loader 与 busybox 并试跑: 目录挂载为 noexec 时 spawn 以 EACCES 失败 → 换下一个候选目录
+            const loader = path.join(rootfs, 'lib', `ld-musl-${muslArch}.so.1`);
+            const busybox = path.join(rootfs, 'bin', 'busybox');
+            if (!io.existsSync(loader) || !io.existsSync(busybox)) {
+                rejected.push({ dir, code: 'rootfs_incomplete' });
+                continue;
+            }
+            const trial = run(loader, [busybox, 'sh', '-c', 'exit 0']);
+            if (trial.error || trial.status !== 0) {
+                rejected.push({
+                    dir,
+                    code: trial.error && trial.error.code === 'EACCES' ? 'rootfs_noexec' : 'rootfs_exec_failed',
+                    detail: String((trial.error && trial.error.message) || `exit ${trial.status} ${trial.stderr || ''}`).trim(),
+                });
+                continue;
+            }
+            this.dir = dir;
+            this.rootfs = rootfs;
+            this.loader = loader;
+            this.busybox = busybox;
+            this.sha256 = sha256;
+            this.version = source.version;
+            break;
+        }
+        if (!this.loader) {
+            const codes = rejected.map((r) => r.code);
+            const reason = codes.length && codes.every((c) => !c.startsWith('rootfs_')) ? 'rootfs_no_writable_dir'
+                : codes.includes('rootfs_noexec') ? 'rootfs_noexec'
+                    : (codes.find((c) => c.startsWith('rootfs_')) || 'rootfs_no_writable_dir');
+            this.fail(reason, rejected.length
+                ? '没有可用的自举目录: ' + rejected.map((r) => `${r.dir} (${r.code}${r.detail ? ': ' + r.detail : ''})`).join('; ')
+                : '没有候选自举目录');
+        }
+
+        // 包装: sh 垫片 + 每个 applet 一个单行 shebang 脚本, 前置到 PATH; 其余 ELF (含 apk) 走通用包装
+        const listed = run(this.loader, [this.busybox, '--list']);
+        const applets = String(listed.stdout || '').split('\n').map((s) => s.trim()).filter((s) => /^[\w.+-]+$/.test(s));
+        if (!applets.length) this.fail('rootfs_applets_unavailable', 'busybox --list 无输出');
+        this.wrapApplets(io, applets);
+        this.writeRuntimeScripts(io);
+        // 已装过软件的 rootfs 复用时, 为包内 ELF 恢复包装 (启动期 wrapApplets 会把同名包装写回 applet 形态)
+        const regen = run(this.loader, [this.busybox, 'sh', path.join(this.dir, 'libexec', 'regen-wrappers')]);
+        if (regen.error || regen.status !== 0) {
+            Logger.warn(`[Rootfs] 包装脚本重生成未成功: ${String((regen.error && regen.error.message) || regen.stderr || '').trim()}`);
+        }
+        this.applyEnv(env);
+
+        // marker (记录来源与校验值; 下次启动直接复用)
+        io.writeFileSync(path.join(this.dir, ROOTFS_MARKER), JSON.stringify({ url: source.url, sha256: this.sha256, arch: muslArch, at: Date.now() }));
+        Shell.applyRootfs(this.shellSpec());
+    },
+
+    // 包装脚本: sh 垫片 (符号链接 → busybox, 供 "#!<loader> <sh 垫片>" 形态的两行包装起 ash) 与每个 applet 一个
+    // 单行 shebang 脚本。路径形态 (长度 / 含空白) 已在 pathProblem 里校验过
+    wrapApplets(io, applets) {
+        const binDir = path.join(this.dir, 'bin');
+        const shim = path.join(this.dir, 'sh');
+        const line = `#!${this.loader} ${this.busybox}`;
+        io.mkdirSync(binDir, { recursive: true, mode: 0o700 });
+        try { io.unlinkSync(shim); } catch (e) { /* 不存在 */ }
+        io.symlinkSync(this.busybox, shim);
+        for (const a of applets) {
+            io.writeFileSync(path.join(binDir, a), line + '\n', { mode: 0o755 });
+        }
+        this.binDir = binDir;
+        this.shim = shim;
+        this.applets = applets;
+        return applets.length;
+    },
+
+    // apk 专用包装器与其余 ELF 的通用包装 (两行脚本: 经 loader 起 ash, 再带 --library-path 执行目标 ELF)。
+    // 全部落在自举目录内, 内容只有路径与固定命令, 不含任何来自请求方的输入
+    writeRuntimeScripts(io) {
+        const dir = this.dir;
+        const rootfs = this.rootfs;
+        const loader = this.loader;
+        const libp = `${rootfs}/lib:${rootfs}/usr/lib`;
+        const libexec = path.join(dir, 'libexec');
+        const binDir = path.join(dir, 'bin');
+        const envSh = path.join(libexec, 'env.sh');
+        const regen = path.join(libexec, 'regen-wrappers');
+        const shimLine = `#!${loader} ${path.join(dir, 'sh')}`;
+        const loadEnv = `[ -f "${envSh}" ] && . "${envSh}"`;
+        const ELF_DIRS = 'bin sbin usr/bin usr/sbin usr/local/bin usr/local/sbin';
+        io.mkdirSync(libexec, { recursive: true, mode: 0o700 });
+        io.writeFileSync(path.join(libexec, 'elf-magic'), Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+
+        // env.sh: TLS 信任库。rootfs 里的 curl / git / python / apk 走 OpenSSL, 其编译期缺省证书路径在宿主上
+        // 未必存在 → 未设置 SSL_CERT_FILE 时依次取宿主 CA 包、rootfs 内 CA 包 (apk add ca-certificates 之后)
+        io.writeFileSync(envSh, [
+            '# kisama: 包装脚本共用的环境补丁',
+            'if [ -z "$SSL_CERT_FILE" ]; then',
+            `  for c in ${ROOTFS_CA_BUNDLES.map(shellQuote).join(' ')} ${shellQuote(`${rootfs}/etc/ssl/certs/ca-certificates.crt`)}; do`,
+            '    if [ -f "$c" ]; then SSL_CERT_FILE="$c"; export SSL_CERT_FILE; break; fi',
+            '  done',
+            'fi',
+        ].join('\n') + '\n', { mode: 0o644 });
+
+        // regen-wrappers: 为 rootfs 内可执行目录下的 ELF 文件生成通用包装, 并为"指向 ELF 的符号链接"
+        // (python3 -> python3.12) 建同名相对链接。一律经 loader 显式调 busybox, 不依赖 PATH。
+        // 只认 ELF 魔数 (与 elf-magic 逐字节比对); 已有的同名包装 (applet) 不动; apk 自身由专用包装器负责。
+        // 清单 wrapped.list 记录生成过的包装与链接, 目标已被 apk del 掉的随之移除 (名字与 applet 相同的恢复成 applet 包装)
+        io.writeFileSync(regen, [
+            shimLine,
+            '# kisama: apk 之后由 apk 包装器调用, 启动自举时也跑一遍',
+            `ROOTFS=${shellQuote(rootfs)}`,
+            `LOADER=${shellQuote(loader)}`,
+            `DIR=${shellQuote(dir)}`,
+            `LIBP=${shellQuote(libp)}`,
+            `APPLINE=${shellQuote(`#!${loader} ${this.busybox}`)}`,
+            `APPLETS=${shellQuote(this.applets.join(' '))}`,
+            'BINDIR="$DIR/bin"',
+            'LIST="$DIR/libexec/wrapped.list"',
+            'bb() { "$LOADER" "$ROOTFS/bin/busybox" "$@"; }',
+            '# 1. 清理: 清单里目标已不存在的包装 / 链接',
+            'if [ -f "$LIST" ]; then',
+            '  while read -r kind name target; do',
+            '    if [ -n "$name" ] && [ ! -f "$target" ]; then',
+            '      bb rm -f "$BINDIR/$name"',
+            '      case " $APPLETS " in *" $name "*) printf \'%s\\n\' "$APPLINE" > "$BINDIR/$name" && bb chmod 755 "$BINDIR/$name" ;; esac',
+            '    fi',
+            '  done < "$LIST"',
+            'fi',
+            ': > "$LIST" || exit 1',
+            '# 2. ELF 本体 → 两行包装 (先起 ash 加载环境补丁, 再带库路径执行目标)',
+            `for d in ${ELF_DIRS}; do`,
+            '  [ -d "$ROOTFS/$d" ] || continue',
+            '  for f in "$ROOTFS/$d"/*; do',
+            '    [ ! -L "$f" ] && [ -f "$f" ] || continue',
+            '    bb head -c 4 "$f" 2>/dev/null | bb cmp -s - "$DIR/libexec/elf-magic" || continue',
+            '    name="${f##*/}"',
+            '    [ "$name" = apk ] && continue',
+            `    { printf '#!%s %s\\n' "$LOADER" "$DIR/sh"; printf '%s\\n' ${shellQuote(loadEnv)}; printf 'exec "%s" --library-path "%s" "%s" "$@"\\n' "$LOADER" "$LIBP" "$f"; } > "$BINDIR/$name.new" || continue`,
+            '    bb chmod 755 "$BINDIR/$name.new" && bb mv -f "$BINDIR/$name.new" "$BINDIR/$name" && echo "elf $name $f" >> "$LIST"',
+            '  done',
+            'done',
+            '# 3. 符号链接 → 带包装的 ELF (python3 -> python3.12): 包装目录里建同名相对链接',
+            `for d in ${ELF_DIRS}; do`,
+            '  [ -d "$ROOTFS/$d" ] || continue',
+            '  for f in "$ROOTFS/$d"/*; do',
+            '    [ -L "$f" ] || continue',
+            '    name="${f##*/}"',
+            '    [ "$name" = apk ] && continue',
+            '    [ -e "$BINDIR/$name" ] && continue',
+            '    t="$f"; i=0',
+            '    while [ -L "$t" ] && [ "$i" -lt 8 ]; do',
+            '      lt="$(bb readlink "$t")"',
+            '      case "$lt" in /*) t="$ROOTFS$lt" ;; *) t="$(bb dirname "$t")/$lt" ;; esac',
+            '      i=$((i + 1))',
+            '    done',
+            '    tname="${t##*/}"',
+            '    [ -f "$BINDIR/$tname" ] || continue',
+            '    bb ln -sf "$tname" "$BINDIR/$name" && echo "link $name $t" >> "$LIST"',
+            '  done',
+            'done',
+            'exit 0',
+        ].join('\n') + '\n', { mode: 0o755 });
+
+        // apk 包装器: 包管理器固定以自举的 rootfs 为根 —— apk 缺省把 / 当系统根, agent 以 root 运行的主机上
+        // 不加约束会把 Alpine 的包装进宿主。add 追加 --no-scripts --no-chown, del / fix / upgrade 只追加
+        // --no-scripts (--no-chown 是 add 独有的安装选项, 其余子命令报 unrecognized option; apk-tools 2.14 实测)。
+        // 包命令成功后重生成包装, 装进来的软件即可按名字直接调用
+        io.writeFileSync(path.join(binDir, 'apk'), [
+            shimLine,
+            loadEnv,
+            `ROOTFS=${shellQuote(rootfs)}`,
+            `LOADER=${shellQuote(loader)}`,
+            'for a in "$@"; do',
+            '  case "$a" in --root|--root=*|-R|-R?*) echo "apk: 包装器固定以自举的 rootfs 为根, 不接受 --root ($ROOTFS)" >&2; exit 2 ;; esac',
+            'done',
+            'MODE=',
+            'for a in "$@"; do',
+            '  case "$a" in add|del|fix|upgrade) MODE="$a"; break ;; esac',
+            'done',
+            'EXTRA=',
+            'case "$MODE" in',
+            '  add) EXTRA="--no-scripts --no-chown" ;;',
+            '  del|fix|upgrade) EXTRA="--no-scripts" ;;',
+            'esac',
+            `"$LOADER" --library-path ${shellQuote(libp)} "$ROOTFS/sbin/apk" --root "$ROOTFS" $EXTRA "$@"`,
+            'rc=$?',
+            'if [ "$rc" -eq 0 ]; then',
+            `  "$LOADER" "$ROOTFS/bin/busybox" sh ${shellQuote(regen)} \\`,
+            '    || echo "apk: 包装脚本重生成失败, 新装的软件可能无法按名字直接调用 (apk 未受影响)" >&2',
+            'fi',
+            'exit $rc',
+        ].join('\n') + '\n', { mode: 0o755 });
+    },
+
+    // 自举结果对整个进程生效: 包装目录前置到 PATH, SHELL 指向其中的 sh; 之后的子进程 (exec / 终端 /
+    // systeminformation 的 cat、ps、df …) 都按名字找得到命令
+    applyEnv(env = process.env) {
+        const binDir = this.binDir;
+        const current = String(env.PATH || '');
+        if (!current.split(path.delimiter).includes(binDir)) {
+            env.PATH = binDir + path.delimiter + (current || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin');
+        }
+        env.SHELL = path.join(binDir, 'sh');
+        // 宿主有 CA 包且未显式设置时补 SSL_CERT_FILE: rootfs 里的 TLS 程序 (apk / curl …) 才能验签
+        if (!env.SSL_CERT_FILE) {
+            const bundle = ROOTFS_CA_BUNDLES.find((p) => fs.existsSync(p));
+            if (bundle) env.SSL_CERT_FILE = bundle;
+        }
+    },
+};
+
+// 环境能力快照 (baseinfo.caps, docs/API.MD 4.1 / 4.4.2): 全部是进程内状态的一次读取, 零探测 ——
+// shell / 自举 / PTY 选择的结论一经得出就缓存在各自模块里, 这里只是拼装。部署到新平台时一眼能看出
+// "哪条路通、哪条路不通、为什么"
+function hostCapabilities() {
+    const sh = Shell.snapshot();
+    const selectionDeferred = process.platform === 'linux' || isBunRuntime();
+    const ptyState = pty ? 'ready' : (ptyUnavailableReason ? 'unavailable' : (selectionDeferred ? 'pending' : 'unavailable'));
+    return {
+        runtime: isBunRuntime() ? 'bun' : 'node',
+        runtime_version: process.versions.bun || process.versions.node,
+        shell: sh.shell,
+        shell_mode: sh.mode,
+        shell_source: sh.source,
+        shell_reason: sh.reason,
+        pty: ptyImplName,
+        pty_state: ptyState,
+        pty_reason: pty ? null : (ptyUnavailableReason ? 'pty_unavailable' : null),
+        rootfs: RootfsBootstrap.caps(),
+        pty_deps: { state: _ptyDepsState, dir: _ptyDepsDir },
+        managed: !!__kisamaMgr.dir(),
+        persistent: !!(TaskStore.state && TaskStore.state.enabled),
+    };
+}
+
+// 启动时的一行环境汇总 (INFO 级): 与 caps 同源, 便于在部署日志里直接看到受限平台的降级结论
+function logEnvironmentSummary() {
+    try {
+        const c = hostCapabilities();
+        Logger.info(`[env] runtime=${c.runtime}@${c.runtime_version} shell=${c.shell || '(none)'}`
+            + ` source=${c.shell_source}${c.shell_reason ? '(' + c.shell_reason + ')' : ''}`
+            + ` pty=${c.pty || c.pty_state}${c.pty_reason ? '(' + c.pty_reason + ')' : ''}`
+            + ` rootfs=${c.rootfs.state}${c.rootfs.reason ? '(' + c.rootfs.reason + ')' : ''}`
+            + ` managed=${c.managed} persistent=${c.persistent}`);
+    } catch (e) { Logger.debug('[env] 汇总输出失败:', e); }
 }
 // ============================================================================
 // 📦 Pydantic 响应模型定义 (用于生成文档示例和数据验证)
@@ -1496,7 +2741,7 @@ class HubRegisterError extends Error {
 // ============================================================================
 class Config {
   static Rtimeout = parseInt(process.env.EXEC_TIMEOUT || '30');
-  static EXEC_SHELL_MODE = (process.env.EXEC_SHELL || 'true').toLowerCase() === 'true';
+  // EXEC_SHELL 的语义与解析统一在 Shell (见 "Shell 解析" 一节): 此前这里的 EXEC_SHELL_MODE 声明后从未被读取
   static DEBUG = (process.env.DEBUG || 'false').toLowerCase() === 'true';
   static TIMESTAMP_WINDOW = parseInt(process.env.TIMESTAMP_WINDOW || '3600');
   // 日志级别 (0=DEBUG/1=INFO/2=WARN/3=ERROR): LOG_LEVEL 环境变量控制, 缺省 3=只输出错误;
@@ -1576,7 +2821,7 @@ class Config {
   static DNS_MODE = (process.env.KISAMA_DNS || 'off').trim().toLowerCase();
   static DOH_SERVERS = (process.env.KISAMA_DOH_SERVERS || '').trim();
   static DOH_SERVERS_DEFAULT = ['https://223.5.5.5/resolve', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/resolve'];
-  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.3-js';
+  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.4-js';
   static SESSION_KEY = crypto.randomBytes(32).toString('base64');
   // static SESSION_KEY =""
   static NOISE_KEYS_INTERNAL = NoiseKeyGenerator.generatePair();
@@ -2710,14 +3955,116 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
     return {
       arch: os.arch() || '',
       cpu_cores: cpu.cores || 0,
-      cpu_name: cpu.brand || '',
+      cpu_name: SystemInfoCollector.resolveCpuName(cpu, SystemInfoCollector._procCpuInfoModelName()),
       gpu_name: '',
-      os: `${osInfo.distro || ''} ${osInfo.release || ''}`.trim(),
+      os: SystemInfoCollector.resolveOsName(osInfo, SystemInfoCollector._osReleaseText()),
       kernel_version: osInfo.kernel || '',
       version: Config.AGENT_VERSION,
       virtualization: virtualization,
       marks: this.detectMarks()
     };
+  }
+
+  // CPU 名称兜底 (docs/API.MD 4.1): systeminformation 的 cpuBrandManufacturer 会无条件丢掉 brand 首词
+  // (它假设首词是厂商名, 如 "AMD EPYC 9654 96-Core Processor" → "EPYC 9654 96-Core Processor")。在
+  // 只报两词的虚拟化平台 (/proc/cpuinfo 的 model name 就是 "AMD EPYC", 无具体 SKU, 如 Prisma Compute 的
+  // Unikraft 微虚机) 上, 该规则会把厂商名也丢掉 → "EPYC"。此处用 /proc/cpuinfo 的 model name 原串兜底:
+  //   1. si.cpu().brand 为空 → 用 model name 原串 (非 Linux 或无 model name 时返回 '');
+  //   2. brand 是"被剥掉厂商前缀后的裸型号" (manufacturer + ' ' + brand === model name, 且 brand 只有一个词
+  //      —— 含空格或数字说明带 SKU/型号信息, 不属被误剥) → 返回 model name 原串 (如 "AMD EPYC", 对齐
+  //      py/go 端直读 /proc/cpuinfo 的结果);
+  //   3. 其余情况保持 si.cpu().brand 不变 (常规主机回归零变化)。
+  // 纯函数, 供单测直接注入。
+  static resolveCpuName(cpu, procModelName) {
+    const brand = String((cpu && cpu.brand) || '').trim();
+    const raw = String(procModelName || '').trim();
+    if (!brand) return raw;
+    if (!raw) return brand;
+    const manufacturer = String((cpu && cpu.manufacturer) || '').trim();
+    const norm = (s) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (norm(raw) === norm(brand)) return raw;
+    if (manufacturer && /^[^\s\d]+$/.test(brand)) {
+      if (norm(raw) === norm(manufacturer) + ' ' + norm(brand)) return raw;
+    }
+    return brand;
+  }
+
+  // /proc/cpuinfo 的 model name 原串 (Linux; 文件缺失/不可读/无该字段时返回 '')
+  static _procCpuInfoModelName() {
+    if (process.platform !== 'linux') return '';
+    try {
+      const text = fs.readFileSync(path.join(SystemInfoCollector.MARKS_PROC_ROOT, 'cpuinfo'), 'utf8');
+      for (const line of text.split('\n')) {
+        const m = /^\s*model name\s*:\s*(.+?)\s*$/.exec(line);
+        if (m) return m[1];
+      }
+    } catch (e) { Logger.debug(`读取 /proc/cpuinfo 失败: ${e.message}`, 1); }
+    return '';
+  }
+
+  // OS 名称兜底 (docs/API.MD 4.1): systeminformation 的 osInfo 在 Linux 上靠子进程 `cat /etc/*-release
+  // /usr/lib/os-release` 读发行版, distroless 平台没有 /bin/sh 与 cat (如 Prisma Compute) → distro/release
+  // 恒为 "unknown"。此处直接以 fs 读 os-release (纯只读本地文件, 无子进程), 按 NAME + VERSION_ID 拼出与
+  // si 常规输出同形的 "<发行版> <版本>":
+  //   1. si 的 distro 与 release 均已知 (常规主机) → 原样返回 `${distro} ${release}`, 回归零变化;
+  //   2. 否则解析 os-release 文本: name = NAME || ID, version = VERSION_ID (无则 VERSION 去掉重复的
+  //      name 前缀) → `${name} ${version}`.trim(); 无 name 时用 PRETTY_NAME;
+  //   3. 文本为空或解析不出 name 时回落到 si 原值 (保持旧行为)。
+  // 纯函数, 供单测直接注入。
+  static resolveOsName(osInfo, osReleaseText) {
+    const siDistro = String((osInfo && osInfo.distro) || '').trim();
+    const siRelease = String((osInfo && osInfo.release) || '').trim();
+    const known = (v) => !!v && v.toLowerCase() !== 'unknown';
+    if (known(siDistro) && known(siRelease)) return `${siDistro} ${siRelease}`;
+    const f = SystemInfoCollector._parseOsRelease(osReleaseText);
+    const name = f.NAME || f.ID || '';
+    let version = f.VERSION_ID || '';
+    if (!version && f.VERSION) {
+      const v = f.VERSION;
+      version = name && v.toLowerCase().startsWith(name.toLowerCase() + ' ')
+        ? v.slice(name.length).trim()
+        : v;
+    }
+    if (name) return `${name} ${version}`.trim();
+    if (f.PRETTY_NAME) return f.PRETTY_NAME;
+    return `${siDistro} ${siRelease}`.trim();
+  }
+
+  // os-release 的 KEY=VALUE 解析 (键名大写, 双/单引号去壳并还原双引号内转义; 非法行忽略)
+  static _parseOsRelease(text) {
+    const out = {};
+    for (const line of String(text || '').split('\n')) {
+      const s = line.trim();
+      if (!s || s.startsWith('#')) continue;
+      const eq = s.indexOf('=');
+      if (eq <= 0) continue;
+      const key = s.slice(0, eq).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      let val = s.slice(eq + 1).trim();
+      if (val.length >= 2 && val[0] === '"' && val[val.length - 1] === '"') {
+        val = val.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
+      } else if (val.length >= 2 && val[0] === "'" && val[val.length - 1] === "'") {
+        val = val.slice(1, -1);
+      }
+      out[key.toUpperCase()] = val;
+    }
+    return out;
+  }
+
+  // os-release 原文 (Linux; /etc/os-release 优先, 缺失则 /usr/lib/os-release; 均不可读返回 '')
+  static _osReleaseText() {
+    if (process.platform !== 'linux') return '';
+    const candidates = [
+      path.join(SystemInfoCollector.MARKS_ETC_ROOT, 'os-release'),
+      path.join(SystemInfoCollector.MARKS_ROOT, 'usr', 'lib', 'os-release')
+    ];
+    for (const p of candidates) {
+      try {
+        const text = fs.readFileSync(p, 'utf8');
+        if (text.trim()) return text;
+      } catch (e) { /* 尝试下一个候选 */ }
+    }
+    return '';
   }
 
   async collectLocalInfo(virtualization) {
@@ -3028,9 +4375,27 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
       }
       return null;
   }
+  // 常规回显服务全失败后的兜底: Cloudflare /cdn-cgi/trace 大厂域名 (响应为 key=value 多行文本, 取 ip= 行)
+  static PUBLIC_IP_FALLBACK_SERVICES = [
+      'https://api.openai.com/cdn-cgi/trace',
+      'https://api.anthropic.com/cdn-cgi/trace',
+      'https://api.groq.com/cdn-cgi/trace',
+      'https://api.mistral.ai/cdn-cgi/trace',
+      'https://gateway.discord.gg/cdn-cgi/trace'
+  ];
+
+  extractIpFromBody(body) {
+      const text = String(body == null ? '' : body).trim();
+      for (const line of text.split(/\r?\n/)) {
+          const s = line.trim();
+          if (s.startsWith('ip=')) return s.slice(3).trim();
+      }
+      return text;
+  }
+
   async getPublicIpV4() {
       
-      // 外部服务
+      // 外部服务 (常规回显 + 大厂 /cdn-cgi/trace 兜底)
       const services = [
           'https://api.ipify.org',
           'https://icanhazip.com',
@@ -3038,12 +4403,13 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
           'https://ifconfig.me/ip',
           'https://ipecho.net/plain',
           'https://ipinfo.io/ip',
-          'https://myexternalip.com/raw'
+          'https://myexternalip.com/raw',
+          ...SystemInfoCollector.PUBLIC_IP_FALLBACK_SERVICES
       ];
 
       for (const service of services) {
           try {
-              const ip = await this.fetchIP(service,4);
+              const ip = this.extractIpFromBody(await this.fetchIP(service,4));
               if (ip && this.isValidIPv4(ip)) {
                   return ip;
               }
@@ -3082,16 +4448,17 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
           return localIp;
       }
 
-      // 回退到外部服务
+      // 回退到外部服务 (常规回显 + 大厂 /cdn-cgi/trace 兜底)
       const services = [
           'https://api6.ipify.org',
           'https://icanhazip.com',
-          'https://v6.ident.me'
+          'https://v6.ident.me',
+          ...SystemInfoCollector.PUBLIC_IP_FALLBACK_SERVICES
       ];
 
       for (const service of services) {
           try {
-              const ip = await this.fetchIP(service,6);
+              const ip = this.extractIpFromBody(await this.fetchIP(service,6));
               if (ip && this.isValidIPv6(ip)) {
                   return ip;
               }
@@ -3152,11 +4519,24 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
       return /^[23][0-9a-fA-F]{3}$/.test(first);
   }
   async getRealtimeInfo() {
-    const [cpuLoad, mem, networkStats, load] = await Promise.all([
-      si.currentLoad(),
-      si.mem(),
-      si.networkStats(),
-      si.currentLoad()
+    // 逐项兜底: systeminformation 的多数探测要起子进程 (cat /proc/…, ps, df), 在受限平台 (无 shell /
+    // seccomp) 上会整体 reject。单个探测失败只让对应字段回退, 不再让 /api/status 整条路由 500
+    const safe = async (fn, fallback, label) => {
+      try {
+        return await fn();
+      } catch (e) {
+        Logger.debug(`status 探测失败 [${label}]: ${e.message}`);
+        return fallback;
+      }
+    };
+    const [cpuLoad, mem, networkStats, load, processInfo, disk, connections] = await Promise.all([
+      safe(() => si.currentLoad(), { currentLoad: 0, avgLoad: 0 }, 'currentLoad'),
+      safe(() => si.mem(), { total: 0, active: 0, swaptotal: 0, swapused: 0 }, 'mem'),
+      safe(() => si.networkStats(), [], 'networkStats'),
+      safe(() => si.currentLoad(), { avgLoad: 0 }, 'load'),
+      safe(() => si.processes(), { all: 0 }, 'processes'),
+      safe(() => this._getDiskInfo(), { total: 0, used: 0 }, 'disk'),
+      safe(() => this._getConnections(), { tcp: 0, udp: 0 }, 'connections'),
     ]);
 
     const network = networkStats[0] || { tx_bytes: 0, rx_bytes: 0 };
@@ -3172,26 +4552,25 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
     this.lastNetworkStats = { tx: network.tx_bytes, rx: network.rx_bytes };
     this.lastNetworkTime = now;
 
-    const processInfo = await si.processes();
     return {
-      cpu: { usage: Math.round(cpuLoad.currentLoad) },
-      ram: { total: mem.total, used: mem.active },
-      swap: { total: mem.swaptotal, used: mem.swapused },
+      cpu: { usage: Math.round(cpuLoad.currentLoad || 0) },
+      ram: { total: mem.total || 0, used: mem.active || 0 },
+      swap: { total: mem.swaptotal || 0, used: mem.swapused || 0 },
       load: {
-        load1: Math.round(load.avgLoad * 100) / 100,
-        load5: Math.round(load.avgLoad * 100) / 100,
-        load15: Math.round(load.avgLoad * 100) / 100
+        load1: Math.round((load.avgLoad || 0) * 100) / 100,
+        load5: Math.round((load.avgLoad || 0) * 100) / 100,
+        load15: Math.round((load.avgLoad || 0) * 100) / 100
       },
-      disk: await this._getDiskInfo(),
+      disk,
       network: {
         up: Math.round(currentUp / timeDiff),
         down: Math.round(currentDown / timeDiff),
         totalUp: this.totalNetworkUp,
         totalDown: this.totalNetworkDown
       },
-      connections: await this._getConnections(),
+      connections,
       uptime: os.uptime(),
-      process: processInfo?.all || 0,
+      process: (processInfo && processInfo.all) || 0,
       message: ''
     };
   }
@@ -3288,41 +4667,149 @@ function authEncryptMiddleware(cryptoManager, tempKeyManager = null) {
 // 🛠️ 命令执行器
 // ============================================================================
 class CommandExecutor {
-  static async execute(cmd, options = {}) {
-    const { cwd = process.cwd(), env = {}, timeout = Config.Rtimeout } = options;
+  // 输出上限: 与改造前 exec() 的 maxBuffer 一致 (超限即终止子进程, 按既有口径记作 timeout)
+  static MAX_OUTPUT = 10 * 1024 * 1024;
 
+  // 缺省工作目录: agent 自己的工作目录; 它对当前用户不可进入时 (非 root 进程继承了 root 的启动目录,
+  // 容器平台常见) 退到可访问的目录 —— 否则显式传给 spawn 的 cwd 会让每条命令都死在 chdir 的 EACCES 上
+  static defaultCwd() {
+    for (const dir of [process.cwd(), resolveSafeCwd(), os.tmpdir()]) {
+      try {
+        fs.accessSync(dir, fs.constants.R_OK | fs.constants.X_OK);
+        return dir;
+      } catch (e) { /* 不可进入, 看下一个 */ }
+    }
+    return process.cwd();
+  }
+
+  static async execute(cmd, options = {}) {
+    const { cwd = CommandExecutor.defaultCwd(), env = {}, timeout = Config.Rtimeout } = options;
+
+    if (process.platform === 'win32') {
+      // Windows: 维持 exec() (缺省 shell = ComSpec), 与改造前逐字一致
+      return new Promise((resolve) => {
+        const startTime = Date.now();
+
+        const child = exec(cmd, {
+          cwd,
+          env: { ...process.env, ...env },
+          timeout: timeout * 1000,
+          maxBuffer: CommandExecutor.MAX_OUTPUT // 10MB
+        }, (error, stdout, stderr) => {
+          const duration = Date.now() - startTime;
+          const timeoutOccurred = error && error.killed && error.signal;
+
+          let result = stdout || '';
+          if (stderr) result += stderr;
+
+          let exitcode = 0;
+          if (error) {
+            if (timeoutOccurred) {
+              exitcode = 124;
+            } else if (typeof error.code === 'number') {
+              exitcode = error.code;
+            } else {
+              exitcode = -1;
+            }
+          }
+
+          resolve({
+            result,
+            exitcode,
+            timeout: timeoutOccurred,
+            cmd
+          });
+        });
+      });
+    }
+
+    // POSIX: shell 规格 (含 EXEC_SHELL 语义与 rootfs 自举) 统一取自 Shell。系统无 shell 时此前只回
+    // {result:'', exitcode:-1}, 原因既不返回也不记日志 —— 现在把原因与处置提示写进 result
+    const shellReady = await Shell.ensureBounded();
+    if (shellReady === null) {
+      return {
+        result: '[ERROR] 环境自举尚未完成 (shell 仍不可用), 请稍后重试',
+        exitcode: -1,
+        timeout: false,
+        cmd
+      };
+    }
+    const argv = Shell.commandArgv(cmd);
+    if (!argv) {
+      return {
+        result: `[ERROR] 无可用 shell (${Shell.reason || 'none'}): 请设置 EXEC_SHELL=<shell 路径>, 或 EXEC_SHELL=false 直接按 argv 执行`,
+        exitcode: -1,
+        timeout: false,
+        cmd
+      };
+    }
+    if (!argv.length) {
+      return { result: '[ERROR] 空命令', exitcode: -1, timeout: false, cmd };
+    }
+    const outcome = await CommandExecutor.spawnCollect(argv, { cwd, env: { ...process.env, ...env }, timeout });
+    return { result: outcome.result, exitcode: outcome.exitcode, timeout: outcome.timeout, cmd };
+  }
+
+  // 启动失败的统一文案 (对齐 py 把异常文本回给控制端的习惯): 带错误码与工作目录 —— EACCES/ENOENT 多半是
+  // 工作目录不可进入或程序不存在, 没有 cwd 的话无从排查
+  static spawnError(file, e, cwd) {
+    const hint = e && e.code === 'EACCES' ? ' (工作目录不可进入, 或该程序无执行权限)' : e && e.code === 'ENOENT' ? ' (程序或其解释器不存在)' : '';
+    return `[ERROR] spawn ${file} ${(e && (e.code || e.message)) || e}${cwd ? ` (cwd=${cwd})` : ''}${hint}`;
+  }
+
+  // 显式 spawn 并收集输出: 不依赖 exec() 的 shell 选项 (Node 与 Bun 对其实现不一致)。返回形态与既有
+  // 语义一致 —— 超时 / 输出超限 → 124 + timeout:true; 被信号杀死 (非我方终止) 或启动失败 → -1
+  static spawnCollect(argv, { cwd, env, timeout }) {
     return new Promise((resolve) => {
       const startTime = Date.now();
-
-      const child = exec(cmd, {
-        cwd,
-        env: { ...process.env, ...env },
-        timeout: timeout * 1000,
-        maxBuffer: 10 * 1024 * 1024 // 10MB
-      }, (error, stdout, stderr) => {
-        const duration = Date.now() - startTime;
-        const timeoutOccurred = error && error.killed && error.signal;
-
-        let result = stdout || '';
-        if (stderr) result += stderr;
-
-        let exitcode = 0;
-        if (error) {
-          if (timeoutOccurred) {
-            exitcode = 124;
-          } else if (typeof error.code === 'number') {
-            exitcode = error.code;
-          } else {
-            exitcode = -1;
-          }
+      let child;
+      try {
+        child = spawn(argv[0], argv.slice(1), { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (e) {
+        resolve({ result: CommandExecutor.spawnError(argv[0], e, cwd), exitcode: -1, timeout: false });
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      let killed = false;                 // 超时或输出超限后由我方终止 → 按既有口径记作 timeout
+      const collect = () => Buffer.concat(chunks).toString('utf8');
+      const stop = () => {
+        if (settled) return;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          // 子进程已退出 (管道可能仍被后代进程持有): 不再干等管道关闭。输出超限仍按既有口径记作 124,
+          // 否则按已收集的输出与真实退出码结算 (改造前 exec() 在这种形态下会一直挂到后代进程退出)
+          finish(killed
+            ? { result: collect(), exitcode: 124, timeout: true }
+            : { result: collect(), exitcode: child.exitCode === null ? -1 : child.exitCode, timeout: false });
+          return;
         }
-
-        resolve({
-          result,
-          exitcode,
-          timeout: timeoutOccurred,
-          cmd
-        });
+        killed = true;
+        try { child.kill('SIGTERM'); } catch (e) { /* 已退出 */ }
+        // 改造前 exec() 只发一次 TERM, 子进程忽略 TERM 就永久挂起; 这里 5 秒后补 KILL
+        setTimeout(() => { try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch (e) { /* 已退出 */ } }, 5000).unref();
+      };
+      const push = (chunk) => {
+        if (size >= CommandExecutor.MAX_OUTPUT) return;
+        size += chunk.length;
+        chunks.push(chunk);
+      };
+      let settled = false;
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(payload);
+      };
+      const timer = setTimeout(stop, timeout * 1000);
+      child.stdout.on('data', (c) => { push(c); if (size >= CommandExecutor.MAX_OUTPUT) stop(); });
+      child.stderr.on('data', (c) => { push(c); if (size >= CommandExecutor.MAX_OUTPUT) stop(); });
+      child.on('error', (e) => {
+        finish({ result: CommandExecutor.spawnError(argv[0], e, cwd), exitcode: -1, timeout: false });
+      });
+      child.on('close', (code) => {
+        finish(killed
+          ? { result: collect(), exitcode: 124, timeout: true }
+          : { result: collect(), exitcode: code === null ? -1 : code, timeout: false });
       });
     });
   }
@@ -4418,7 +5905,8 @@ class FileManager {
 // 💾 任务持久化 (0.5.7, docs/API.MD 7.1)
 // - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
 //   持久化关闭 (fail-closed, 绝不明文落盘)
-// - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc
+// - KSTORE 为运行时数据根目录 (任务库 <root>/store.enc, 缺省 $HOME/.tmp), off/0/none/false
+//   显式关闭持久化; 兼容旧语义 (以 store.enc 结尾的文件路径取所在目录)
 // - 文件内容复用 0.5.6 响应加密容器 Base64(JSON{nonce,tag,ciphertext}),
 //   明文为 {"magic","version","saved_at","data":{onetasks,crontasks}}
 // - 仅持久化任务定义 (不含执行日志); 原子写 (tmp+rename); I/O 故障仅记日志降级,
@@ -4462,6 +5950,13 @@ class TaskStore {
     }
   }
 
+  static kstoreRoot(raw) {
+    // KSTORE 取值 → 数据根目录: 新语义即根目录; 旧语义 store.enc 文件路径取所在目录 (口径同管理器 kstoreRoot)
+    const p = path.resolve(String(raw == null ? '' : raw).trim());
+    if (path.basename(p).toLowerCase() === 'store.enc') return path.dirname(p);
+    return p;
+  }
+
   static init() {
     const state = TaskStore.state;
     let rawPath = (process.env.KSTORE || '').trim();
@@ -4470,7 +5965,9 @@ class TaskStore {
       return state;
     }
     const rawKey = (process.env.KSTORE_KEY || '').trim();
-    if (!rawPath) {
+    if (rawPath) {
+      rawPath = path.join(TaskStore.kstoreRoot(rawPath), 'store.enc');
+    } else {
       rawPath = path.join(TaskStore.homeDir(), '.tmp', 'store.enc');
     }
     const key = TaskStore.parseKey(rawKey);
@@ -10859,11 +12356,15 @@ function argoBindError(port, name = null, key = null) {
 
 
 // ==================== 全局加载 WASM 引擎 ====================
+// noise-c.wasm 的 wasm 字节: 源码形态下不内嵌 (由包自带胶水按包目录读盘)。混淆构建可把 wasm 内联到产物
+// (打包器只拷 JS、会丢弃 .wasm 资产), 经全局 __AGENT_NOISE_WASM__ 传入即免读盘 —— 注入方见
+// tools/js_build_extras.js。包的工厂签名是 createNoise(options, callback), wasmBinary 是 Emscripten 标准选项
+const NOISE_MODULE_OPTIONS = globalThis.__AGENT_NOISE_WASM__ ? { wasmBinary: globalThis.__AGENT_NOISE_WASM__ } : {};
 let noiseModule = null;
 let noiseError = null;
 const noiseReady = new Promise((resolve, reject) => {
     try {
-        createNoise(function (noise) {
+        createNoise(NOISE_MODULE_OPTIONS, function (noise) {
             if (!noise) {
                 noiseError = new Error("Failed to load noise-c.wasm module");
                 Logger.warn('[WARN] Noise WASM module failed to load:', noiseError.message);
@@ -10998,8 +12499,8 @@ class NoiseSessionWrapper {
 }
 
 // ==================== Windows 管道回退终端 (对齐 py._PipeTerminal / Go.pipeTerminal) ====================
-// 无 ConPTY 的旧系统或 bun-pty Windows 构建异常时的兜底：无真实终端语义，resize 为 no-op，
-// 仅保持与 pty 相同的 onData/onExit/write/resize/kill/pid 接口，stdout+stderr 合并输出。
+// 无 ConPTY 的旧系统、bun-pty Windows 构建异常, 以及 Unix 上 PTY 实现全部不可用时的兜底: 无真实终端
+// 语义, resize 为 no-op, 仅保持与 pty 相同的 onData/onExit/write/resize/kill/pid 接口, stdout+stderr 合并输出。
 class PipeTerminalShim {
     constructor(shell, env, cwd, args) {
         this.shell = shell;
@@ -11008,6 +12509,7 @@ class PipeTerminalShim {
         this.args = args || [];
         this.proc = null;
         this.pid = 0;
+        this.spawnError = null;   // 启动失败时的 error 事件对象
         this._onDataCb = null;
         this._onExitCb = null;
     }
@@ -11021,6 +12523,13 @@ class PipeTerminalShim {
         });
         this.pid = this.proc.pid || 0;
         const self = this;
+        // 启动失败 (ENOENT / EACCES …) 必须有人接: error 事件无人监听会击穿成 uncaughtException, 整个
+        // agent 进程随之退出 —— 这里按会话退出处理 (onExit 在 _runTerminal 里于本调用返回后同步挂载)
+        this.spawnError = null;
+        this.proc.on('error', (e) => {
+            self.spawnError = e;
+            if (self._onExitCb) self._onExitCb({ exitCode: -1, signal: null, error: e });
+        });
         this.proc.stdout.on('data', (chunk) => self._emitData(chunk));
         this.proc.stderr.on('data', (chunk) => self._emitData(chunk));
         this.proc.on('exit', (code, signal) => {
@@ -11044,7 +12553,15 @@ class PipeTerminalShim {
 
     write(data) {
         if (!this.proc || !this.proc.stdin) return;
-        try { this.proc.stdin.write(data); } catch (e) {}
+        try {
+            // 真实终端里回车 (\r) 由内核行规程转成换行; 管道没有这一步, POSIX shell 会一直等换行 ——
+            // 面板发的回车在这里补成 \n, 否则管道模式下敲什么都没有反应 (受限平台无 PTY 时实测)
+            let buf = data;
+            if (process.platform !== 'win32') {
+                buf = (Buffer.isBuffer(data) ? data.toString('utf8') : String(data)).replace(/\r\n?/g, '\n');
+            }
+            this.proc.stdin.write(buf);
+        } catch (e) { /* 管道已关闭 */ }
     }
 
     // 管道回退无真实终端，resize 为 no-op (对齐 py/Go)
@@ -11059,6 +12576,7 @@ class PipeTerminalShim {
 class TerminalSessionHandler {
     constructor() {
         this.ptyProcess = null;
+        this.ptyMode = 'pty';         // 本次会话后端: 'pty' | 'pipe' (spawn 后确定, welcome 帧上报)
         this.websocket = null;
         this.requestId = null;
         this.useNoise = true;
@@ -11080,7 +12598,8 @@ class TerminalSessionHandler {
         );
     }
 
-    async cleanup() {
+    // closeCode / closeReason 缺省为"正常清理"; 终端基础设施不可用时由调用方给 1011 + 原因码
+    async cleanup(closeCode = 1000, closeReason = "Cleanly closed") {
         if (this.requestId) {
             Logger.info(`[${this.requestId}] 执行终端资源清理...`);
         }
@@ -11097,7 +12616,7 @@ class TerminalSessionHandler {
         if (this.websocket) {
             try {
                 if (this.websocket.readyState === this.websocket.OPEN) {
-                    this.websocket.close(1000, "Cleanly closed");
+                    this.websocket.close(closeCode, closeReason);
                 }
             } catch (e) {} 
             finally {
@@ -11161,31 +12680,7 @@ class TerminalSessionHandler {
         }
     }
 
-    getAvailableShell() {
-        // 🚀 Windows 分支：优先 PowerShell，退而求其次 COMSPEC，最后 cmd.exe (对齐 py/Go defaultTerminalShell)
-        if (process.platform === 'win32') {
-            const systemRoot = process.env.SystemRoot || 'C:\\Windows';
-            const windowsShells = [
-                path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-                process.env.COMSPEC,
-                path.join(systemRoot, 'System32', 'cmd.exe'),
-            ];
-            for (const sh of windowsShells) {
-                if (sh && fs.existsSync(sh)) return sh;
-            }
-            return 'cmd.exe';
-        }
-        // 🚀 1. 核心修复：优先寻找体验更佳的高级富文本 Shell
-        const advancedShells = ['/bin/bash', '/bin/zsh', '/bin/ash'];
-        for (const sh of advancedShells) {
-            if (fs.existsSync(sh)) return sh; // 只要系统里有更好的，直接采用
-        }
-        // 2. 如果没有高级 Shell，再退一步听从环境变量的安排
-        const envShell = process.env.SHELL;
-        if (envShell && fs.existsSync(envShell)) return envShell;
-        // 3. 最后的兜底
-        return '/bin/sh';
-    }
+    // (交互 shell 的选择统一在 Shell: Windows 优先 PowerShell → COMSPEC → cmd.exe; Unix bash → zsh → ash → $SHELL → sh)
 
     async startSession(ws, requestId, token, metaRequested = false, incognitoRequested = false) {
         this.websocket = ws;
@@ -11212,18 +12707,27 @@ class TerminalSessionHandler {
     }
 
     async _runTerminal(log) {
-        // 🐚 linux/node: pty 由降级链延迟就绪 (探测/自愈); 全败时优雅拒绝, agent 不死
-        if (process.platform === 'linux' && typeof Bun === 'undefined' && !pty && !ptyUnavailableReason) {
+        // 🐚 shell 规格统一取自 Shell (系统 shell / EXEC_SHELL 显式指定 / rootfs 自举), 有上限地等待其结论
+        //    (首次自举要下载解包, 可达分钟级); 超时按"环境仍在自举"拒绝, 如实告知原因码
+        const shellReady = await Shell.ensureBounded();
+        // 🐚 linux (node / bun) 与 bun: pty 由降级链延迟就绪 (探测/自愈); 全败时回落管道模式, agent 不死
+        if (!pty && !ptyUnavailableReason) {
             await ensurePty();
         }
-        if (!pty) {
-            const reason = ptyUnavailableReason || 'pty 实现不可用';
-            log(`❌ 终端基础设施不可用: ${reason}`);
-            // close reason 用短码常量 (上限 123 字节), 真实 reason 已在上一行 ERROR 日志
-            try { this.websocket.close(1011, PTY_CLOSE_REASON); } catch (e) {}
+        const shellSpec = Shell.terminal;
+        if (shellReady === null) {
+            const reason = '环境自举尚未完成 (shell 仍不可用)';
+            log(`❌ 终端暂不可用: ${reason}`);
+            try { this.websocket.close(1011, BOOTSTRAP_CLOSE_REASON); } catch (e) {}
             throw new Error(reason);
         }
-        const shell = this.getAvailableShell();
+        if (!shellSpec) {
+            const reason = Shell.reason || 'no usable shell';
+            log(`❌ 终端不可用: 没有可用的 shell (${reason})`);
+            try { this.websocket.close(1011, SHELL_CLOSE_REASON); } catch (e) {}
+            throw new Error(reason);
+        }
+        const shell = [shellSpec.file, ...shellSpec.prefixArgs].join(' ');
         log(`🐚 使用 Shell 路径: ${shell}`);
 
         const env = Object.assign({}, process.env);
@@ -11256,20 +12760,30 @@ class TerminalSessionHandler {
                 env: env
             };
 
-            if (process.platform === 'win32') {
+            // 逐级降级: PTY 实现 → 管道模式 (需 shell)。没有 PTY 实现时命令照常执行, 只是没有真实终端语义
+            const argv = [shellSpec.file, ...shellSpec.prefixArgs, ...shellArgs];
+            if (pty) {
                 try {
-                    this.ptyProcess = pty.spawn(shell, shellArgs, spawnOpts);
+                    this.ptyProcess = pty.spawn(argv[0], argv.slice(1), spawnOpts);
                 } catch (e) {
-                    // ConPTY 不可用/启动失败时回退管道模式 (对齐 py._PipeTerminal / Go.pipeTerminal)
-                    log(`⚠️ ConPTY 启动失败，回退管道模式: ${e.message}`);
-                    this.ptyProcess = new PipeTerminalShim(shell, env, cwd, shellArgs);
+                    // ConPTY 不可用 / PTY 启动失败时回退管道模式 (对齐 py._PipeTerminal / Go.pipeTerminal)
+                    log(`⚠️ PTY 启动失败，回退管道模式: ${e.message}`);
+                    this.ptyProcess = new PipeTerminalShim(argv[0], env, cwd, argv.slice(1));
                     this.ptyProcess.spawn();
                 }
             } else {
-                this.ptyProcess = pty.spawn(shell, shellArgs, spawnOpts);
+                if (!_terminalPipeNoticeLogged) {
+                    _terminalPipeNoticeLogged = true;   // 真实原因只记一次 (ERROR 级, 默认日志级别下可见)
+                    Logger.error(`[终端] 无可用 PTY 实现 (${ptyUnavailableReason || 'pty 实现不可用'}), 终端会话以管道模式运行`);
+                }
+                log('ℹ️ 无可用 PTY 实现, 本次会话以管道模式运行');
+                this.ptyProcess = new PipeTerminalShim(argv[0], env, cwd, argv.slice(1));
+                this.ptyProcess.spawn();
             }
 
             log(`🚀 终端进程已启动 (PID: ${this.ptyProcess.pid || 'unknown'})`);
+            // 会话后端: 'pty' 真实终端 | 'pipe' 管道回退 (welcome 帧告知面板, 面板可据此禁用依赖 TTY 的操作)
+            this.ptyMode = this.ptyProcess instanceof PipeTerminalShim ? 'pipe' : 'pty';
 
             // welcome 帧先于 onData 挂载与队列回放: 面板永远先拿到 shell 元数据再见到首字节回显
             if (this.metaRequested) {
@@ -11296,7 +12810,14 @@ class TerminalSessionHandler {
                 } catch (e) {}
             });
 
-            this.ptyProcess.onExit(({ exitCode, signal }) => {
+            this.ptyProcess.onExit(({ exitCode, signal, error }) => {
+                if (error) {
+                    // 管道模式下 shell 启动失败 (ENOENT / EACCES …): 真实原因进日志, 会话以明确原因码结束,
+                    // 而不是当作"正常清理"静默关闭
+                    Logger.error(`[终端会话 ${this.requestId}] shell 启动失败: ${error.code || ''} ${error.message}`);
+                    this.cleanup(1011, SPAWN_CLOSE_REASON);
+                    return;
+                }
                 log(`🔌 终端进程退出 (Code: ${exitCode}, Signal: ${signal})`);
                 this.cleanup();
             });
@@ -11339,6 +12860,7 @@ class TerminalSessionHandler {
                 shell: TerminalSessionHandler.normalizeShellName(shellPath),
                 path: shellPath,
                 incognito: !!(this.incognitoRequested && TerminalSessionHandler.incognitoNativeApplied(shellPath)),
+                mode: this.ptyMode || 'pty',
             }));
             if (this.useNoise && this.cipher && this.cipher.handshakeFinished) {
                 payload = this.cipher.encrypt(payload);
@@ -12046,6 +13568,10 @@ async function main(options = {}) {
       if (req.is_authenticated === true) {
         info.session_key = Config.SESSION_KEY;
         info.noise_key = Config.NOISE_KEY;
+        // 环境能力 (docs/API.MD 4.1 caps): 每请求读进程内状态、零探测, 不进 P/T 快照 (PTY 选择 / 自举的结论
+        // 可能晚于首次 baseinfo, 进快照就永远停在 "pending")。只随已认证响应下发 —— 其中的自举 / 数据目录
+        // 绝对路径属主机布局信息, 未认证请求 (baseinfo 在白名单内) 不必拿到; 与 session_key 同一门禁
+        info.caps = hostCapabilities();
       } else {
         info.session_key = null;
         info.noise_key = null;
@@ -12150,14 +13676,18 @@ async function main(options = {}) {
   // 两个 POST 一律 409。POST 仅接受控制端静态密钥签名 (tempkey / MCP 持有者一律 403)
   // —— 升级即替换运行代码, 权限对齐 exec。
   app.get('/api/upgrade', (req, res) => {
-    // 升级状态: mode / 当前版本 / 进行中的切换 / 最近一次结果 / 数据目录与暂存路径
+    // 升级状态: mode / 当前版本 / 进行中的切换 / 最近一次结果 / 数据目录与暂存路径;
+    // switchable / switch_reason: 载荷可替换性预检结论 (只读探测: 目录可写 + 粘滞目录下文件属主), 控制端据此
+    // 决定走 upgrade 还是改用 restart
     const data = __kisamaMgr.dir();
     const body = { status: 'ok', mode: data ? 'managed' : 'alone', version: Config.AGENT_VERSION,
       pid: data ? process.pid : null,     // 控制端据此确认"进程确实换过了" (restart 的可靠判据)
-      pending: null, last: null, data_dir: null, staging: null };
+      pending: null, last: null, data_dir: null, staging: null,
+      switchable: null, switch_reason: null };
     if (data) {
       Object.assign(body, { pending: __kisamaMgr.readJson(__kisamaMgr.path('.switch')),
-        last: __kisamaMgr.readJson(__kisamaMgr.path('.last')), data_dir: data, staging: __kisamaMgr.path('.new') });
+        last: __kisamaMgr.readJson(__kisamaMgr.path('.last')), data_dir: data, staging: __kisamaMgr.path('.new') },
+        __kisamaMgr.payloadSwitchable());
     } else {
       body.message = '当前为 --alone 单进程模式, 不支持在线升级/重启';
     }
@@ -12200,6 +13730,12 @@ async function main(options = {}) {
         throw bad(422, 'downgrade_not_allowed', `${version} 低于当前 ${current}; 确需降级请带 allow_downgrade=true`);
       }
       if (cmp === 0) return res.json({ status: 'ok', mode: 'managed', result: 'already_current', version: current });
+      // 载荷可替换性预检 (进入切换窗口之前): 换不掉就明确拒绝并提示改用 restart, 不做一次注定失败的重启
+      const sw = __kisamaMgr.payloadSwitchable();
+      if (!sw.switchable) {
+        throw bad(409, sw.switch_reason,
+          `当前部署位置的载荷无法被替换 (${sw.switch_reason}): 在线升级不可用, 可改用 POST /api/restart 重启当前版本`);
+      }
       let raw;
       let actual;
       if (body.path) {
@@ -13028,11 +14564,27 @@ async function main(options = {}) {
       manager.start();
       Logger.info(`[KMODE3] ✅ 已恢复动态注册项: ${normKname} → ${reg.hub}`);
     }
-    // 🐚 linux/node: 启动即预取 pty 降级链 (含缺二进制时的 npm 自愈补装), 首个终端会话零等待;
-    // 失败只记日志, 会话到来时按 ptyUnavailableReason 优雅拒绝
-    if (process.platform === 'linux' && typeof Bun === 'undefined') {
+    // 🐚 启动即预取 pty 降级链 (linux 与 Bun; 含缺二进制时的自愈补装), 首个终端会话零等待;
+    //    失败只记日志, 会话到来时回落管道模式
+    if (!pty && !ptyUnavailableReason) {
       ensurePty().catch(() => {});
     }
+    // 🐚 shell 解析与环境自举在后台进行 (系统无 shell 时从 Alpine minirootfs 自举, 需联网): 不阻塞监听;
+    //    结论出来后打一行 [env] 汇总 (与 baseinfo.caps 同源)
+    Shell.ensure().then((found) => {
+      logEnvironmentSummary();
+      if (!found) {
+        Logger.warn(`[env] 无可用 shell (${Shell.reason || 'none'}): exec 与终端不可用 —— 可设 EXEC_SHELL=<shell 路径>,`
+          + ' 或检查出网与 KISAMA_ROOTFS 设置');
+      }
+    }).catch(() => {});
+  });
+
+  // 监听失败 (端口被占 EADDRINUSE / 地址不可用等): 明确报错并非零退出。此前没有监听 error 事件, 它会
+  // 击穿到 uncaughtException, 只留一句不带错误对象的标题, 管理器与平台看到的只是进程莫名消失
+  server.on('error', (err) => {
+    Logger.fatal(`HTTP 监听失败 ${Config.HOST}:${Config.PORT}:`, err);
+    process.exit(1);
   });
 
   // 优雅关闭
@@ -13044,22 +14596,50 @@ async function main(options = {}) {
   
   Logger.debug('SIGINT handler registered');
   } catch (err) {
-    Logger.error('Fatal error in main():', err);
+    Logger.fatal('Fatal error in main():', err);
     process.exit(1);
   }
 }
 
-// 启动应用，增加判断当遇到ts-node入口时仍然启动服务
-if (require.main === module||require.main?.filename?.includes('ts-node')) {
-  main().catch(Logger.error);
+// 启动应用。入口判定统一走文件末尾的 __kisamaIsEntryPoint() (直接执行 / ts-node 入口); main() reject 时带
+// 堆栈非零退出 —— 此前只打一行标题就以退出码 0 结束, 平台侧表现为"静默退出"
+if (__kisamaIsEntryPoint()) {
+  main().catch((err) => {
+    Logger.fatal('main() 未捕获异常, 进程退出:', err);
+    process.exit(1);
+  });
 }
 
-module.exports = { main, loadCurves, Config, CryptoManager, SystemInfoCollector, CommandExecutor, FileManager, fileErrorReason, TaskManager, TaskStore, ArgoTunnelManager, argoBackoffSeconds, argoTruncateError, argoRetryBaseSeconds, argoRetryMaxSeconds, argoReregisterAfter, argoBindName, argoBindKey, argoBindError, KModeController, HubTunnelManager, HubWSStream, HubRegisterError, HubTunnelRegistrar, hubKnameError, hubPublicUrlError, hubGroupError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, PROXY_STRIPPED_AUTH_HEADERS, makeRelayError, httpRequestRaw, httpRequestStream, relayLoopbackPrepare, filterProxyResponseHeaders, relayLoopbackHttp, proxyRuntimePorts, proxyEffectivePorts, proxySetRuntimePorts, proxyMergeRuntimePorts, proxyGroupsSnapshot, cleanPortList, PROXY_GROUP_HUB, PROXY_GROUP_LOCAL, PROXY_RUNTIME_PORTS, proxyWsRelayHandler, ZipArchiver, TempKeyManager, SecureDns, installDnsHook, patchDnsLookup, QuicConnection, QuicSession, QuicTlsClient, QuicKeys, QuicReader, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint, quicDecodePacketNumber, quicApplyProtection, quicRemoveProtection, quicEncodeTransportParameters, quicDecodeTransportParameters, quicEncodeAck, quicRangesFromAck, hkdfExpandLabel, CapnpBuilder, capnpMessages, capnpWords, capnpStruct, capnpText, capnpStructList, capnpReturnResult, capnpConnectRequest, capnpConnectResponse, connectEdgeQuic, buildQuicRequest, verifyEdgeQuicCertificate, QUIC_DATA_STREAM_PREAMBLE, QUIC_SERVER_NAME, QUIC_ALPN, __ptySelector: { detectLinuxLibc, ptyCandidateOrder, probePtyModule, ensurePty, PTY_QWQO_VERSION, PTY_CLOSE_REASON, qwqoPlatformBinaryPath, selectPtyImplementation, getState: () => ({ ready: !!pty, reason: ptyUnavailableReason }) }, __kisamaMgr };   // __kisamaMgr: 管理器协议助手 (0.7.3), 供离线单测使用
+module.exports = { main, loadCurves, Config, Logger, CryptoManager, SystemInfoCollector, CommandExecutor, FileManager, fileErrorReason, TaskManager, TaskStore, ArgoTunnelManager, argoBackoffSeconds, argoTruncateError, argoRetryBaseSeconds, argoRetryMaxSeconds, argoReregisterAfter, argoBindName, argoBindKey, argoBindError, KModeController, HubTunnelManager, HubWSStream, HubRegisterError, HubTunnelRegistrar, hubKnameError, hubPublicUrlError, hubGroupError, isShzalHubAlias, shzalHubAliasError, validateResolvedHubUrl, resolveShzalHubUrl, deriveHubWsUrl, filterLoopbackHeaders, hubBackoffSeconds, parseHubPorts, PROXY_STRIPPED_AUTH_HEADERS, makeRelayError, httpRequestRaw, httpRequestStream, relayLoopbackPrepare, filterProxyResponseHeaders, relayLoopbackHttp, proxyRuntimePorts, proxyEffectivePorts, proxySetRuntimePorts, proxyMergeRuntimePorts, proxyGroupsSnapshot, cleanPortList, PROXY_GROUP_HUB, PROXY_GROUP_LOCAL, PROXY_RUNTIME_PORTS, proxyWsRelayHandler, ZipArchiver, TempKeyManager, SecureDns, installDnsHook, patchDnsLookup, QuicConnection, QuicSession, QuicTlsClient, QuicKeys, QuicReader, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint, quicDecodePacketNumber, quicApplyProtection, quicRemoveProtection, quicEncodeTransportParameters, quicDecodeTransportParameters, quicEncodeAck, quicRangesFromAck, hkdfExpandLabel, CapnpBuilder, capnpMessages, capnpWords, capnpStruct, capnpText, capnpStructList, capnpReturnResult, capnpConnectRequest, capnpConnectResponse, connectEdgeQuic, buildQuicRequest, verifyEdgeQuicCertificate, QUIC_DATA_STREAM_PREAMBLE, QUIC_SERVER_NAME, QUIC_ALPN, __ptySelector: { detectLinuxLibc, ptyCandidateOrder, probePtyModule, ensurePty, selectPtyImplementation, qwqoPlatformBinaryPath, isBunRuntime, PTY_QWQO_VERSION, PTY_CLOSE_REASON, SHELL_CLOSE_REASON, SPAWN_CLOSE_REASON, BOOTSTRAP_CLOSE_REASON, getState: () => ({ ready: !!pty, reason: ptyUnavailableReason, impl: ptyImplName }),
+      ensurePtyDeps, ptyDepSpecs, ptyPackageManager, ptyLoadFailureIsIncomplete, agentDataDirs, resetPtyDeps: () => { _ptyDepsTried = false; _ptyDepsState = 'idle'; _ptyDepsDir = null; },
+      getDepsState: () => ({ state: _ptyDepsState, dir: _ptyDepsDir }) }, __hostEnv: { Shell, splitArgv, shellQuote, RootfsBootstrap, rootfsExtractTar, rootfsInflate, httpsFetch, parseSha256File, hostCapabilities, SHELL_WAIT_MS, ROOTFS_CA_BUNDLES, ROOTFS_RETRY_MS }, __kisamaMgr };   // __kisamaMgr: 管理器协议助手 (0.7.3), 供离线单测使用
 }
 
-if (!(require.main === module && !process.argv.slice(2).includes('--alone'))) {
-  __kisamaLoadAgent();   // 管理器模式不走到这里: 本进程只有 __kisamaMgr 在跑
-} else {
+// ==================== 入口判定 (单文件双模式共用) ====================
+// 直接执行: require.main === module (常规 node / bun 直启, 管理器分支只认这一种 —— 子进程要以纯文件路径拉起)。
+// 加载 agent 的入口判定另含 ts-node 入口 (require.main 是其加载器)。
+// 不设 "process.argv[1] 等于本文件" 一类兜底: 被包装器 require 加载时 argv[1] 是包装器路径 (命中不了), 而本仓
+// 单测的 `node -e "<script>" <agent.js 路径>` 把 agent.js 当库引用 (argv[1] 恰是本文件) 会被误判成入口而自启 ——
+// 被单测 / 别的程序当库引用时必须不自启
+function __kisamaIsDirectRun() {
+  return require.main === module;
+}
+
+function __kisamaIsEntryPoint() {
+  if (__kisamaIsDirectRun()) return true;
+  const mainFile = require.main && require.main.filename;
+  return typeof mainFile === 'string' && mainFile.includes('ts-node');
+}
+
+// 不带 --alone 的直接执行 = 管理器模式; 其余情况 (--alone / ts-node 入口 / 被 require 引入) → 加载 agent。
+// 分流在文件末尾执行
+if (__kisamaIsDirectRun() && !process.argv.slice(2).includes('--alone')) {
   const userArgs = process.argv.slice(2).filter((a) => a !== '--alone');
-  __kisamaMgr.main(userArgs).then((code) => { process.exit(code); });
+  __kisamaMgr.main(userArgs).then((code) => { process.exit(code); }).catch((e) => {
+    // 看护循环自身有异常兜底, 走到这里的是其之外的错误 (如数据目录判定抛错): 留全堆栈后非零退出
+    __kisamaMgr.logError(`管理器异常退出: ${e && e.stack || e}`);
+    process.exit(1);
+  });
+} else {
+  __kisamaLoadAgent();   // 管理器模式不走到这里: 本进程只有 __kisamaMgr 在跑
 }

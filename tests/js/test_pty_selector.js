@@ -1,4 +1,6 @@
 // PTY 实现选择器单测 (musl/glibc 双 libc 预编译降级链, 不启动 agent)
+// 含受限环境兼容批次: Bun 运行时候选顺序、终端不可用的 WS close reason、进程内 PTY 状态形态、
+// 候选全部"未安装"时的 PTY 依赖自举 (两轮选择; 自举本身用注入的包管理器与执行器, 不联网)
 //
 // 运行: node tests/js/test_pty_selector.js
 const path = require('path');
@@ -6,10 +8,15 @@ const fs = require('fs');
 const os = require('os');
 const assert = require('assert');
 
+// 末尾会真实调用 ensurePty(): 本机未装 PTY 包时不允许触发真实自举 (npm install)
+process.env.KISAMA_PTY_DEPS = 'off';
+
 const { __ptySelector } = require(path.join(__dirname, '..', '..', 'js', 'agent.js'));
 const {
   detectLinuxLibc, ptyCandidateOrder, probePtyModule, ensurePty, selectPtyImplementation,
-  qwqoPlatformBinaryPath, PTY_QWQO_VERSION, PTY_CLOSE_REASON, getState,
+  qwqoPlatformBinaryPath, PTY_QWQO_VERSION, PTY_CLOSE_REASON, SHELL_CLOSE_REASON, SPAWN_CLOSE_REASON,
+  BOOTSTRAP_CLOSE_REASON, isBunRuntime, getState,
+  ensurePtyDeps, ptyDepSpecs, ptyPackageManager, ptyLoadFailureIsIncomplete, resetPtyDeps, getDepsState,
 } = __ptySelector;
 
 // 构造临时布局目录: 布局描述为 { 相对路径 } 列表, 返回根目录 (调用方负责清理)
@@ -40,8 +47,32 @@ async function main() {
   assert.deepStrictEqual(ptyCandidateOrder('glibc'), ['@lydell/node-pty', '@qwqo/node-pty'], 'glibc 应 lydell 优先');
   assert.deepStrictEqual(ptyCandidateOrder(null), ['@lydell/node-pty', '@qwqo/node-pty'], 'libc 未知应回退现状优先');
   if (process.platform !== 'linux') {
-    assert.deepStrictEqual(ptyCandidateOrder(), ['@lydell/node-pty', '@qwqo/node-pty'], '非 linux 无 override 时应现状优先');
+    assert.deepStrictEqual(ptyCandidateOrder(undefined, 'node'), ['@lydell/node-pty', '@qwqo/node-pty'], '非 linux 的 node 运行时应现状优先');
   }
+
+  // ---------- Bun 运行时候选 (受限环境兼容批次): bun-pty 居首, 其后沿用 node 候选 ----------
+  // Prisma Compute 类平台的打包器常把 bun-pty 的 TS 源码与 rust 原生库一起丢掉; 此前 Bun 下是加载期直载
+  // bun-pty 了事, 失败即终端全灭。现在与 node 同走候选降级链 (node-pty 为 N-API, Bun 可加载)
+  assert.deepStrictEqual(ptyCandidateOrder('glibc', 'bun'), ['bun-pty', '@lydell/node-pty', '@qwqo/node-pty'], 'bun + glibc');
+  assert.deepStrictEqual(ptyCandidateOrder('musl', 'bun'), ['bun-pty', '@qwqo/node-pty', '@lydell/node-pty'], 'bun + musl');
+  assert.deepStrictEqual(ptyCandidateOrder(null, 'bun'), ['bun-pty', '@lydell/node-pty', '@qwqo/node-pty'], 'bun + libc 未知');
+  assert.deepStrictEqual(ptyCandidateOrder('glibc', 'node'), ['@lydell/node-pty', '@qwqo/node-pty'], '显式 node 运行时不变');
+
+  // ---------- 终端不可用的 WS close reason (1011): 短码 + 方便检索的错误码, 且不得超过 123 字节 ----------
+  for (const [reason, code] of [
+    [PTY_CLOSE_REASON, '[pty_unavailable]'], [SHELL_CLOSE_REASON, '[shell_unavailable]'],
+    [SPAWN_CLOSE_REASON, '[shell_spawn_failed]'], [BOOTSTRAP_CLOSE_REASON, '[shell_pending]'],
+  ]) {
+    assert.ok(reason.startsWith('terminal unavailable: '), reason);
+    assert.ok(reason.includes(code), `${reason} 应带 ${code}`);
+    assert.ok(Buffer.byteLength(reason) <= 123, `${reason} 不得超过 WS 123 字节上限`);
+  }
+  assert.strictEqual(new Set([PTY_CLOSE_REASON, SHELL_CLOSE_REASON, SPAWN_CLOSE_REASON, BOOTSTRAP_CLOSE_REASON]).size, 4, '四个原因码互不相同');
+  const state = getState();
+  assert.deepStrictEqual(Object.keys(state).sort(), ['impl', 'ready', 'reason'], 'getState 形态');
+  assert.strictEqual(typeof state.ready, 'boolean');
+  assert.ok(state.impl === null || typeof state.impl === 'string');
+  assert.strictEqual(typeof isBunRuntime(), 'boolean');
 
   // ---------- 平台二进制包路径: npm 扁平与 pnpm 虚拟 store 双布局 ----------
   // 回归 BUG-1: 预检以主包 package.json 解析结果为锚点, 不再从 agent 根目录拼绝对路径
@@ -189,6 +220,139 @@ async function main() {
     loadModule: fakeMod,
   });
   assert.strictEqual(r5, null, '全部候选探测失败应返回 null');
+
+  // ---------- PTY 依赖自举 (受限环境兼容批次): 打包器部署下候选全部"未安装" → 自举后重试一轮 ----------
+  const missing = (n) => { const e = new Error("Cannot find module '" + n + "'"); e.code = 'MODULE_NOT_FOUND'; throw e; };
+  const probeOk = async () => ({ ok: true, detail: 'ok' });
+  let bootCalls = 0;
+  const bootFail = async () => { bootCalls += 1; return null; };
+  const r6 = await selectPtyImplementation(logger, {
+    candidates: ['bun-pty', '@lydell/node-pty'], detectLinuxLibc: () => 'glibc',
+    loadModule: missing, probePtyModule: probeOk, bootstrapDeps: bootFail,
+  });
+  assert.strictEqual(r6, null, '自举失败 → 维持无 PTY');
+  assert.strictEqual(bootCalls, 1, '候选全部未安装时应恰好触发一次自举');
+
+  // 打包器部署的真实形态 (Prisma Compute 实测): JS 主包都在, 缺的是原生件 / optional 平台包 —— 错误码各不相同。
+  // 每个候选的失败都必须被归为"依赖不完整", 才触发自举
+  const E = (code, msg) => Object.assign(new Error(msg), code ? { code } : {});
+  const realWorld = {
+    'bun-pty': E('ERR_MODULE_NOT_FOUND', "Cannot find module './terminal' imported from /mnt/app/code/bundle/node_modules/bun-pty/src/index.ts"),
+    '@lydell/node-pty': E(undefined, 'The @lydell/node-pty package supports your platform (linux-x64), but it could not find the binary package for it. Try installing it manually: npm install @lydell/node-pty-linux-x64'),
+    '@qwqo/node-pty': E('ERR_PTY_MISSING_PACKAGE', '@qwqo/node-pty: missing @qwqo/node-pty-linux-x64-glibc@1.1.2. Install with optional dependencies enabled (npm install --include=optional)'),
+  };
+  for (const [name, e] of Object.entries(realWorld)) assert.strictEqual(ptyLoadFailureIsIncomplete(e), true, `应归类为依赖不完整: ${name}`);
+  for (const [label, e] of [
+    ['加载了但不兼容', E(undefined, 'Module did not self-register, or does not support Node.js')],
+    ['原生库解析失败', E(undefined, 'Error relocating ./pty.node: symbol not found')],
+    ['普通错误', new Error('boom')],
+  ]) assert.strictEqual(ptyLoadFailureIsIncomplete(e), false, `不应归类为依赖不完整: ${label}`);
+  let bootCallsRW = 0;
+  const r6rw = await selectPtyImplementation(logger, {
+    candidates: Object.keys(realWorld), detectLinuxLibc: () => 'glibc',
+    loadModule: (n) => { throw realWorld[n]; }, probePtyModule: probeOk,
+    bootstrapDeps: async () => { bootCallsRW += 1; return null; },
+  });
+  assert.strictEqual(r6rw, null);
+  assert.strictEqual(bootCallsRW, 1, '三个候选都因原生件缺失而失败 → 触发自举');
+
+  // 不是"全部依赖不完整" (有候选能加载、只是探测失败) → 属于兼容性问题, 自举解决不了, 不触发
+  let bootCalls2 = 0;
+  const r6b = await selectPtyImplementation(logger, {
+    candidates: ['bun-pty', '@lydell/node-pty'], detectLinuxLibc: () => null,
+    loadModule: (n) => (n === 'bun-pty' ? missing(n) : fakeMod(n)),
+    probePtyModule: async () => ({ ok: false, detail: 'SIGSEGV' }),
+    bootstrapDeps: async () => { bootCalls2 += 1; return '/x'; },
+  });
+  assert.strictEqual(r6b, null);
+  assert.strictEqual(bootCalls2, 0, '有候选可加载时不自举');
+
+  // 注入了加载器 / 探测器而没给 bootstrapDeps 的调用: 不得回落到真实自举 (单测不能联网)
+  const r6c = await selectPtyImplementation(logger, {
+    candidates: ['@lydell/node-pty'], detectLinuxLibc: () => null, loadModule: missing, probePtyModule: probeOk,
+  });
+  assert.strictEqual(r6c, null);
+  assert.strictEqual(getDepsState().state, 'idle', '未触发真实自举');
+
+  // 自举成功: 第二轮从自举目录的依赖树加载 (Module.createRequire), 探测成功后选定
+  const depsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kisama-pty-deps-test-'));
+  try {
+    const fakeDir = path.join(depsRoot, 'node_modules', 'kisama-fake-pty');
+    fs.mkdirSync(fakeDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeDir, 'package.json'), JSON.stringify({ name: 'kisama-fake-pty', main: 'index.js' }));
+    fs.writeFileSync(path.join(fakeDir, 'index.js'), 'exports.spawn = function () { return { pid: 1 }; };');
+    const r7 = await selectPtyImplementation(logger, {
+      candidates: ['kisama-fake-pty'], detectLinuxLibc: () => null, probePtyModule: probeOk,
+      bootstrapDeps: async () => depsRoot,
+    });
+    assert.strictEqual(r7 && r7.name, 'kisama-fake-pty', '第二轮应从自举目录加载候选');
+    assert.strictEqual(typeof r7.mod.spawn, 'function');
+    assert.ok(logs.some((m) => m.includes('改用自举目录里的依赖树重试')), '应记录改用自举目录');
+    // 自举目录里也没有 → null
+    const r7b = await selectPtyImplementation(logger, {
+      candidates: ['kisama-not-installed-pty'], detectLinuxLibc: () => null, probePtyModule: probeOk,
+      bootstrapDeps: async () => depsRoot,
+    });
+    assert.strictEqual(r7b, null, '自举目录里也没有该包 → null');
+  } finally {
+    fs.rmSync(depsRoot, { recursive: true, force: true });
+  }
+
+  // ensurePtyDeps 本体 (注入包管理器与执行器): 安装规格、参数、缓存目录改写、单次尝试、off 开关
+  assert.deepStrictEqual(ptyDepSpecs(['@qwqo/node-pty', 'not-a-dep']), ['@qwqo/node-pty@1.1.2'], '规格取部署目录 package.json 的声明 (读不到时用内置值), 非候选包不出现在清单里');
+  const pmShape = ptyPackageManager();
+  if (pmShape) assert.ok(['bun', 'npm'].includes(pmShape.kind) && typeof pmShape.file === 'string', '包管理器形态');
+  const host = fs.mkdtempSync(path.join(os.tmpdir(), 'kisama-pty-host-'));
+  try {
+    resetPtyDeps();
+    let seen = null;
+    const dir = await ensurePtyDeps(logger, {
+      candidates: ['@lydell/node-pty', '@qwqo/node-pty'], env: { KISAMA_MANAGED: host, KISAMA_PTY_DEPS: '' },
+      packageManager: () => ({ kind: 'npm', file: 'node', args: ['npm-cli.js', 'install'] }),
+      run: async (file, args, opts) => { seen = { file, args, cwd: opts.cwd, env: opts.env }; return { ok: true }; },
+    });
+    assert.strictEqual(dir, path.join(host, 'pty-deps'), '装到 <DATA>/pty-deps');
+    assert.ok(fs.existsSync(path.join(dir, 'package.json')), '安装目录带 package.json');
+    assert.deepStrictEqual(seen.args.slice(0, 2), ['npm-cli.js', 'install']);
+    for (const flag of ['--no-audit', '--no-fund', '--no-package-lock', '--omit=dev', '--ignore-scripts']) assert.ok(seen.args.includes(flag), flag);
+    assert.ok(seen.args.some((a) => /^@lydell\/node-pty@/.test(a)) && seen.args.some((a) => /^@qwqo\/node-pty@/.test(a)), '候选包点名安装');
+    assert.strictEqual(seen.cwd, dir);
+    assert.strictEqual(seen.env.npm_config_cache, path.join(dir, '.cache'), 'npm 缓存指到安装目录 ($HOME 可能不可写)');
+    assert.strictEqual(seen.env.BUN_INSTALL_CACHE_DIR, path.join(dir, '.cache'));
+    assert.deepStrictEqual(getDepsState(), { state: 'installed', dir });
+    assert.strictEqual(await ensurePtyDeps(logger, { candidates: ['@lydell/node-pty'], env: {} }), dir, '已成功: 重复调用直接给目录');
+
+    resetPtyDeps();
+    let runs = 0;
+    const failed = await ensurePtyDeps(logger, {
+      candidates: ['@lydell/node-pty'], env: { KISAMA_MANAGED: host },
+      packageManager: () => ({ kind: 'bun', file: 'bun', args: ['add'] }),
+      run: async (file, args) => { runs += 1; assert.deepStrictEqual(args, ['add', '--ignore-scripts', '@lydell/node-pty@^1.1.0'], 'Bun: add + 不执行安装脚本 + 候选规格'); return { ok: false, detail: 'exit=1 registry unreachable' }; },
+    });
+    assert.strictEqual(failed, null, '安装失败 → null');
+    assert.strictEqual(getDepsState().state, 'failed');
+    assert.strictEqual(await ensurePtyDeps(logger, { candidates: ['@lydell/node-pty'], env: {} }), null);
+    assert.strictEqual(runs, 1, '每进程只尝试一次');
+
+    resetPtyDeps();
+    let offRuns = 0;
+    assert.strictEqual(await ensurePtyDeps(logger, {
+      candidates: ['@lydell/node-pty'], env: { KISAMA_MANAGED: host, KISAMA_PTY_DEPS: 'OFF' },
+      packageManager: () => ({ kind: 'bun', file: 'bun', args: ['add'] }),
+      run: async () => { offRuns += 1; return { ok: true }; },
+    }), null, 'KISAMA_PTY_DEPS=off 关闭自举');
+    assert.strictEqual(offRuns, 0);
+    assert.strictEqual(getDepsState().state, 'disabled');
+
+    resetPtyDeps();
+    assert.strictEqual(await ensurePtyDeps(logger, {
+      candidates: ['@lydell/node-pty'], env: { KISAMA_MANAGED: host }, packageManager: () => null,
+    }), null, '运行时未自带包管理器 → 跳过');
+    assert.strictEqual(getDepsState().state, 'skipped');
+  } finally {
+    resetPtyDeps();
+    fs.rmSync(host, { recursive: true, force: true });
+  }
 
   // ---------- ensurePty: 进程内缓存形态 ----------
   const ptyImpl = await ensurePty();

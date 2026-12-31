@@ -186,7 +186,8 @@ public class kisama {
     // ==================== 任务持久化 (0.5.7, docs/API.MD 7.1) ====================
     // - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
     //   持久化关闭 (fail-closed, 绝不明文落盘)
-    // - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc
+    // - KSTORE 为运行时数据根目录 (任务库 <root>/store.enc, 缺省 $HOME/.tmp), off/0/none/false
+    //   显式关闭持久化; 兼容旧语义 (以 store.enc 结尾的文件路径取所在目录)
     // - 文件内容复用 0.5.6 响应加密容器 Base64(JSON{nonce,tag,ciphertext})
     //   (encryptAesPayload/decryptAesPayload), 明文为 {"magic","version","saved_at","data"}
     // - 仅持久化任务定义 (不含执行日志); 原子写 (tmp+move); I/O 故障仅记日志降级,
@@ -278,7 +279,7 @@ public class kisama {
     // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与
     // 整读内存的代价。0 = 关闭加密 (恒明文)。
     private static final long DOWNLOAD_ENCRYPT_MAX = Long.parseLong(DOTENV.getOrDefault("DOWNLOAD_ENCRYPT_MAX", "4194304"));
-    private static final String AGENT_VERSION = "0.7.3-java11";
+    private static final String AGENT_VERSION = "0.7.4-java11";
 
     // baseinfo 三组快照 (docs/API.MD 4.4): P 级进程内只建一次; T-local 30s; T-net 3600s.
     // 快照只含系统字段, 凭证在路由层按请求装配, 轮换不再清空
@@ -3922,9 +3923,10 @@ public class kisama {
         }
         String rawKey = resolveSetting("KSTORE_KEY", this.BAKED_KSTORE_KEY, null);
         rawKey = rawKey == null ? "" : rawKey.trim();
-        if (rawPath.isEmpty()) {
-            rawPath = Paths.get(taskStoreHomeDir(), ".tmp", "store.enc").toString();
-        }
+        String rootPath = rawPath.isEmpty()
+                ? Paths.get(taskStoreHomeDir(), ".tmp").toString()
+                : kstoreRootDir(rawPath).toString();
+        rawPath = Paths.get(rootPath, "store.enc").toString();
         byte[] key = parseTaskStoreKey(rawKey);
         if (key == null) {
             if (!rawKey.isEmpty()) {
@@ -3948,6 +3950,18 @@ public class kisama {
             }
         }
         return System.getProperty("user.dir");
+    }
+
+    // KSTORE 取值 → 数据根目录 (0.7.4): 新语义 KSTORE 即根目录, 任务库 <root>/store.enc; 兼容旧语义
+    // (以 store.enc 结尾的文件路径取所在目录), 既有部署的任务库与协议文件位置保持不变
+    private static Path kstoreRootDir(String raw) {
+        Path p = Paths.get(raw).toAbsolutePath().normalize();
+        Path name = p.getFileName();
+        if (name != null && name.toString().equalsIgnoreCase("store.enc")) {
+            Path parent = p.getParent();
+            return parent != null ? parent : p;
+        }
+        return p;
     }
 
     // 接受 hex (64 字符) 或 std base64, 解码后必须恰为 32 字节
@@ -4990,7 +5004,7 @@ public class kisama {
                 atomicWrite(path, json(kv).getBytes(StandardCharsets.UTF_8));
             } catch (IOException e) {
                 // 看护循环不因单个协议文件写失败中断: 只记日志
-                log("⚠️ 协议文件写入失败 " + path.getFileName() + ": " + e);
+                logWarn("⚠️ 协议文件写入失败 " + path.getFileName() + ": " + e);
             }
         }
 
@@ -5027,9 +5041,18 @@ public class kisama {
             }
         }
 
-        private static void log(String msg) {
+        // 管理器日志分级 (对齐 py/js/go): 缺省阈值 3 仅输出 ERROR; 阈值取外层 resolveLogLevel()
+        // (DOTENV = 真实环境变量 ∪ 启动 jar 同目录 .env, 与子进程日志同一口径), 输出格式不变
+        private static void logAt(int level, String msg) {
+            if (level < resolveLogLevel()) {
+                return;
+            }
             System.err.println("[kisama-manager] " + msg);
         }
+
+        private static void log(String msg) { logAt(LOG_LEVEL_INFO, msg); }          // INFO: 正常生命周期
+        private static void logWarn(String msg) { logAt(LOG_LEVEL_WARN, msg); }     // WARN: 可继续的降级
+        private static void logError(String msg) { logAt(LOG_LEVEL_ERROR, msg); }   // ERROR: 启动与看护故障
 
         private static void sleep(long ms) {
             try {
@@ -5067,7 +5090,7 @@ public class kisama {
         static int run(String[] userArgs) {
             Path launch = launchJar();
             if (launch == null) {
-                log("无法确定启动 jar (管理器模式需以 java -jar 方式启动); 单进程模式请加 --alone");
+                logError("无法确定启动 jar (管理器模式需以 java -jar 方式启动); 单进程模式请加 --alone");
                 return 2;
             }
             Supervisor s;
@@ -5076,7 +5099,7 @@ public class kisama {
                 Files.createDirectories(data);
                 s = new Supervisor(launch, data);
             } catch (IOException | RuntimeException e) {
-                log("数据目录不可用: " + e + "; 请检查 KSTORE 路径, 或改用 --alone 启动");
+                logError("数据目录不可用: " + e + "; 请检查 KSTORE 目录, 或改用 --alone 启动");
                 return 2;
             }
 
@@ -5084,7 +5107,7 @@ public class kisama {
             long other = num(field(s.fPid, "manager_pid"));
             if (other != 0 && other != s.myPid && pidAlive(other)
                     && sameProcess(other, launch, field(s.fPid, "manager_start"))) {
-                log("已有管理器在运行 (pid " + other + "), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录");
+                logError("已有管理器在运行 (pid " + other + "), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录");
                 return 2;
             }
             long stale = num(field(s.fPid, "agent_pid"));
@@ -5093,14 +5116,14 @@ public class kisama {
                     log("清理上一任管理器遗留的子进程 (pid " + stale + ")");
                     terminatePid(stale);
                 } else {
-                    log("登记的子进程 pid " + stale + " 已被其他进程复用, 不做清理");
+                    logWarn("登记的子进程 pid " + stale + " 已被其他进程复用, 不做清理");
                 }
             }
             writeJson(s.fPid, "manager_pid", s.myPid, "manager_start", s.myStart);
             try {
                 ensurePayload(launch, s.payload);
             } catch (IOException e) {
-                log("无法准备载荷 " + s.payload + ": " + e);
+                logError("无法准备载荷 " + s.payload + ": " + e);
                 remove(s.fPid);
                 return 2;
             }
@@ -5123,7 +5146,7 @@ public class kisama {
                 s.killChild();
             }, "kisama-manager-shutdown"));
             log("管理模式启动: 子进程 = " + s.payload + "; 数据目录 = " + s.data + "; 单进程启动请加 --alone");
-            return s.loop();
+            return s.loop(); // INFO: 缺省阈值 3 下不输出 (LOG_LEVEL=1 或 DEBUG=true 才显示)
         }
 
         /** 用户执行的那个 jar (java -jar 启动时即本类所在 jar); 无法确定返回 null */
@@ -5138,13 +5161,14 @@ public class kisama {
             }
         }
 
-        /** 管理器数据目录 = KSTORE 文件所在目录, 与 initTaskStore 的 resolveSetting 同源 (真实环境变量 > 启动 jar
-         *  同目录 .env; 宿主烘焙值只在构造函数里, 管理器不构造 agent, 无从取得); off/0/none/false 或未设置取 $HOME/.tmp */
+        /** 管理器数据目录 = KSTORE 根目录 (兼容旧语义 store.enc 路径取所在目录), 与 initTaskStore 的
+         *  resolveSetting 同源 (真实环境变量 > 启动 jar 同目录 .env; 宿主烘焙值只在构造函数里, 管理器
+         *  不构造 agent, 无从取得); off/0/none/false 或未设置取 $HOME/.tmp */
         private static Path dataDir() {
-            String raw = DOTENV.getOrDefault("KSTORE", "").trim().toLowerCase(Locale.ROOT);
-            if (!(raw.isEmpty() || raw.equals("off") || raw.equals("0") || raw.equals("none") || raw.equals("false"))) {
-                Path store = Paths.get(raw).toAbsolutePath().normalize();
-                return store.getParent() != null ? store.getParent() : store;
+            String raw = DOTENV.getOrDefault("KSTORE", "").trim();
+            String lower = raw.toLowerCase(Locale.ROOT);
+            if (!(lower.isEmpty() || lower.equals("off") || lower.equals("0") || lower.equals("none") || lower.equals("false"))) {
+                return kstoreRootDir(raw);
             }
             return Paths.get(taskStoreHomeDir(), ".tmp");
         }
@@ -5246,7 +5270,7 @@ public class kisama {
                                     writeJson(fLast, "result", "failed", "from", from, "to", to, "reason", reason,
                                             "at", System.currentTimeMillis() / 1000);
                                     remove(fSwitch);
-                                    log("❌ 安装 " + to + " 失败: " + reason);
+                                    logError("❌ 安装 " + to + " 失败: " + reason);
                                 }
                                 gated = Files.exists(fSwitch); // 安装失败时标记已清除, 本轮按普通启动处理
                             }
@@ -5273,12 +5297,12 @@ public class kisama {
                             }
                             fails++;
                             long delay = (long) Math.min(BACKOFF_MAX_S, Math.pow(2, Math.min(fails - 1, 6)));
-                            log("子进程已退出 (code=" + code + "), " + delay + " 秒后重启");
+                            logError("子进程已退出 (code=" + code + "), " + delay + " 秒后重启");
                             pause(delay * 1000);
                         } catch (Exception e) {
                             // 看护循环不能被单次异常打断 (否则子进程失去看护): 收回可能在跑的子进程; 切换窗口内
                             // 出错一律回滚, 保证在役的仍是经过验证的版本; 随后按崩溃退避重来
-                            log("管理器异常: " + e);
+                            logError("管理器异常: " + e);
                             killChild();
                             if (gated && !switchOK) {
                                 rollback("管理器异常: " + e);
@@ -5306,7 +5330,7 @@ public class kisama {
                     pb.environment().putAll(env);
                     p = pb.inheritIO().start(); // stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
                 } catch (IOException e) {
-                    log("无法拉起子进程: " + e);
+                    logError("无法拉起子进程: " + e);
                     return new Object[]{"not_ready", -1};
                 }
                 child = p;
@@ -5319,7 +5343,7 @@ public class kisama {
                     if (!p.isAlive()) {
                         int code = p.exitValue();
                         if (readyAt == null) {
-                            log("子进程启动失败 (未就绪即退出, code=" + code + ")");
+                            logError("子进程启动失败 (未就绪即退出, code=" + code + ")");
                             return new Object[]{"not_ready", code};
                         }
                         if (gated && !switchOK) {
@@ -5332,7 +5356,7 @@ public class kisama {
                         if (num(field(fReady, "pid")) == childPid) {
                             readyAt = now;
                         } else if (now - started > READY_TIMEOUT_MS * 1_000_000L) {
-                            log("子进程 " + (now - started) / 1_000_000_000L + " 秒内未就绪, 终止后重试");
+                            logError("子进程 " + (now - started) / 1_000_000_000L + " 秒内未就绪, 终止后重试");
                             killChild();
                             return new Object[]{"not_ready", -1};
                         }
@@ -5397,13 +5421,13 @@ public class kisama {
                         try {
                             moveReplacing(fBak, payload, false);
                         } catch (IOException e) {
-                            log("⚠️ 回滚失败, 无法还原上一版: " + e);
+                            logError("⚠️ 回滚失败, 无法还原上一版: " + e);
                         }
                     }
                     remove(fSwitch);
-                    log("⏪ 切换到 " + to + " 失败 (" + reason + "), 已回滚到 " + from);
+                    logError("⏪ 切换到 " + to + " 失败 (" + reason + "), 已回滚到 " + from);
                 } catch (Exception e) {
-                    log("⚠️ 回滚过程出错: " + e);
+                    logError("⚠️ 回滚过程出错: " + e);
                 }
             }
 
@@ -7591,7 +7615,12 @@ public class kisama {
                         "https://api6.ipify.org",
                         "https://v6.ident.me",
                         "https://api64.ipify.org",
-                        "https://icanhazip.com"
+                        "https://icanhazip.com",
+                        "https://api.openai.com/cdn-cgi/trace",
+                        "https://api.anthropic.com/cdn-cgi/trace",
+                        "https://api.groq.com/cdn-cgi/trace",
+                        "https://api.mistral.ai/cdn-cgi/trace",
+                        "https://gateway.discord.gg/cdn-cgi/trace"
                 }
                 : new String[]{
                         "https://api.ipify.org",
@@ -7600,7 +7629,12 @@ public class kisama {
                         "https://ifconfig.me/ip",
                         "https://ipecho.net/plain",
                         "https://ipinfo.io/ip",
-                        "https://myexternalip.com/raw"
+                        "https://myexternalip.com/raw",
+                        "https://api.openai.com/cdn-cgi/trace",
+                        "https://api.anthropic.com/cdn-cgi/trace",
+                        "https://api.groq.com/cdn-cgi/trace",
+                        "https://api.mistral.ai/cdn-cgi/trace",
+                        "https://gateway.discord.gg/cdn-cgi/trace"
                 };
         java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
                 .connectTimeout(java.time.Duration.ofSeconds(2))
@@ -7618,7 +7652,7 @@ public class kisama {
                         java.net.http.HttpResponse.BodyHandlers.ofString()
                 );
                 if (response.statusCode() == 200) {
-                    String ip = response.body().trim();
+                    String ip = extractIpFromBody(response.body());
                     boolean valid = wantV6 ? isGlobalUnicastIpv6Text(ip) : isValidIpv4Text(ip);
                     if (valid) {
                         if (wantV6) {
@@ -7636,6 +7670,16 @@ public class kisama {
             }
         }
         return null;
+    }
+
+    // 从回显响应提取 IP: /cdn-cgi/trace 取 ip= 行, 普通纯文本响应原样返回
+    private static String extractIpFromBody(String body) {
+        String text = body == null ? "" : body.trim();
+        for (String line : text.split("\\R")) {
+            String s = line.trim();
+            if (s.startsWith("ip=")) return s.substring(3).trim();
+        }
+        return text;
     }
 
     // 严格点分十进制 IPv4 文本校验: 拒绝含 ':' 的 v6 文本与越界八位组 (语义对齐 go isValidIPv4)

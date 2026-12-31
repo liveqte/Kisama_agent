@@ -38,11 +38,11 @@ function mkFixture() {
   };
 }
 
-function withEuid(uid, fn) {
+function withUidGid(uid, gid, fn) {
   const savedEuid = process.geteuid;
   const savedEgid = process.getegid;
   process.geteuid = () => uid;
-  process.getegid = () => uid;
+  process.getegid = () => gid;
   try {
     return fn();
   } finally {
@@ -51,11 +51,39 @@ function withEuid(uid, fn) {
   }
 }
 
+function withEuid(uid, fn) {
+  return withUidGid(uid, uid, fn);
+}
+
+function withNoEuid(fn) {
+  const savedEuid = process.geteuid;
+  const savedEgid = process.getegid;
+  process.geteuid = undefined;
+  process.getegid = undefined;
+  try {
+    return fn();
+  } finally {
+    if (savedEuid === undefined) delete process.geteuid; else process.geteuid = savedEuid;
+    if (savedEgid === undefined) delete process.getegid; else process.getegid = savedEgid;
+  }
+}
+
+function withPlatform(platform, fn) {
+  const desc = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: platform });
+  try {
+    return fn();
+  } finally {
+    Object.defineProperty(process, 'platform', desc);
+  }
+}
+
 async function testRoot() {
   const c = new SystemInfoCollector();
-  assert.strictEqual(c._markRoot(), false, 'Windows/no-POSIX must not report root');
-  assert.strictEqual(withEuid(0, () => c._markRoot()), true, 'effective uid/gid 0 hits');
-  assert.strictEqual(withEuid(998, () => c._markRoot()), false, 'effective uid/gid 998 misses');
+  assert.strictEqual(withNoEuid(() => c._markRoot()), false, 'no POSIX euid API must not report root');
+  assert.strictEqual(withUidGid(0, 0, () => c._markRoot()), true, 'effective uid/gid 0 hits');
+  assert.strictEqual(withUidGid(0, 998, () => c._markRoot()), false, 'uid 0 with gid 998 misses');
+  assert.strictEqual(withUidGid(998, 998, () => c._markRoot()), false, 'effective uid/gid 998 misses');
 }
 
 function testDevNumbers() {
@@ -211,20 +239,24 @@ function testConfigMarks() {
     assert.strictEqual(withConfigState({ kmode }, () => c._markKmode2()), kmode2, `KMODE=${kmode} kmode2`);
     assert.strictEqual(withConfigState({ kmode }, () => c._markKmode3()), kmode3, `KMODE=${kmode} kmode3`);
   }
-  // 非 Linux (真实 process.platform): 配置类标记仍输出, 主机探测跳过
-  assert.deepStrictEqual(
-    withConfigState({ kmode: '1', storeEnabled: true }, () => c.detectMarks()),
-    ['kstore', 'kmode1'], 'non-Linux still reports config marks');
-  assert.deepStrictEqual(
-    withConfigState({ kmode: '0', storeEnabled: false }, () => c.detectMarks()),
-    [], 'non-Linux without config marks stays []');
+  // 非 Linux (显式切 platform, 不依赖真实运行平台): 配置类标记仍输出, 主机探测跳过
+  withPlatform('win32', () => {
+    assert.deepStrictEqual(
+      withConfigState({ kmode: '1', storeEnabled: true }, () => c.detectMarks()),
+      ['kstore', 'kmode1'], 'non-Linux still reports config marks');
+    assert.deepStrictEqual(
+      withConfigState({ kmode: '0', storeEnabled: false }, () => c.detectMarks()),
+      [], 'non-Linux without config marks stays []');
+  });
 }
 
 function testOrderAndNonLinux() {
   const c = new SystemInfoCollector();
-  assert.deepStrictEqual(
-    withConfigState({ kmode: '0', storeEnabled: false }, () => c.detectMarks()), [],
-    'non-Linux with no config marks returns []');
+  withPlatform('win32', () => {
+    assert.deepStrictEqual(
+      withConfigState({ kmode: '0', storeEnabled: false }, () => c.detectMarks()), [],
+      'non-Linux with no config marks returns []');
+  });
 
   const saved = {
     root: SystemInfoCollector.prototype._markRoot,

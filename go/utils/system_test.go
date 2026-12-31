@@ -122,3 +122,25 @@ func TestLocalIPProbesRespectFamily(t *testing.T) {
 		t.Errorf("getLocalIPv6() = %q, must never return an IPv4 literal", ip)
 	}
 }
+
+// TestExtractIPFromBody 覆盖普通纯文本回显与 Cloudflare /cdn-cgi/trace 多行响应。
+func TestExtractIPFromBody(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain v4", "8.8.8.8\n", "8.8.8.8"},
+		{"plain v6", "2400:cb00:2048:1::c629:d7a2\r\n", "2400:cb00:2048:1::c629:d7a2"},
+		{"trace", "fl=15f983\nh=api.openai.com\nip=203.0.113.10\nts=1798650373.000\nloc=US\n", "203.0.113.10"},
+		{"trace v6", "fl=1\nip=2001:db8::1\nloc=SG\n", "2001:db8::1"},
+		{"trace no ip line", "fl=1\nh=example.com\n", "fl=1\nh=example.com"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractIPFromBody(tc.in); got != tc.want {
+				t.Errorf("extractIPFromBody(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

@@ -6,6 +6,11 @@ import (
 
 // TestConfigCreation tests configuration creation
 func TestConfigCreation(t *testing.T) {
+	// 隔离宿主 KPORT/PORT/SERVER_PORT (在役 agent 的 shell 常带 KPORT): 空值阻断 .env 填补,
+	// 让缺省端口 8000 路径被测到, 也不受宿主 KPORT=0 之类取值影响。
+	t.Setenv("KPORT", "")
+	t.Setenv("PORT", "")
+	t.Setenv("SERVER_PORT", "")
 	cfg, err := New()
 	if err != nil {
 		t.Fatalf("Failed to create config: %v", err)

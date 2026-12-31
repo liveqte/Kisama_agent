@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -121,7 +122,8 @@ type harness struct {
 	stopOnce sync.Once
 }
 
-// newSandbox 只准备数据目录与环境 (不拉起管理器): KSTORE 指向沙盒, 测试进程自身不是被管理的 agent。
+// newSandbox 只准备数据目录与环境 (不拉起管理器): KSTORE 根目录指向沙盒 (旧语义 store.enc 兼容),
+// 测试进程自身不是被管理的 agent。
 func newSandbox(t *testing.T) (dir, exe string) {
 	t.Helper()
 	dir = t.TempDir()
@@ -267,9 +269,15 @@ func TestDataDir(t *testing.T) {
 	dir := t.TempDir()
 	launch := filepath.Join(dir, "app", "agent") // 只用到所在目录, 文件无需存在
 
+	// 新语义: KSTORE 即运行时数据根目录
+	t.Setenv("KSTORE", filepath.Join(dir, "from-env"))
+	if got := DataDir(launch); got != filepath.Join(dir, "from-env") {
+		t.Fatalf("真实环境变量 (根目录): got %q", got)
+	}
+	// 旧语义兼容: 以 store.enc 结尾的文件路径取所在目录
 	t.Setenv("KSTORE", filepath.Join(dir, "from-env", "store.enc"))
 	if got := DataDir(launch); got != filepath.Join(dir, "from-env") {
-		t.Fatalf("真实环境变量: got %q", got)
+		t.Fatalf("真实环境变量 (旧 store.enc 路径): got %q", got)
 	}
 
 	_ = os.Unsetenv("KSTORE") // 真正"未设置" (LookupEnv 语义: 存在但为空 ≠ 未设置); 下方再次 Setenv 会登记还原
@@ -277,9 +285,9 @@ func TestDataDir(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "app", ".env"), []byte(
 		"# 注释行\nexport KSTORE = \""+filepath.Join(dir, "from-dotenv", "store.enc")+"\"\nKSTORE_KEY=k\n"), 0o600)
 	if got := DataDir(launch); got != filepath.Join(dir, "from-dotenv") {
-		t.Fatalf("KSTORE 仅在启动文件同目录 .env: got %q", got)
+		t.Fatalf("KSTORE 仅在启动文件同目录 .env (旧 store.enc 路径): got %q", got)
 	}
-	t.Setenv("KSTORE", filepath.Join(dir, "from-env", "store.enc"))
+	t.Setenv("KSTORE", filepath.Join(dir, "from-env"))
 	if got := DataDir(launch); got != filepath.Join(dir, "from-env") {
 		t.Fatalf("真实环境变量应优先于 .env: got %q", got)
 	}
@@ -301,10 +309,138 @@ func TestDataDir(t *testing.T) {
 		}
 	}
 
-	t.Setenv("KSTORE", filepath.Join("rel", "store.enc"))
+	t.Setenv("KSTORE", filepath.Join("rel", "root"))
 	wd, _ := os.Getwd()
+	if got, want := DataDir(launch), filepath.Join(wd, "rel", "root"); got != want {
+		t.Fatalf("相对 KSTORE 根目录应相对当前工作目录: got %q want %q", got, want)
+	}
+	t.Setenv("KSTORE", filepath.Join("rel", "store.enc"))
 	if got, want := DataDir(launch), filepath.Join(wd, "rel"); got != want {
-		t.Fatalf("相对 KSTORE 应相对当前工作目录: got %q want %q", got, want)
+		t.Fatalf("相对 KSTORE (旧 store.enc 路径) 应相对当前工作目录: got %q want %q", got, want)
+	}
+}
+
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = old }()
+	fn()
+	_ = w.Close()
+	raw, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestManagerLogLevel(t *testing.T) {
+	// 取值: 显式 0~3 / 名称优先, 非法回退 3; 未显式设置时 DEBUG=true 接管 0, 否则缺省 3 (仅 ERROR)
+	cases := []struct {
+		raw   string
+		debug bool
+		want  logLevel
+	}{
+		{"", false, logLevelError},
+		{"", true, logLevelDebug},
+		{"0", false, logLevelDebug},
+		{"1", false, logLevelInfo},
+		{"2", false, logLevelWarn},
+		{"3", false, logLevelError},
+		{" 2 ", false, logLevelWarn},
+		{"debug", false, logLevelDebug},
+		{"INFO", false, logLevelInfo},
+		{"warn", false, logLevelWarn},
+		{"Error", false, logLevelError},
+		{"abc", false, logLevelError},
+		{"4", false, logLevelError},
+		{"-1", false, logLevelError},
+	}
+	for _, c := range cases {
+		if got := parseLogLevel(c.raw, c.debug); got != c.want {
+			t.Errorf("parseLogLevel(%q, %v) = %v, want %v", c.raw, c.debug, got, c.want)
+		}
+	}
+	// 阈值门控: level >= 阈值才输出
+	if logEnabled(logLevelInfo, logLevelError) || !logEnabled(logLevelError, logLevelError) {
+		t.Fatal("缺省阈值 3 应仅放行 ERROR")
+	}
+	if !logEnabled(logLevelInfo, logLevelInfo) || !logEnabled(logLevelWarn, logLevelInfo) {
+		t.Fatal("INFO 阈值应放行 INFO 及以上")
+	}
+	if logEnabled(logLevelInfo, logLevelWarn) || !logEnabled(logLevelWarn, logLevelWarn) {
+		t.Fatal("WARN 阈值应放行 WARN 及以上")
+	}
+
+	// 环境变量 / 启动文件同目录 .env 解析 (真实环境变量存在即为准, 含空值)
+	dir := t.TempDir()
+	app := filepath.Join(dir, "app")
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launch := filepath.Join(app, "agent")
+	dotenv := filepath.Join(app, ".env")
+	t.Setenv("LOG_LEVEL", "")
+	t.Setenv("DEBUG", "")
+	_ = os.Unsetenv("LOG_LEVEL")
+	_ = os.Unsetenv("DEBUG")
+	if err := os.WriteFile(dotenv, []byte("LOG_LEVEL=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveLogLevel(launch); got != logLevelInfo {
+		t.Fatalf(".env 的 LOG_LEVEL=1: got %v", got)
+	}
+	t.Setenv("LOG_LEVEL", "2")
+	if got := resolveLogLevel(launch); got != logLevelWarn {
+		t.Fatalf("真实环境变量应优先于 .env: got %v", got)
+	}
+	t.Setenv("LOG_LEVEL", "") // 存在但为空: .env 的 LOG_LEVEL 不填补
+	if got := resolveLogLevel(launch); got != logLevelError {
+		t.Fatalf("空 LOG_LEVEL 不应回落 .env: got %v", got)
+	}
+	_ = os.Unsetenv("LOG_LEVEL")
+	if err := os.WriteFile(dotenv, []byte("DEBUG=true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveLogLevel(launch); got != logLevelDebug {
+		t.Fatalf(".env 的 DEBUG=true 应接管为 0: got %v", got)
+	}
+	t.Setenv("LOG_LEVEL", "2")
+	if got := resolveLogLevel(launch); got != logLevelWarn {
+		t.Fatalf("显式 LOG_LEVEL 应优先于 DEBUG: got %v", got)
+	}
+
+	// 分级输出: 缺省阈值 3 下 INFO/WARN 静默, 仅 ERROR 输出; 前缀与格式不变 (不追加 [级别] 标签)
+	oldLevel := currentLogLevel
+	t.Cleanup(func() { currentLogLevel = oldLevel })
+	currentLogLevel = logLevelError
+	if out := captureStderr(t, func() {
+		logInfo("管理模式启动")
+		logWarn("数据目录回退")
+		logError("无法拉起子进程")
+	}); out != "[kisama-manager] 无法拉起子进程\n" {
+		t.Fatalf("缺省阈值应仅输出 ERROR 且格式不变: %q", out)
+	}
+	currentLogLevel = logLevelInfo
+	if out := captureStderr(t, func() {
+		logInfo("管理模式启动")
+		logWarn("数据目录回退")
+		logError("无法拉起子进程")
+	}); out != "[kisama-manager] 管理模式启动\n[kisama-manager] 数据目录回退\n[kisama-manager] 无法拉起子进程\n" {
+		t.Fatalf("INFO 阈值输出不符: %q", out)
+	}
+	currentLogLevel = logLevelWarn
+	if out := captureStderr(t, func() {
+		logInfo("管理模式启动")
+		logWarn("数据目录回退")
+		logError("无法拉起子进程")
+	}); out != "[kisama-manager] 数据目录回退\n[kisama-manager] 无法拉起子进程\n" {
+		t.Fatalf("WARN 阈值输出不符: %q", out)
 	}
 }
 

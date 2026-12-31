@@ -15,12 +15,16 @@ import (
 )
 
 // Root paths are variables so offline tests can point them at temporary fixtures.
+// euid/egid are likewise injectable so root-mark and passwd weak-fallback tests are
+// deterministic on both root and non-root Linux hosts.
 var (
 	marksProcRoot = "/proc"
 	marksDevRoot  = "/dev"
 	marksEtcRoot  = "/etc"
 	marksRunRoot  = "/run"
 	marksRoot     = "/"
+	marksGeteuid  = os.Geteuid
+	marksGetegid  = os.Getegid
 )
 
 const (
@@ -58,7 +62,7 @@ func detectMarksLinux() []string {
 }
 
 func markRoot() bool {
-	return os.Geteuid() == 0 && os.Getegid() == 0
+	return marksGeteuid() == 0 && marksGetegid() == 0
 }
 
 func markKVM() bool {
@@ -129,7 +133,7 @@ func markPterodactyl() bool {
 	if !ok {
 		return false
 	}
-	euid := os.Geteuid()
+	euid := marksGeteuid()
 	for _, line := range strings.Split(string(passwd), "\n") {
 		fields := strings.Split(line, ":")
 		if len(fields) > 2 {

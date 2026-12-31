@@ -15,6 +15,7 @@
 """
 
 import asyncio
+import io
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,7 +57,7 @@ def environ(**kv):
 
 
 # ---- panel agent-source.ts 的同名实现, 按源码照抄作为互认基准 (只认 PERSIST 白名单, 不含公钥键) ----
-PERSIST_ENV_KEYS = ("KMODE", "KPATH", "KNAME", "KNAME_KEY", "KHUB", "KHUB_PORTS", "KHUB_GROUP",
+PERSIST_ENV_KEYS = ("KPORT", "KMODE", "KPATH", "KNAME", "KNAME_KEY", "KHUB", "KHUB_PORTS", "KHUB_GROUP",
                     "KSTORE_KEY", "KSTORE")
 _JSON_STR = r'"(?:[^"\\]|\\.)*"'
 PANEL_PY_LINE_RE = re.compile(r"^[\t ]*(?:_os\.environ\[" + _JSON_STR + r"\]\s*=\s*" + _JSON_STR + r"\s*;?[\t ]*)+$")
@@ -147,6 +148,17 @@ class TestDataDir(unittest.TestCase):
         self.assertEqual(norm(agent._mgr_data_dir(self.launch)), norm(expect), "管理器数据目录")
         self.assertEqual(norm(store_dir), norm(expect), "TaskStore 生效路径所在目录")
 
+    def test_kstore_root_and_legacy_dotenv(self):
+        root = os.path.join(self.tmp, "root")
+        legacy = os.path.join(self.tmp, "legacy", "store.enc")
+        base = dict(KSTORE_KEY=KEY, USERPROFILE=self.home, HOME=self.home, KISAMA_MANAGED=None, KNAME=None)
+        # 新语义: KSTORE 即数据根目录 (协议文件与任务库 <root>/store.enc 都在其下)
+        with environ(KSTORE=root, **base):
+            self.check(root)
+        # 旧语义兼容: 以 store.enc 结尾的文件路径取所在目录
+        with environ(KSTORE=legacy, **base):
+            self.check(os.path.dirname(legacy))
+
     def test_env_then_dotenv(self):
         a, b = os.path.join(self.tmp, "a", "store.enc"), os.path.join(self.tmp, "b", "store.enc")
         base = dict(KSTORE_KEY=KEY, USERPROFILE=self.home, HOME=self.home, KISAMA_MANAGED=None, KNAME=None)
@@ -192,7 +204,7 @@ class TestDataDir(unittest.TestCase):
 
 
 class TestEnvHeader(unittest.TestCase):
-    ENTRIES = [("ECDSA_PUBKEY", "AxLjwYMr0CZ1W5HkfakURXdgpUVqbgJUirB4ZkRZu7k3"), ("KMODE", "3"),
+    ENTRIES = [("ECDSA_PUBKEY", "AxLjwYMr0CZ1W5HkfakURXdgpUVqbgJUirB4ZkRZu7k3"), ("KPORT", "18082"), ("KMODE", "3"),
                ("KNAME", 'say "hi" \\ bye'), ("KSTORE", "/srv/k/store.enc"), ("KNAME_KEY", "秘密"),
                ("KSTORE_KEY", KEY)]
 
@@ -250,6 +262,34 @@ class TestEnvHeader(unittest.TestCase):
         with self.assertRaises(agent._MgrUpgradeError) as ctx:
             agent._mgr_prepare_text(b"\xff\xfe\x00bad", None)
         self.assertEqual((ctx.exception.status_code, ctx.exception.code), (422, "invalid_payload"))
+
+
+class TestChildEnvBase(unittest.TestCase):
+    """管理器拉子进程前重建基础环境: 文件头注入键与 _load_dotenv 填充键剔除, 真实环境变量保留"""
+
+    def test_header_and_dotenv_keys_stripped(self):
+        with tempfile.TemporaryDirectory(prefix="kisama-mgr-unit-") as d:
+            launch = os.path.join(d, "agent.py")
+            Path(launch).write_text(
+                "#!/usr/bin/env python3" + NL + "import os as _os" + NL +
+                '_os.environ["KPORT"] = "18082"' + NL + '_os.environ["KNAME"] = "from-header"' + NL +
+                "print(1)" + NL, encoding="utf-8")
+            with environ(KPORT="18082", KNAME="from-header", OTHER="keep"):
+                saved = set(agent._DOTENV_INJECTED_KEYS)
+                agent._DOTENV_INJECTED_KEYS.clear()
+                try:
+                    base = agent._mgr_child_env_base(launch)
+                    self.assertEqual(base.get("OTHER"), "keep")
+                    self.assertNotIn("KPORT", base, "头注入键从子进程基础环境剔除")
+                    self.assertNotIn("KNAME", base)
+                    with environ(KSTORE_KEY="11" * 32, OTHER="keep"):
+                        agent._DOTENV_INJECTED_KEYS.add("KSTORE_KEY")
+                        base2 = agent._mgr_child_env_base(launch)
+                    self.assertNotIn("KSTORE_KEY", base2)
+                    self.assertEqual(base2.get("OTHER"), "keep")
+                finally:
+                    agent._DOTENV_INJECTED_KEYS.clear()
+                    agent._DOTENV_INJECTED_KEYS.update(saved)
 
 
 class TestReplaceRetry(unittest.TestCase):
@@ -440,6 +480,90 @@ class TestRouteGates(unittest.TestCase):
             status, body = self.body(self.upgrade(path="/nonexistent", version=agent.Config.AGENT_VERSION))
             self.assertEqual((status, body["result"]), (200, "already_current"))
             self.assertFalse(os.path.exists(os.path.join(data, "kisama-agent-python.switch")))
+
+
+class TestManagerLogLevel(unittest.TestCase):
+    """管理器日志分级 (docs/API.MD 15.2): 缺省阈值 3 仅 ERROR, INFO 启动日志缺省不输出;
+    阈值取值口径同 3.4 (LOG_LEVEL 显式 0~3 / py 高位频道 11~15 按 INFO; DEBUG=true 接管 0)"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kisama-mgr-log-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.launch = os.path.join(self.tmp, "agent.py")
+        Path(self.launch).write_text("#!/usr/bin/env python3" + NL, encoding="utf-8")
+
+    def dotenv(self, text):
+        target = os.path.join(self.tmp, ".env")
+        if text is None:
+            if os.path.exists(target):
+                os.remove(target)
+        else:
+            with open(target, "w", encoding="utf-8", newline=NL) as f:
+                f.write(text)
+
+    def test_level_resolution(self):
+        self.dotenv(None)
+        # 缺省: 未设 LOG_LEVEL/DEBUG -> 3 (仅 ERROR)
+        with environ(LOG_LEVEL=None, DEBUG=None):
+            self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_ERROR)
+            for raw, want in (("0", 0), ("1", 1), ("2", 2), ("3", 3), (" 2 ", 2), ("11", 1), ("15", 1)):
+                with self.subTest(LOG_LEVEL=raw), environ(LOG_LEVEL=raw):
+                    self.assertEqual(agent._mgr_log_level(self.launch), want)
+            for bad in ("abc", "4", "-1", "16", "10"):
+                with self.subTest(LOG_LEVEL=bad), environ(LOG_LEVEL=bad):
+                    self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_ERROR)
+            # DEBUG=true 接管为 0; 显式 LOG_LEVEL 优先
+            for debug in ("true", "TRUE", " True "):
+                with self.subTest(DEBUG=debug), environ(LOG_LEVEL=None, DEBUG=debug):
+                    self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_DEBUG)
+            with environ(LOG_LEVEL="2", DEBUG="true"):
+                self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_WARN)
+            with environ(LOG_LEVEL=None, DEBUG="false"):
+                self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_ERROR)
+
+    def test_dotenv_and_env_priority(self):
+        with environ(LOG_LEVEL=None, DEBUG=None):
+            self.dotenv("LOG_LEVEL=1" + NL)
+            self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_INFO)
+            # 真实环境变量优先于 .env
+            with environ(LOG_LEVEL="2"):
+                self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_WARN)
+            # 环境变量存在但为空: 不读 .env 的 LOG_LEVEL (回落 DEBUG / 缺省 3)
+            with environ(LOG_LEVEL=""):
+                self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_ERROR)
+        # .env 的 DEBUG=true 同样接管
+        with environ(LOG_LEVEL=None, DEBUG=None):
+            self.dotenv("DEBUG=true" + NL)
+            self.assertEqual(agent._mgr_log_level(self.launch), agent._MGR_LOG_DEBUG)
+
+    def test_gating_and_format(self):
+        self.dotenv(None)
+
+        def emit(level, msg, env):
+            buf = io.StringIO()
+            merged = {"LOG_LEVEL": None, "DEBUG": None}
+            merged.update(env)
+            with environ(**merged), redirect_stderr(buf):
+                agent._mgr_log(msg, level, self_path=self.launch)
+            return buf.getvalue()
+
+        # 缺省阈值 3: INFO/WARN 静默, 仅 ERROR 输出且格式不变 (前缀 + 原文, 不追加 [级别] 标签)
+        self.assertEqual(emit(agent._MGR_LOG_INFO, "管理模式启动", {}), "")
+        self.assertEqual(emit(agent._MGR_LOG_WARN, "数据目录回退", {}), "")
+        self.assertEqual(emit(agent._MGR_LOG_ERROR, "无法拉起子进程", {}),
+                         "[kisama-manager] 无法拉起子进程" + NL)
+        # LOG_LEVEL=1 (INFO): INFO 及以上输出 (INFO / WARN / ERROR)
+        self.assertEqual(emit(agent._MGR_LOG_INFO, "管理模式启动", {"LOG_LEVEL": "1"}),
+                         "[kisama-manager] 管理模式启动" + NL)
+        self.assertEqual(emit(agent._MGR_LOG_WARN, "数据目录回退", {"LOG_LEVEL": "1"}),
+                         "[kisama-manager] 数据目录回退" + NL)
+        # LOG_LEVEL=2: WARN 及以上输出
+        self.assertEqual(emit(agent._MGR_LOG_WARN, "数据目录回退", {"LOG_LEVEL": "2"}),
+                         "[kisama-manager] 数据目录回退" + NL)
+        # DEBUG=true: 未显式 LOG_LEVEL 时 INFO 输出; 显式 LOG_LEVEL=3 仍以显式为准
+        self.assertEqual(emit(agent._MGR_LOG_INFO, "管理模式启动", {"DEBUG": "true"}),
+                         "[kisama-manager] 管理模式启动" + NL)
+        self.assertEqual(emit(agent._MGR_LOG_INFO, "管理模式启动", {"DEBUG": "true", "LOG_LEVEL": "3"}), "")
 
 
 if __name__ == "__main__":

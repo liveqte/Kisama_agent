@@ -192,6 +192,8 @@ func absOrRaw(dir string) string {
 
 // New creates and returns a new Config instance
 func New() (*Config, error) {
+	// .env 自举 (0.7.3 管理器起不再挂包 init: 管理器进程不固化 .env, 由子进程每次启动重读)
+	LoadDotEnv()
 	// Generate Noise keys
 	noiseKeys, err := GenerateNoiseKeys()
 	if err != nil {
@@ -301,7 +303,7 @@ func New() (*Config, error) {
 
 	agentVersion := os.Getenv("AGENT_VERSION")
 	if agentVersion == "" {
-		agentVersion = "0.7.3-go"
+		agentVersion = "0.7.4-go"
 	}
 
 	// 0.6.9: 默认/上限 24→8760 小时 (365 天, docs/API.MD 端点 25); 幂等/ttl 变更轮换语义不变

@@ -31,7 +31,7 @@ python py/agent.py --alone  # 单进程模式（各端写法相同）
 
 - 监听端口经环境变量指定，优先级 `KPORT` > `PORT` > `SERVER_PORT`，均未设置时为 8000；`HOST` 控制绑定地址。
 - `DEBUG=true` 进入调试模式（日志全量、响应明文并下发密钥），仅供排查，生产环境禁用。
-- 管理器只用标准库，不加载任何业务依赖：agent 子进程崩溃按 1~60 秒退避重启、启动 120 秒内未监听视为失败、停止时回收子进程；协议文件放在 `KSTORE` 所在目录（未设置时为 `$HOME/.tmp`）。详见下文「动态升级与管理器模式」与 `docs/API.MD` 十五。
+- 管理器只用标准库，不加载任何业务依赖：agent 子进程崩溃按 1~60 秒退避重启、启动 120 秒内未监听视为失败、停止时回收子进程；协议文件与任务库放在 `KSTORE` 根目录（未设置时为 `$HOME/.tmp`）。详见下文「动态升级与管理器模式」与 `docs/API.MD` 十五。
 
 ### 获取产物
 
@@ -110,9 +110,10 @@ sh go/kisama_service.sh start --dir /opt/kisama --port 8000
 
 ```bash
 export KSTORE_KEY=$(openssl rand -hex 32)   # 必需：注入 32 字节密钥即启用
-export KSTORE=$HOME/.tmp/store.enc          # 可选：存储路径；KSTORE=off 显式关闭
+export KSTORE=$HOME/.tmp                    # 可选：运行时数据根目录（任务库 <root>/store.enc）；KSTORE=off 显式关闭
 ```
 
+- `KSTORE` 是运行时数据根目录（0.7.4 起；管理器协议文件与 `kisama-agent-<端>/` 载荷目录同样落在其下），兼容旧值 `store.enc` 文件路径（取其所在目录，既有部署位置不变）。
 - 任务每次变更后 AES-256-GCM 加密原子落盘；agent 重启自动恢复：启动任务本地自动执行一次、定时任务恢复调度，全程离线自治、不需要控制端连接。
 - fail-closed：无密钥或密钥非法时持久化自动关闭，绝不降级明文落盘，其余功能不受影响；存储文件损坏或密钥不匹配时自动隔离改名（`store.enc.bad-*`）并以空任务启动。
 - 更换 `KSTORE_KEY` 后旧存储无法解密（任务丢失，需重新下发）。
@@ -127,6 +128,58 @@ export KSTORE=$HOME/.tmp/store.enc          # 可选：存储路径；KSTORE=off
 - 两个 POST **仅接受控制端静态密钥签名**（临时密钥 / MCP 持有者一律 403）；`--alone` 模式下返回 409。
 - py / js 的载荷就是启动文件本身（升级原地覆盖，url 模式会按控制端同款格式补回文件头里的环境变量）；go / java / java11 的载荷是数据目录里的副本（启动文件保持原样）。
 - 热升级不安装新依赖；升级瞬间在途请求与终端会话中断。契约全文见 `docs/API.MD` 十五。
+
+### 受限平台自适应（js，0.7.4 起）：distroless / 无 shell / 打包器部署
+
+**仅 js 端。** 一类平台不具备"完整 Linux"：`/bin` 与 `/usr/bin` 是空的（没有 `sh`）、以非 root 运行、`$HOME` 不可写、由打包器按依赖清单部署（只带走 JS 文件，`.wasm` / `.node` / rust 库与 optional 平台包被丢弃）。典型如 Prisma Compute。js 端在这些平台上开箱即用——起得来、路由不被环境失败打断、缺什么按需补齐：
+
+| 能力 | 平台缺什么时 | js 端的行为 |
+| :--- | :--- | :--- |
+| **shell** | 系统没有任何 shell | 从 Alpine 官方 CDN 下载 minirootfs（约 3 MB，HTTPS + 官方 `.sha256` 旁证）解包到自己的数据目录，经 musl loader 启动 busybox；每个 applet 生成包装并前置到 `PATH`。`exec` / 终端 / 系统信息探测照常可用 |
+| **扩环境** | 需要更多工具 | 自举后终端与 `exec` 里直接 `apk add <包>`（jq、curl、python3 …），装完即可按名字调用。apk 恒以自举的 rootfs 为根，不会污染宿主 |
+| **PTY** | 原生 PTY 包只剩 JS 部分 | 运行时自带包管理器时（Bun `add` / Node `npm-cli.js`），把候选包装到 `<DATA>/pty-deps` 后重试；失败则终端回落管道模式 |
+| **数据目录** | `$HOME` 不可写 | 管理器沿 `$HOME/.tmp` → `$XDG_RUNTIME_DIR/.tmp` → 系统临时目录 → 启动目录回退，子进程的 `HOME` 指到回退处 |
+| **wasm 资产** | `.wasm` 文件没被带走 | 构建期由 `tools/js_build_extras.js` 内联进混淆产物（源码不含 base64） |
+| **依赖清单** | 混淆后打包器看不见 `require('express')` | 同上，extras 块里附一份明文依赖清单供打包器静态分析 |
+
+**最低需求**：可写的数据目录（任何候选即可）、出网能力（首次启动要下载 rootfs / PTY 依赖，之后复用）；shell、PTY 都是可选项，缺失只降级不中断。
+
+**看当前环境通不通**：已认证的 `GET /api/baseinfo` 响应里的 `caps` 字段给出运行时、shell 来源与原因、PTY 状态、两项自举的状态、是否托管——部署到新平台时先看这一处（含目录绝对路径，故与 `session_key` 同门禁，未认证请求不下发）。终端不可用时 WS 以 1011 关闭并在 `reason` 里带原因码（`[shell_unavailable]` / `[shell_pending]` / `[shell_spawn_failed]` / `[pty_unavailable]`）。
+
+**相关开关**（均可不设）：
+
+```bash
+EXEC_SHELL=false          # exec 不经 shell, 直接按 argv 执行 (对齐 py)
+EXEC_SHELL=/bin/dash      # 或显式指定 shell, 可带参数: "/data/bin/busybox sh"
+KISAMA_ROOTFS=off         # 关闭 Alpine 自举 (系统没 shell 时 exec / 终端将如实报无 shell)
+KISAMA_ROOTFS=https://…/alpine-minirootfs-3.22.8-x86_64.tar.gz   # 自定义源 (仅 https; 无 .sha256 旁证时须设 KISAMA_ROOTFS_SHA256)
+KISAMA_ROOTFS_DIR=/data/kisama-rootfs                       # 指定自举目录 (路径不要含空格)
+KISAMA_PTY_DEPS=off        # 关闭 PTY 依赖自举 (终端回落管道模式)
+```
+
+**边界（如实说明）**：
+
+- **没有 chroot**：`apk` 装进来的程序读的是宿主的 `/etc`、`/var`，不是 Alpine 自己的；包内绝对路径 shebang 的脚本不可用。
+- **非 root 限制**：`apk add` 正常；`apk upgrade` / `fix` 因无法改属主不完整，升级单包请用 `apk add --upgrade <包>`；输出里的 `errors updating directory permissions` 属噪音。
+- **无持久卷平台上装过的软件随容器重建清空**（Prisma Compute 即如此），要固化请把 `apk add …` 配成启动任务。
+- **平台托管的应用目录上在线升级不可用**：`GET /api/upgrade` 的 `switchable:false` / `switch_reason:payload_readonly` 即是此情形，`POST /api/upgrade` 直接 409，改用 `POST /api/restart` 或经平台重新部署。
+- **源码保持干净**：`js/agent.js` 不含任何内嵌二进制与依赖清单，二进制靠互联网按需下载，清单与 wasm 内联只在混淆产物里（`tools/js_build_extras.js`）。
+- **`cpu_name` 取值**：以 `/proc/cpuinfo` 的 `model name` 原串兜底（systeminformation 会剥掉 brand 首词；在只报两词的虚拟化平台上如 Prisma 的 `AMD EPYC`，原实现会只剩 `EPYC`，现还原为 `AMD EPYC`）。具体 SKU（如 EPYC 9654）此类平台本身不暴露，无来源。
+- **`os` 取值**：systeminformation 读发行版依赖 `cat /etc/*-release` 子进程，distroless 平台无 `sh`/`cat` 时恒为 `unknown unknown`；js 端改用 `fs` 直读 `/etc/os-release`（回落 `/usr/lib/os-release`）按 `NAME` + `VERSION_ID` 兜底，Prisma 上为 `Debian GNU/Linux 13`。
+
+协议细节、原因码全表与安全语义见 `docs/API.MD` 3.6 与十五。
+
+### Python 端兼容性说明（py，0.7.4 续批）
+
+py 端按同一契约落地受限环境自适应（详情见 `docs/API.MD` 3.6.8）：
+
+- **必须已有 CPython >= 3.10**，并安装 `py/requirements.txt` 中的第三方依赖；agent **不自动安装依赖、不自举 Python**。启动预检先做只读探测，缺版本/缺必需依赖输出 `[FATAL]` 退出 1（管理器模式同样预检，不再无限重启退避）；仅缺可选加速依赖 `ecies`/`Crypto` 时记 WARN 继续。
+- **shell**：统一解析器（`_SHELL`）；`EXEC_SHELL` 三态（未设/`true` → 自动；`false`/`0`/`off` → exec 直接按 argv 执行；其余 → 显式 shell 路径，可带参数）；显式指定缺失时如实报 `exec_shell_missing`，不回落。系统无任何 shell 时按需从 Alpine 官方 CDN 下载 minirootfs（HTTPS + 官方 `.sha256` 旁证/`KISAMA_ROOTFS_SHA256` 强制校验、安全解包）**仅补 shell**，不补 Python/依赖；`KISAMA_ROOTFS=off` 关闭。
+- **终端**：PTY → 管道回退 → 固定 1011 原因码（`[shell_unavailable]` / `[shell_pending]` / `[shell_spawn_failed]` / `[pty_unavailable]`）；welcome 帧带 `mode`（`pty`/`pipe`）；Unix 管道模式输入 CR/CRLF 归一为 LF。
+- **数据目录回退链**：显式 `KSTORE` 权威（不可用退出 2）；未设置时 `$HOME/.tmp` → `$XDG_RUNTIME_DIR/.tmp` → 系统临时目录 → 启动目录，回退时同步子进程 `HOME`/`USERPROFILE`。
+- **在线升级预检**：`GET /api/upgrade` 的 `switchable`/`switch_reason`、`POST /api/upgrade` 前置 409；跨文件系统 `EXDEV` 自动同目录临时文件 + 原子替换。
+- **`caps` 能力上报**：仅已认证 `GET /api/baseinfo` 下发（未认证无该键）；`/api/status` 逐采集器兜底不 500；外部命令缺失启动汇总一次 fail-soft。
+- **致命错误**：未捕获异常 `[FATAL]` + 退出 1；非 DEBUG 密钥缺失/非法拒绝启动（fail-closed），DEBUG 才允许 `crypto=None` 明文降级并标 `x-encrypted: false`；`--alone` 监听失败退出 1，嵌入式 `main(blocking=False)` 抛 `_StartupError` 不杀宿主。
 
 ## 公网接入：KMODE 启动模式
 
@@ -285,6 +338,7 @@ KHUB_PUBLIC_URL=https://实际公网基址
 | baseinfo marks（主机探测） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | MCP Streamable HTTP（工具 / 资源） | ✅（35 / 6） | ✅（35 / 6） | ✅（24 / 3） | ✅（35 / 6） | ✅（35 / 6） | ✅（15 / 2） |
 | 管理器模式与动态升级（`/api/upgrade`、`/api/restart`） | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 受限环境自适应（shell 解析 / rootfs 自举 / `caps` / 终端降级，0.7.4） | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 
 > PHP 端不在本仓库（独立分发），提供核心 API 与 tempkey（含 short 格式）的兼容实现，主机探测 marks 同步实现；MCP 提供 15 工具 / 2 资源（baseinfo / status / exec / 12 个文件工具，无任务 / Argo / Hub / 反代配置能力，emulator 副本按既有契约省略 `marks`）；无 KMODE / KSTORE / hub / 隧道能力。
 

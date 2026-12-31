@@ -110,8 +110,10 @@ kisama_service.ps1 - Kisama Agent (Go) Windows 部署与管理脚本
                 恰为 32 字节)。未注入时沿用 agent.env 已有密钥 (无则自动生成随机
                 密钥); 注入与已存不同的密钥会覆盖轮换并告警 (旧 store.enc 解密失败
                 被隔离, 任务会丢失; 手工换钥后执行 restart 生效)
-  KSTORE        持久化存储文件路径, off 显式关闭; 注入即覆盖, 未注入时保持 agent.env
-                原值或跟随 agent 默认 (%USERPROFILE%\.tmp\store.enc)
+  KSTORE        运行时数据根目录 (任务库 store.enc、管理器协议文件与 kisama-agent-go\ 载荷
+                目录均在其下; 兼容旧值 store.enc 文件路径, 取其所在目录), off 显式关闭;
+                注入即覆盖, 未注入时保持 agent.env 原值或跟随 agent 默认
+                (%USERPROFILE%\.tmp)
   KISAMA_GH_MIRROR  脚本自身读取 (不进 agent.env): 自定义 GitHub 加速前缀 (如
                 https://ghfast.top), 给出时跳过直连强制经加速链下载; 未给出时直连
                 失败自动逐个尝试 ghproxy 前缀式镜像 (raw 与 api 均加速; jsDelivr
@@ -589,13 +591,20 @@ function Register-AgentTask {
 }
 
 function Get-ManagerDataDir {
-    # 管理器数据目录 (0.7.3, docs/API.MD 十五): KSTORE 文件所在目录, 口径同 go/manager.DataDir。
-    # agent 0.7.3 起缺省以管理器模式启动, 实际执行的是此目录下 kisama-agent-go\agent.exe
-    # (启动文件运行期间被系统锁住, 升级只替换这份副本), stop/status 必须一并认它。
+    # 管理器数据目录 (0.7.4 定义, docs/API.MD 十五): KSTORE 根目录, 口径同 go/manager.DataDir。
+    # KSTORE 是运行时数据根目录 (任务库 <root>\store.enc, 协议文件与载荷目录同在 <root> 下);
+    # 兼容旧语义 (值以 store.enc 结尾) 取所在目录。agent 0.7.3 起缺省以管理器模式启动, 实际
+    # 执行的是此目录下 kisama-agent-go\agent.exe (启动文件运行期间被系统锁住, 升级只替换
+    # 这份副本), stop/status 必须一并认它。
     $raw = $env:KSTORE
     if (-not $raw) { $raw = Read-EnvValue 'KSTORE' }
-    if ($raw -and $raw.Trim() -notmatch '^(?i:off|0|none|false)$') {
-        return Split-Path -Parent ([IO.Path]::GetFullPath($raw.Trim()))
+    $raw = if ($raw) { $raw.Trim() } else { '' }
+    if ($raw -and $raw -notmatch '^(?i:off|0|none|false)$') {
+        $full = [IO.Path]::GetFullPath($raw)
+        if ((Split-Path -Leaf $full) -ieq 'store.enc') {
+            return Split-Path -Parent $full
+        }
+        return $full
     }
     return Join-Path $env:USERPROFILE '.tmp'
 }
@@ -996,7 +1005,7 @@ function Invoke-Status {
     if ($ks -match '^(off|0|none|false)$') {
         Say "持久化   : 已显式关闭 (KSTORE=$ks)"
     } elseif (Read-EnvValue 'KSTORE_KEY') {
-        Say "持久化   : 已启用 (store: $(if ($ks) { $ks } else { 'agent 默认 (%USERPROFILE%\.tmp\store.enc)' }))"
+        Say "持久化   : 已启用 (数据根目录: $(if ($ks) { $ks } else { 'agent 默认 (%USERPROFILE%\.tmp)' }))"
     } else {
         Say '持久化   : 未启用 (agent.env 无 KSTORE_KEY)'
     }

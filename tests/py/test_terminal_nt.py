@@ -11,6 +11,9 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'py'))
 
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='仅 Windows 平台')
+if os.name != 'nt':
+    # 非 Windows 上 _ConPtyTerminal/_PipeTerminal 不定义, 模块级 skip 让收集阶段正常跳过而非 ImportError
+    pytest.skip('仅 Windows 平台', allow_module_level=True)
 
 from agent import _ConPtyTerminal, _PipeTerminal, _create_windows_backend, _windows_default_shell  # noqa: E402
 

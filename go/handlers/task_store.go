@@ -3,7 +3,8 @@ package handlers
 // 💾 任务持久化 (0.5.7, docs/API.MD 7.1)
 // - KSTORE_KEY 环境变量为唯一密钥来源 (base64/hex 32 字节), 不落盘; 未设置/非法则
 //   持久化关闭 (fail-closed, 绝不明文落盘)
-// - KSTORE 指定存储路径, off/0 显式关闭; 缺省 $HOME/.tmp/store.enc
+// - KSTORE 为运行时数据根目录 (任务库 <root>/store.enc, 缺省 $HOME/.tmp), off/0/none/false
+//   显式关闭持久化; 兼容旧语义 (以 store.enc 结尾的文件路径取所在目录)
 // - 文件内容复用 0.5.6 响应加密容器 Base64(JSON{nonce,tag,ciphertext}) (crypto.Encrypt/DecryptAES256GCM),
 //   明文为 {"magic","version","saved_at","data":{onetasks,crontasks}}
 // - 仅持久化任务定义 (不含执行日志); 原子写 (tmp+Sync+rename); I/O 故障仅记日志降级,
@@ -60,9 +61,17 @@ func initTaskStore() *taskStore {
 		return s
 	}
 	rawKey := strings.TrimSpace(os.Getenv("KSTORE_KEY"))
+	var root string
 	if rawPath == "" {
-		rawPath = defaultTaskStorePath()
+		root = defaultTaskStoreRoot()
+	} else {
+		abs, err := filepath.Abs(rawPath)
+		if err != nil {
+			abs = rawPath
+		}
+		root = normalizeStoreRoot(abs)
 	}
+	rawPath = filepath.Join(root, "store.enc")
 	key := parseTaskStoreKey(rawKey)
 	if key == nil {
 		if rawKey != "" {
@@ -79,15 +88,27 @@ func initTaskStore() *taskStore {
 	return s
 }
 
-// defaultTaskStorePath 与 py/js 对齐: $HOME/.tmp/store.enc, HOME 不可用时降级当前工作目录
-func defaultTaskStorePath() string {
+// defaultTaskStoreRoot 与 py/js 对齐: 缺省数据根目录 $HOME/.tmp (任务库在其下 store.enc),
+// HOME 不可用时降级当前工作目录
+func defaultTaskStoreRoot() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		if home, err = os.Getwd(); err != nil {
 			home = "."
 		}
 	}
-	return filepath.Join(home, ".tmp", "store.enc")
+	return filepath.Join(home, ".tmp")
+}
+
+// normalizeStoreRoot 把显式 KSTORE 取值归一为数据根目录: 新语义直接是目录; 旧语义的
+// store.enc 文件路径取所在目录 (口径同 manager.DataDir), 既有部署的任务库位置保持不变。
+func normalizeStoreRoot(abs string) string {
+	if strings.EqualFold(filepath.Base(abs), "store.enc") {
+		if dir := filepath.Dir(abs); dir != "" {
+			return dir
+		}
+	}
+	return abs
 }
 
 // parseTaskStoreKey 接受 hex (64 字符) 或 std base64, 解码后必须恰为 32 字节

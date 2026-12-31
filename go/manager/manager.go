@@ -8,7 +8,7 @@
 // go 二进制运行期间被系统锁住 (Windows 下不可覆盖), 所以实际执行的载荷是数据目录子目录里
 // 的副本: 启动文件只在冷启动时读取, 升级只替换副本, 子进程退出后副本即可原子替换。
 //
-// 管理器数据目录 = KSTORE 文件所在目录 (口径同 handlers.initTaskStore); 协议文件一律以
+// 管理器数据目录 = KSTORE 根目录 (默认 $HOME/.tmp; 兼容旧语义 store.enc 文件路径取所在目录; 口径同 handlers.initTaskStore); 协议文件一律以
 // kisama-agent-<端> 为前缀, 同机多端共存互不冲突。文件名 / 退出码 / 环境变量即协议:
 //
 //	<DATA>/kisama-agent-<端>.pid      {"manager_pid","manager_start","agent_pid","agent_start"} 管理器写, 兼单实例锁
@@ -100,10 +100,67 @@ func protocolAt(dataDir string) protocolFiles {
 	}
 }
 
-func logf(format string, args ...any) {
-	// 管理器日志恒输出到 stderr: 先于 LOG_LEVEL 解析, 不受其控制
+type logLevel int
+
+const (
+	logLevelDebug logLevel = iota
+	logLevelInfo
+	logLevelWarn
+	logLevelError
+)
+
+// currentLogLevel 管理器日志阈值: 缺省 ERROR (仅错误日志, 对齐 LOG_LEVEL=3), start 时按环境变量 /
+// 启动文件同目录 .env 解析后写入 (管理器为单进程单实例)。
+var currentLogLevel = logLevelError
+
+func parseLogLevel(raw string, debug bool) logLevel {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		if debug {
+			return logLevelDebug
+		}
+		return logLevelError
+	case "0", "debug":
+		return logLevelDebug
+	case "1", "info":
+		return logLevelInfo
+	case "2", "warn":
+		return logLevelWarn
+	case "3", "error":
+		return logLevelError
+	default:
+		return logLevelError
+	}
+}
+
+// resolveLogLevel 解析管理器日志阈值: 真实环境变量存在即以其为准 (含空值, 此时 .env 不填补),
+// 否则读启动文件同目录 .env; LOG_LEVEL 显式 0~3 (或 debug/info/warn/error) 优先, 非法/越界回退 3;
+// 未设置时 DEBUG=true 接管 0, 否则缺省 3。
+func resolveLogLevel(launchPath string) logLevel {
+	lookup := func(key string) string {
+		if v, ok := os.LookupEnv(key); ok {
+			return v
+		}
+		if launchPath != "" {
+			return dotenvValue(filepath.Join(filepath.Dir(launchPath), ".env"), key)
+		}
+		return ""
+	}
+	return parseLogLevel(lookup("LOG_LEVEL"), lookup("DEBUG") == "true")
+}
+
+func logEnabled(level, threshold logLevel) bool { return level >= threshold }
+
+func logAt(level logLevel, format string, args ...any) {
+	if !logEnabled(level, currentLogLevel) {
+		return
+	}
 	fmt.Fprintf(os.Stderr, "[kisama-manager] "+format+"\n", args...)
 }
+
+func logInfo(format string, args ...any)  { logAt(logLevelInfo, format, args...) }  // 正常生命周期
+func logWarn(format string, args ...any)  { logAt(logLevelWarn, format, args...) }  // 可继续的降级
+func logError(format string, args ...any) { logAt(logLevelError, format, args...) } // 启动与看护故障
 
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
@@ -184,9 +241,11 @@ func dotenvValue(path, key string) string {
 	return ""
 }
 
-// DataDir 返回管理器数据目录 = KSTORE 文件所在目录: KSTORE 取真实环境变量 → 启动文件同目录
+// DataDir 返回管理器数据目录 = KSTORE 根目录: KSTORE 取真实环境变量 → 启动文件同目录
 // .env (与 config.LoadDotEnv 的合并结果同源); off/0/none/false 或未设置时取 $HOME/.tmp
-// (HOME 不可用时降级当前工作目录, 同 handlers.defaultTaskStorePath)。
+// (HOME 不可用时降级当前工作目录, 同 handlers.defaultTaskStoreRoot)。KSTORE 是运行时数据
+// 根目录, 协议文件与 kisama-agent-go/ 载荷目录都在其下; 兼容旧语义 (以 store.enc 结尾的
+// 文件路径取所在目录)。
 func DataDir(launchPath string) string {
 	// 真实环境变量"存在"即以其为准 (哪怕为空, 此时 .env 不填补) —— 与 mergeDotEnv 的 LookupEnv 语义
 	// 及 handlers.initTaskStore 的生效口径一致: 面板类环境常注入空值变量, 不能把它当成"未设置"
@@ -200,7 +259,7 @@ func DataDir(launchPath string) string {
 		if err != nil {
 			abs = raw
 		}
-		return filepath.Dir(abs)
+		return normalizeStoreRoot(abs)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -209,6 +268,17 @@ func DataDir(launchPath string) string {
 		}
 	}
 	return filepath.Join(home, ".tmp")
+}
+
+// normalizeStoreRoot 把显式 KSTORE 取值归一为数据根目录: 新语义直接是目录; 旧语义的
+// store.enc 文件路径取所在目录, 使既有部署的协议文件 / 任务库位置保持不变。
+func normalizeStoreRoot(abs string) string {
+	if strings.EqualFold(filepath.Base(abs), "store.enc") {
+		if dir := filepath.Dir(abs); dir != "" {
+			return dir
+		}
+	}
+	return abs
 }
 
 // ---------------------------------------------------------------------------
@@ -481,9 +551,10 @@ func Run(opts Options) int {
 // start 完成单实例检查、遗留子进程清理与载荷准备; ok=false 时 code 即应退出的退出码。
 func start(opts Options) (*supervisor, int, bool) {
 	launch := opts.LaunchPath
+	currentLogLevel = resolveLogLevel(launch)
 	data := DataDir(launch)
 	if err := os.MkdirAll(data, 0o755); err != nil {
-		logf("数据目录不可用: %s (%v); 请检查 KSTORE 路径, 或改用 --alone 启动", data, err)
+		logError("数据目录不可用: %s (%v); 请检查 KSTORE 目录, 或改用 --alone 启动", data, err)
 		return nil, 2, false
 	}
 	f := protocolAt(data)
@@ -493,25 +564,25 @@ func start(opts Options) (*supervisor, int, bool) {
 	readJSONTo(f.pid, &st)
 	if st.ManagerPID != 0 && st.ManagerPID != os.Getpid() && pidAlive(st.ManagerPID) &&
 		sameProcess(st.ManagerPID, launch, st.ManagerStart) {
-		logf("已有管理器在运行 (pid %d), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录", st.ManagerPID)
+		logError("已有管理器在运行 (pid %d), 本次退出; 多实例请为各实例指定不同的 KSTORE 目录", st.ManagerPID)
 		return nil, 2, false
 	}
 	if st.AgentPID != 0 && pidAlive(st.AgentPID) {
 		if sameProcess(st.AgentPID, f.payload, st.AgentStart) {
-			logf("清理上一任管理器遗留的子进程 (pid %d)", st.AgentPID)
+			logInfo("清理上一任管理器遗留的子进程 (pid %d)", st.AgentPID)
 			terminatePid(st.AgentPID, false)
 			if !waitPidGone(st.AgentPID, 5*time.Second) {
 				terminatePid(st.AgentPID, true)
 			}
 		} else {
-			logf("登记的子进程 pid %d 已被其他进程复用, 不做清理", st.AgentPID)
+			logWarn("登记的子进程 pid %d 已被其他进程复用, 不做清理", st.AgentPID)
 		}
 	}
 	m := &supervisor{launch: launch, data: data, f: f, myStart: procStart(os.Getpid()), stop: make(chan struct{})}
 	_ = writeJSON(f.pid, pidState{ManagerPID: os.Getpid(), ManagerStart: m.myStart})
 
 	if err := ensurePayload(launch, f.payload); err != nil {
-		logf("无法准备载荷 %s: %v", f.payload, err)
+		logError("无法准备载荷 %s: %v", f.payload, err)
 		_ = os.Remove(f.pid)
 		return nil, 2, false
 	}
@@ -674,7 +745,7 @@ func (m *supervisor) rollback(reason string) {
 	// 回滚自身也不能 panic 外抛: 它会在 iterate 的异常兜底里被调用
 	defer func() {
 		if r := recover(); r != nil {
-			logf("⚠️ 回滚过程出错: %v", r)
+			logError("⚠️ 回滚过程出错: %v", r)
 		}
 	}()
 	info := readMap(m.f.switchMark)
@@ -682,13 +753,13 @@ func (m *supervisor) rollback(reason string) {
 	m.note("rolled_back", from, to, reason)
 	if fileExists(m.f.bak) {
 		if err := renameReplacing(m.f.bak, m.f.payload); err != nil {
-			logf("⚠️ 回滚失败, 无法还原上一版: %v", err)
+			logError("⚠️ 回滚失败, 无法还原上一版: %v", err)
 		} else {
 			_ = os.Chmod(m.f.payload, payloadPerm)
 		}
 	}
 	_ = os.Remove(m.f.switchMark)
-	logf("⏪ 切换到 %s 失败 (%s), 已回滚到 %s", to, reason, from)
+	logError("⏪ 切换到 %s 失败 (%s), 已回滚到 %s", to, reason, from)
 }
 
 // runChild 拉起并看护一次; 返回 outcome ∈ exit / not_ready / rollback / stop 及退出码。
@@ -697,7 +768,7 @@ func (m *supervisor) runChild(gated bool) (string, int) {
 	_ = os.Remove(m.f.ready)
 	child, err := spawnChild(m.args, m.env)
 	if err != nil {
-		logf("无法拉起子进程: %v%s", err, execHint(err))
+		logError("无法拉起子进程: %v%s", err, execHint(err))
 		return "not_ready", -1
 	}
 	m.child = child
@@ -711,7 +782,7 @@ func (m *supervisor) runChild(gated bool) (string, int) {
 		}
 		if code, exited := child.exited(); exited {
 			if readyAt.IsZero() {
-				logf("子进程启动失败 (未就绪即退出, code=%d)", code)
+				logError("子进程启动失败 (未就绪即退出, code=%d)", code)
 				return "not_ready", code
 			}
 			if gated && !m.switchOK {
@@ -724,7 +795,7 @@ func (m *supervisor) runChild(gated bool) (string, int) {
 			if m.readyPID() == child.pid {
 				readyAt = now
 			} else if now.Sub(started) > readyTimeout {
-				logf("子进程 %d 秒内未就绪, 终止后重试", int(now.Sub(started).Seconds()))
+				logError("子进程 %d 秒内未就绪, 终止后重试", int(now.Sub(started).Seconds()))
 				m.killChild()
 				return "not_ready", -1
 			}
@@ -735,7 +806,7 @@ func (m *supervisor) runChild(gated bool) (string, int) {
 				_ = os.Remove(m.f.switchMark)
 				m.note("ok", fmt.Sprint(info["from"]), fmt.Sprint(info["to"]), "")
 				m.fails = 0
-				logf("✅ 已切换到 %v (原 %v)", info["to"], info["from"])
+				logInfo("✅ 已切换到 %v (原 %v)", info["to"], info["from"])
 			}
 			if now.Sub(readyAt) >= stableReset {
 				m.fails = 0
@@ -752,7 +823,7 @@ func (m *supervisor) iterate() (stop bool) {
 	gated := false
 	defer func() {
 		if r := recover(); r != nil {
-			logf("管理器异常: %v", r)
+			logError("管理器异常: %v", r)
 			m.killChild()
 			if gated && !m.switchOK {
 				m.rollback(fmt.Sprintf("管理器异常: %v", r))
@@ -776,9 +847,9 @@ func (m *supervisor) iterate() (stop bool) {
 		if err != nil {
 			m.note("failed", fmt.Sprint(info["from"]), fmt.Sprint(info["to"]), err.Error())
 			_ = os.Remove(m.f.switchMark)
-			logf("❌ 安装 %v 失败: %v", info["to"], err)
+			logError("❌ 安装 %v 失败: %v", info["to"], err)
 		} else {
-			logf("⬆️ 安装新版本 %v (原 %v 已备份)", info["to"], info["from"])
+			logInfo("⬆️ 安装新版本 %v (原 %v 已备份)", info["to"], info["from"])
 		}
 		gated = fileExists(m.f.switchMark) // 安装失败时标记已清除, 本轮按普通启动处理
 	}
@@ -806,14 +877,14 @@ func (m *supervisor) iterate() (stop bool) {
 	}
 	m.fails++
 	delay := math.Min(backoffMax, math.Pow(2, float64(min(m.fails-1, 6))))
-	logf("子进程已退出 (code=%d), %g 秒后重启", code, delay)
+	logError("子进程已退出 (code=%d), %g 秒后重启", code, delay)
 	m.pause(time.Duration(delay * float64(time.Second)))
 	return false
 }
 
 // loop 是看护主循环 (信号接线在 Run), 返回进程退出码。
 func (m *supervisor) loop() int {
-	logf("管理模式启动: 子进程 = %s; 数据目录 = %s; 单进程启动请加 --alone", m.f.payload, m.data)
+	logInfo("管理模式启动: 子进程 = %s; 数据目录 = %s; 单进程启动请加 --alone", m.f.payload, m.data)
 	for !m.stopping() {
 		if m.iterate() {
 			break
@@ -822,7 +893,7 @@ func (m *supervisor) loop() int {
 	m.halt()
 	m.killChild()
 	_ = os.Remove(m.f.pid)
-	logf("管理器已停止")
+	logInfo("管理器已停止")
 	return 0
 }
 

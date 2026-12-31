@@ -48,6 +48,7 @@ type Service struct {
 
 // NewService constructs a service instance and prepares the router without starting it.
 func NewService(opts Options) (*Service, error) {
+	config.LoadDotEnv() // 早于 logger.Init / config.New, 保证 .env 的 LOG_LEVEL/DEBUG 生效
 	logger.Init()
 
 	cfg, err := config.New()
@@ -108,6 +109,7 @@ func NewService(opts Options) (*Service, error) {
 
 // NewServiceFromEnv creates a service using environment variables and optional overrides.
 func NewServiceFromEnv() (*Service, error) {
+	config.LoadDotEnv() // 先合并同目录 .env (含管理器注入的 KISAMA_HOME), 再读各环境变量
 	opts := Options{}
 
 	if host := os.Getenv("HOST"); host != "" {

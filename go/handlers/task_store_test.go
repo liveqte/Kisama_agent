@@ -142,6 +142,34 @@ func TestTaskStoreInvalidKeyDisables(t *testing.T) {
 	}
 }
 
+// KSTORE 0.7.4 定义: 值为运行时数据根目录, 任务库 <root>/store.enc; 旧语义 store.enc 路径兼容
+func TestTaskStoreKstoreRootAndLegacy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KSTORE_KEY", taskStoreTestKeyHex)
+
+	t.Setenv("KSTORE", dir)
+	s := initTaskStore()
+	if !s.enabled || s.path != filepath.Join(dir, "store.enc") {
+		t.Fatalf("KSTORE 根目录应落到 <root>/store.enc, got enabled=%v path=%q", s.enabled, s.path)
+	}
+	if !s.save([]string{"echo root"}, nil) {
+		t.Fatalf("save 应成功")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "store.enc")); err != nil {
+		t.Fatalf("任务库应位于 <root>/store.enc: %v", err)
+	}
+
+	t.Setenv("KSTORE", filepath.Join(dir, "store.enc"))
+	legacy := initTaskStore()
+	if !legacy.enabled || legacy.path != filepath.Join(dir, "store.enc") {
+		t.Fatalf("旧 store.enc 路径应兼容为同一任务库, got enabled=%v path=%q", legacy.enabled, legacy.path)
+	}
+	one, _ := legacy.load()
+	if len(one) != 1 || one[0] != "echo root" {
+		t.Fatalf("旧路径应读到同一任务库, got %#v", one)
+	}
+}
+
 func TestTaskStoreHigherVersionLocked(t *testing.T) {
 	dir := t.TempDir()
 	s := newTestStore(t, dir)

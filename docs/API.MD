@@ -248,7 +248,7 @@ PHP 版本专属的特殊模式：代理端配置 `PLAIN_MODE=true` 后，请求
 | `KHUB_PORTS` | （空） | HUB 组反代白名单 env 下限 | 11.2.2 / 12.2 |
 | `KPROXY_PORTS` | （空） | 本地组反代白名单 env 下限 | 11.2.2 |
 | `KISAMA_HUB_*` | 见 12.2 | hub 重连退避 / 心跳 / 中继超时 / 体上限 | 12.2 |
-| `KSTORE` | `$HOME/.tmp/store.enc` | 任务持久化存储路径（`off`/`0`/`none`/`false` 显式关闭） | 7.1 |
+| `KSTORE` | `$HOME/.tmp` | 运行时数据根目录（任务库 `<root>/store.enc`、管理器协议文件与载荷目录均在其下；兼容旧值 `store.enc` 文件路径，取其所在目录；`off`/`0`/`none`/`false` 显式关闭持久化） | 7.1 / 15.1 |
 | `KSTORE_KEY` | （无） | 任务持久化加密密钥（唯一密钥来源，不落盘） | 7.1 |
 | `LOG_LEVEL` | `3` | 日志输出阈值（0~3） | 3.4 |
 | `DEBUG` | `false` | 调试模式（认证/加密豁免 + 接管 LOG_LEVEL） | 2.6 / 3.4 |
@@ -262,6 +262,11 @@ PHP 版本专属的特殊模式：代理端配置 `PLAIN_MODE=true` 后，请求
 | `KISAMA_MANAGED` | （管理器注入） | 管理器数据目录 `<DATA>`，存在即 managed 语义。**由管理器维护，勿手工设置**（0.7.3 起） | 十五 |
 | `SHZAL_DEBUG` | `false` | shz.al 上报过程日志开关 | 3.3.4 / 十（动态绑定） |
 | `PLAIN_MODE` | `false` | 生产明文认证模式（**仅 PHP**） | 2.5 |
+| `EXEC_SHELL` | `true` | 命令执行方式：`true`/`1`/`on`/未设 = 经系统 shell；`false`/`0`/`off` = 直接按 argv 执行；其余取值 = 显式指定程序，可带参数（如 `/data/bin/busybox sh`）。js 0.7.4 起、py 0.7.4 续批起均支持三态 | 3.6 |
+| `KISAMA_ROOTFS` | `auto` | 无 shell 环境的 Alpine minirootfs 自举（仅补 shell）：`off` 关闭；填 `https://` URL 则覆盖缺省下载源（非 https 拒绝 `rootfs_source_insecure`）。**仅 js / py**（0.7.4 起） | 3.6 |
+| `KISAMA_ROOTFS_DIR` | （自动选择） | 自举目录；未设时依次取 `<DATA>` → `$XDG_CACHE_HOME` → `$HOME/.cache` → 系统临时目录 下的 `kisama-rootfs`（**仅 js / py**） | 3.6 |
+| `KISAMA_ROOTFS_SHA256` | （官方旁证） | 整包 sha256 强校验值；自定义源无 `.sha256` 旁证时必填（**仅 js / py**） | 3.6 |
+| `KISAMA_PTY_DEPS` | `auto` | PTY 原生依赖自举（运行时自带包管理器时装到 `<DATA>/pty-deps`）：`off` 关闭（**仅 js**，0.7.4 起；py 终端用标准库 pty，不适用） | 3.6 |
 
 > 🏷️ **java/java11 宿主烘焙构造实参**：KPORT/KMODE 家族（0.7.1 起 `q`/`quic` 后缀 `1q`/`1quic`/`2q`/`2quic` 一并纳入宿主构建期白名单，`setup.sh` 整体小写归一并对旧上游 parseKmode 不识别 `1q` 的情况构建期响亮拒绝）、KSTORE 家族（0.6.5 起）、KHUB 家族与 `KISAMA_HUB_*`（0.6.8 起，烘焙设置 Map `bakedSettings`）支持在 Bukkit 插件等宿主构建期把配置烘焙进产物；运行期优先级恒为 真实环境变量 > `.env` > 烘焙值 > 内置缺省（`resolveSetting`）。烘焙入口清单与宿主仓适配见各小节标注。**不纳入烘焙**：`KISAMA_HOME` / `KISAMA_MANAGED`（0.7.3 起管理器运行期注入的路径变量，jplugin 内嵌形态不经 `main`、恒为 alone 语义，宿主无构建期固定需求，见十五）；`LOG_LEVEL`、`DEBUG` 与 marks 探测类运行调优变量维持原有不纳入口径。
 
@@ -458,7 +463,7 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
 
 | 出站模块 | py | js | go | java | java11 | 覆盖方式 |
 |---|---|---|---|---|---|---|
-| baseinfo 外网 IP 探测（api.ipify.org 等） | ✅ | ✅ | ✅ | ✅ | ❌ | 全局钩子 / SecureSend |
+| baseinfo 外网 IP 探测（api.ipify.org 等 + `/cdn-cgi/trace` 兜底） | ✅ | ✅ | ✅ | ✅ | ❌ | 全局钩子 / SecureSend |
 | argo 快速隧道注册（api.trycloudflare.com） | ✅ | ✅ | —（go 无 argo 模块） | ✅ | ❌ | 同上 |
 | argo edge 长连接（regionX.v2.argotunnel.com:7844，SNI=h2.cftunnel.com） | ✅ | ✅ | — | ✅ | ❌ | DoH 解析后按 IP 建连（逐 IP 尝试），SNI 与自研证书校验不变 |
 | KMODE=2 shz.al 上报 | ✅ | ✅ | —（go 无 KMODE） | ✅ | ❌ | SecureSend |
@@ -506,6 +511,107 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
 
 - 单测（全部 mock 网络层，不依赖外网）：`tests/py/test_secure_dns.py`（22 例）、`tests/js/test_secure_dns.js`（11 组）、`go/utils/dns_test.go`（14 个测试函数，含 httptest 假 DoH 与真实拨号链路）。
 - 已知限制：DoH 供应商被网络整体阻断时行为等价 off（全部回落系统解析）；php 端、Java11 端、js `dns.Resolver`、py `gethostbyname` 不在覆盖面（Java11 无 DoH 子系统；其余两项本仓出站路径均未使用）。
+
+### 3.6 受限环境自适应（js 0.7.4 起；py 同批适配）：shell 解析、rootfs 自举与能力上报
+
+**适用端：js（0.7.4 起）、py（0.7.4 续批起）**。py 的差异见 3.6.8。背景：distroless / 打包器部署平台（如 Prisma Compute：`/bin` 与 `/usr/bin` 全空、非 root、`$HOME` 不可写、打包器只带走 JS 文件）上，agent 此前把"宿主是完整 Linux"当作默认假设——`exec` 写死 `/bin/sh`、终端无条件返回 `/bin/sh`、PTY 依赖直载失败即终端全灭、致命错误只打一行标题后以退出码 0 结束。本节把这些能力抽象成**可降级**的：任何环境能力缺失都转成明确原因码（接口返回 / `caps` 上报 / ERROR 日志），进程不死、其它路由不受影响。
+
+#### 3.6.1 `EXEC_SHELL`（js 语义）
+
+| 取值 | 行为 |
+| :--- | :--- |
+| 未设置 / `true` / `1` / `on` | **shell 模式 + 自动解析**（缺省）：exec 取系统 shell，终端取交互 shell；系统无 shell 时触发 3.6.2 的自举 |
+| `false` / `0` / `off` | **直接执行**：`exec` 的 `cmd` 按 POSIX 规则切成 argv 直接 spawn，不经 shell（对齐 py 的 `EXEC_SHELL=false`；管道、变量、通配符等 shell 语法随之不可用）。**终端不受影响**，仍需要 shell |
+| 其余取值 | **显式指定程序**，可带参数（POSIX 引号规则），如 `EXEC_SHELL="/data/bin/busybox sh"`、`EXEC_SHELL=/bin/dash`。操作者指定即权威：程序不存在时如实报 `exec_shell_missing: <路径>`，**不回落自举**（避免静默换掉指定程序） |
+
+**shell 解析顺序**（两处消费方共用一个解析器，不再各写一套）：
+
+- exec / 任务 / 自愈：`/bin/sh` → `/usr/bin/sh` → `PATH` 上的 `sh` → （无 sh 时）高级 shell → `$SHELL`
+- 交互终端：`bash` → `zsh` → `ash` → `$SHELL` → `sh`（维持既有偏好）
+- Windows：exec 仍走 `exec()` 的缺省 shell（ComSpec）；终端 PowerShell → COMSPEC → cmd.exe（维持既有行为）
+
+解析结论在进程内缓存；"系统无 shell"的结论带 **5 分钟重试冷却**（容器启动初期网络未就绪时自愈）。exec / 终端等待解析结论的上限为 **60 秒**（首次自举要下载解包），超时 exec 返回 `[ERROR] 环境自举尚未完成`、终端以 1011 `[shell_pending]` 关闭。
+
+#### 3.6.2 Alpine minirootfs 自举（`KISAMA_ROOTFS`）
+
+系统里找不到任何可用 shell 时触发（`KISAMA_ROOTFS=off` 关闭；`EXEC_SHELL` 显式指定时不触发）。
+
+| 项 | 说明 |
+| :--- | :--- |
+| 缺省源 | `https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/<arch>/alpine-minirootfs-3.22.8-<arch>.tar.gz`（`x64`→`x86_64`、`arm64`→`aarch64`；其余架构跳过并报 `rootfs_arch_unsupported`） |
+| 覆盖源 | `KISAMA_ROOTFS=https://…/x.tar.gz`（**仅允许 https**，不提供明文源与关闭证书校验的开关） |
+| 完整性 | 下载后比对官方同名 `.sha256` 旁证；设了 `KISAMA_ROOTFS_SHA256` 则必须一致。**两者都没有则拒绝**（`rootfs_checksum_unavailable`），不做无校验的下载执行 |
+| 目录 | `KISAMA_ROOTFS_DIR`，否则依次尝试 `<DATA>/kisama-rootfs` → `$XDG_CACHE_HOME/kisama-rootfs` → `$HOME/.cache/kisama-rootfs` → `<系统临时目录>/kisama-rootfs`。已存在的目录**必须属于当前用户**；逐个候选重试（不可写 / 路径过长 / 挂载 noexec 都换下一个） |
+| 解包 | 自实现的最小 tar 解包：拒绝 `..`、绝对路径去前导斜杠、绝对符号链接重写为根内相对、逃逸链接跳过、硬链接以副本落地、设备节点跳过、剥离 setuid/setgid 位、解压输出上限 512 MiB |
+| 落地形态 | musl 动态链接的 busybox 在 glibc 宿主上不能直接 exec，一律经 `ld-musl-<arch>.so.1` 启动。每个 applet 在 `<dir>/bin/` 下生成单行 shebang 包装；`<dir>/bin` 前置到 `PATH`，`SHELL` 指向其中的 `sh` |
+| 复用 | `<dir>/.agent-rootfs.json` 记录来源 URL 与 sha256，匹配则下次启动免下载 |
+| 失败 | 只降级为"无 shell + 原因码"，绝不阻塞启动；同样 5 分钟冷却后重试 |
+
+原因码：`rootfs_disabled` / `rootfs_arch_unsupported` / `rootfs_no_writable_dir` / `rootfs_download_failed` / `rootfs_checksum_unavailable` / `rootfs_checksum_mismatch` / `rootfs_extract_failed` / `rootfs_incomplete` / `rootfs_noexec` / `rootfs_exec_failed` / `rootfs_applets_unavailable` / `rootfs_path_too_long` / `rootfs_path_invalid` / `rootfs_error`。
+
+#### 3.6.3 `apk` 扩环境
+
+自举后终端与 `exec` 里可直接 `apk add <包>`。apk 包装器（`<dir>/bin/apk`）的约束：
+
+- **恒以自举的 rootfs 为根**（`--root <rootfs>`）：apk 缺省把 `/` 当系统根，agent 以 root 运行的主机上不加约束会把 Alpine 的包装进宿主。调用方自带 `--root` / `-R` 一律拒绝并退出 2
+- `add` 追加 `--no-scripts --no-chown`；`del` / `fix` / `upgrade` 只追加 `--no-scripts`（`--no-chown` 是 add 独有的安装选项，apk-tools 2.14 其余子命令报 `unrecognized option`）。安装脚本与属主改写都需要 root，非 root 下必然报错
+- 包命令成功后自动为 rootfs 内的 ELF 生成包装（含"符号链接 → ELF"形态，如 `python3` → `python3.12`），装进来的软件即可按名字直接调用；`apk del` 后对应包装随之移除
+- **边界**：没有 chroot，装进来的程序读的是宿主的 `/etc`、`/var`；包内绝对路径 shebang 的脚本不可用；非 root 下 `errors updating directory permissions` 属噪音（退出码 0）；TLS 信任库取宿主 CA 包（`SSL_CERT_FILE`），宿主没有时取 rootfs 内 CA 包（`apk add ca-certificates`）；无持久卷平台上装过的软件随容器重建清空，要固化请配成启动任务；非 root 下 `apk upgrade` / `fix` 因无法改属主不完整，升级单包请用 `apk add --upgrade <包>`
+
+#### 3.6.4 PTY 原生依赖自举（`KISAMA_PTY_DEPS`）
+
+打包器只带走 JS 文件，原生 PTY 包的 `.node` / rust 库与 optional 平台包被丢弃（Prisma Compute 实测：`bun-pty` 报 `ERR_MODULE_NOT_FOUND './terminal'`、`@lydell/node-pty` 报找不到二进制包、`@qwqo/node-pty` 报 `ERR_PTY_MISSING_PACKAGE`）。当一轮候选选择里**每个候选都因"依赖不完整"失败**（主包 / 平台包 / 原生件找不到）且运行时自带包管理器时，把候选包装到 `<DATA>/pty-deps` 后重试一轮（`Module.createRequire` 指向该目录）：
+
+- Bun：`process.execPath add <候选>`；Node：`process.execPath + npm-cli.js install --no-audit --no-fund --no-package-lock --omit=dev <候选>`。不依赖 shell，不改部署目录，缓存目录指到安装目录内（`$HOME` 可能不可写）
+- **不触发**的情形：有候选加载成功只是探测失败（如 musl 上 glibc 二进制的 SIGSEGV）、原生库存在但加载/解析失败——这类与当前环境不兼容的问题重装同一个包解决不了
+- `KISAMA_PTY_DEPS=off` 关闭；每进程只尝试一次，失败或超时（180 秒）都只是维持"无 PTY"，终端回落管道模式
+- 状态经 `caps.pty_deps` 上报：`idle` / `installed` / `failed` / `disabled` / `skipped`
+
+#### 3.6.5 终端降级链与 WS 关闭原因码
+
+终端会话按 **PTY 实现 → 管道模式 → 拒绝** 逐级降级。拒绝时以 WS 1011 关闭，`reason` 为固定短码（≤123 字节，真实原因写 ERROR 日志）：
+
+| close reason | 含义 |
+| :--- | :--- |
+| `terminal unavailable: no usable shell [shell_unavailable]` | 没有任何可用 shell（系统无、自举关闭或失败） |
+| `terminal unavailable: environment bootstrap pending [shell_pending]` | 环境自举尚未完成（超过 60 秒等待上限） |
+| `terminal unavailable: shell spawn failed [shell_spawn_failed]` | shell 启动失败（ENOENT / EACCES 等） |
+| `terminal unavailable: pty probe failed [pty_unavailable]` | PTY 实现全部不可用且无法回落管道（无 shell） |
+
+管道模式下 welcome 帧 `mode: "pipe"`（真实 PTY 为 `"pty"`）；面板发送的回车（`\r`）由 agent 转为换行（真实终端里这一步由内核行规程完成，管道没有）。
+
+#### 3.6.6 致命错误与入口
+
+`main()` 未捕获异常以 `[FATAL]` 级别输出完整堆栈并以**退出码 1** 结束（此前只有一行标题、退出码 0，平台侧表现为"静默退出"）；监听失败（如 `EADDRINUSE`）同样非零退出，交管理器退避重启并留痕。`Logger` 四个级别接受任意多个参数，非字符串经 `util.inspect` 展开（Error 带堆栈）。入口判定维持 `require.main === module` ‖ ts-node 入口两种形态。
+
+#### 3.6.8 Python 端适配（py 0.7.4 续批）
+
+py 按同一契约落地 3.6.1–3.6.6，差异与口径如下（其余语义与 js 一致）：
+
+| 项 | py 口径 |
+| :--- | :--- |
+| 运行前提 | **必须已有 CPython >= 3.10** 且安装 `py/requirements.txt` 依赖（不自动安装、不自举 Python）。启动预检 `_preflight_runtime` 先做 `find_spec` 只读探测，缺版本/缺必需依赖输出 `[FATAL]` 退出 1（管理器入口同跑预检，不再无限退避重启）；仅缺可选 `ecies`/`Crypto` 记 WARN |
+| 数据目录回退链 | 契约同 15.1：`$HOME/.tmp` → `$XDG_RUNTIME_DIR/.tmp` → `<系统临时目录>/.tmp` → `<启动目录>/.tmp`；显式 `KSTORE` 仍为权威（不可用退出码 2，不回落）；回退时子进程 `HOME`/`USERPROFILE` 同步 |
+| 载荷可替换性预检 | 与 js 同：GET `/api/upgrade` 的 `switchable`/`switch_reason`、POST 409（顺序在 `already_current` 之后、下载/读文件之前） |
+| 跨文件系统落位 | 与 js 同：`_mgr_replace` 遇 `EXDEV` 回落为目标目录内 `O_EXCL` 0600 临时文件复制 + 原子 rename，成功后清理源文件 |
+| `EXEC_SHELL` 三态 | 与 js 同（3.6.1）；direct 模式按 POSIX 规则切 argv 直接 spawn；显式缺失报 `exec_shell_missing: <路径>` 不回落不自举 |
+| shell 解析顺序 | exec：`/bin/sh` → `/usr/bin/sh` → PATH `sh` → `/bin/bash` → `/bin/zsh` → `/bin/ash` → `$SHELL`；terminal：`bash` → `zsh` → `ash` → `$SHELL` → `sh`。可用判定：普通文件且 `os.access(X_OK)`，不用子进程探测 |
+| 终端降级链 | Unix：PTY → 管道模式（`_UnixPipeTerminal`，输入 CR/CRLF → LF 跨帧归一）→ 1011 固定原因码；Windows 保持既有 ConPTY → 管道顺序。welcome 帧新增 `mode: "pty" \| "pipe"`；`close_sent` 守卫防 1000 覆盖 1011；close reason 逐字节对齐 3.6.5 四条 |
+| rootfs 自举 | 契约同 3.6.2（仅补 shell；HTTPS + 强制校验 + 安全解包）；**不含 apk 包装与通用 ELF 包装**（仅生成 busybox applet 的单行 shebang 包装与 `sh` 垫片）。非 https 候选源报 `rootfs_source_insecure` |
+| `caps` 字段 | 同 4.1 结构，py 取值：`runtime="python"`、`runtime_version=platform.python_version()`；`pty` 取 `stdlib`（POSIX）/`conpty` 或 `pipe`（Windows）；`pty_deps` 固定 `{"state":"skipped","dir":null}`（标准库 pty，不涉第三方依赖）。**仅已认证响应下发**；未认证原始 JSON 无 `caps` 键（端点级 `response_model_exclude_unset=True`，禁全局 `exclude_none`） |
+| `/api/status` 兜底 | 逐采集器隔离，任一失败只降级该字段；整体异常返回固定全 0 骨架 HTTP 200 且**不写缓存/不更新时间戳**；`getloadavg` 每请求只调一次 |
+| 致命错误与监听失败 | 顶层异常 `[FATAL]` + traceback + 退出 1；`Config.validate`/`init_crypto` 非 DEBUG fail-closed（占位公钥转可读 `ValueError`，不再 `UnicodeEncodeError`）；仅 `DEBUG=true` 降级 `crypto=None` 并保持 `x-encrypted: false` 明文路径；`main(blocking=False)` 抛 `_StartupError` 不杀宿主；`--alone` 监听失败退出 1（`main` 对监听结果做有界握手后再返回） |
+| 外部命令诊断 | 启动时 `shutil.which` 每进程缓存一次（`ps`/`netstat`/`taskkill`/`powershell.exe`，按平台），缺失 fail-soft 并记一次 WARN，不暴露 PATH、不起探测子进程 |
+
+py 单测：`tests/py/test_py_compat.py`（预检、Shell resolver、数据目录回退/EXDEV/载荷预检、升级 409 门禁、占位公钥/DEBUG 降级、终端关闭原因码、rootfs 解包与校验、`caps` 认证门禁、`/api/status` 兜底、外部命令诊断），以及既有 `tests/py/test_manager.py` 回归与 `tests/manager/e2e_manager.py --end python`（Windows/Linux 各 51/51）；Linux 隔离环境（unshare 遮蔽 shell / setpriv 非 root）实测无 shell `KISAMA_ROOTFS=off`、rootfs 自举、direct、HOME 回退、坏 KSTORE、占位公钥与匿名 `caps` 门禁，见 `UPDATE.MD` 对应条目。
+
+#### 3.6.7 安全语义与验收
+
+- **零新增路由 / 监听面 / 认证体系**：自举在进程内按需触发，`exec` 本就在验签链路内；`caps` 为非敏感的进程内状态（与 `marks` 同级）
+- **证书校验未下调**：下载仅 https，不提供关闭开关
+- 面板与 kisama-skill 零适配（`caps` 为 additive 字段，WS 关闭原因码只在不可用时出现）。安全分析与定级见 `docs/SECURITY-AUDIT.md` 对应附记
+- 单测：`tests/js/test_shell_resolver.js`、`test_rootfs_bootstrap.js`、`test_pty_selector.js`、`test_caps.js`、`test_status_fallback.js`、`test_manager.js`（数据目录回退链）；实机验证见 `UPDATE.MD` 对应条目
+
 ## 四、基础信息与状态
 
 ### 4.1 端点 1 · 获取代理基础信息
@@ -530,6 +636,21 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
   "version": "0.0.1",
   "virtualization": "None",
   "marks": ["root", "kvm", "systemd", "fuse"],
+  "caps": {
+    "runtime": "node",
+    "runtime_version": "20.19.2",
+    "shell": "/bin/bash",
+    "shell_mode": "shell",
+    "shell_source": "path",
+    "shell_reason": null,
+    "pty": "@lydell/node-pty",
+    "pty_state": "ready",
+    "pty_reason": null,
+    "rootfs": { "state": "idle", "version": null, "reason": null, "dir": null },
+    "pty_deps": { "state": "idle", "dir": null },
+    "managed": true,
+    "persistent": false
+  },
   "session_key": "",
   "noise_key:":{
       controller: {
@@ -544,9 +665,29 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
 
 > **session_key 下发规则（与运行模式相关）**：生产模式（`DEBUG=false`）已认证请求返回真实 `session_key`（供控制端 AES-GCM 加密请求体）；**生产明文模式（`PLAIN_MODE=true`，PHP 独有）恒返回 `session_key: null`**（即使已认证）——控制端据此判定请求体改发明文 JSON，不再尝试 AES 加密（详见 2.5）；**DEBUG 模式（`DEBUG=true`）恒返回真实 `session_key` 与完整 `noise_key`（含控制端私钥，明文直出）**——认证全豁免，凭据不做遮蔽，下发的意图与边界见 2.6「调试模式下的密钥下发（设计意图）」。
 
-> **ipv4/ipv6 上报口径（五语言统一语义）**：`ipv4`/`ipv6` 均以专用外部服务探测优先且对返回文本做族校验——`ipv6` 只接受**公网全局单播**（2000::/3；ULA(fc00::/7)、链路本地(fe80::/10)、多播、回环、未指定、IPv4-mapped、站点本地一律拒绝），本地网卡地址仅在外部探测全失败时兜底（v6 兜底同样必须全局单播）。**无公网 IPv6 时 `ipv6` 报 `null`，不会用容器内网地址（如 docker 网络的 fdXX::）回填**。
+> **ipv4/ipv6 上报口径（五语言统一语义）**：`ipv4`/`ipv6` 均以专用外部服务探测优先且对返回文本做族校验——`ipv6` 只接受**公网全局单播**（2000::/3；ULA(fc00::/7)、链路本地(fe80::/10)、多播、回环、未指定、IPv4-mapped、站点本地一律拒绝），本地网卡地址仅在外部探测全失败时兜底（v6 兜底同样必须全局单播）。常规回显服务全部失败后，五语言统一追加 Cloudflare `/cdn-cgi/trace` 大厂域名兜底（`api.openai.com`、`api.anthropic.com`、`api.groq.com`、`api.mistral.ai`、`gateway.discord.gg`，解析响应中的 `ip=` 行并按同一规则做族校验）。**无公网 IPv6 时 `ipv6` 报 `null`，不会用容器内网地址（如 docker 网络的 fdXX::）回填**。
 
 > **marks 主机标记（可选字段，additive）**：字符串数组，标识当前进程视角下**已确认成立**的事实，分两类：主机探测标记 `root`、`kvm`、`pterodactyl`、`systemd`、`fuse`、`netadmin`（Linux 语义），与配置类标记 `kstore`（任务持久化已启用）、`kmode1`/`kmode2`（KMODE 配置为 1/2，go 未实现 KMODE 故不输出）、`kmode3`（0.6.6 起 KMODE=3 kisama-hub 中继，Py/Js/Java/Java11）。可同时出现多个，顺序固定（主机探测标记在前、配置类标记追加在末尾）。**字段可能缺失**（旧版代理未实现），缺失与空数组语义不同：缺失 = 未探测或不适用，`[]` = 已探测且无命中；`null` 非法，客户端按缺失处理。客户端必须忽略未知取值。判据、实现方式、性能与误报边界见 4.3「marks 主机标记探测规范」。
+
+> **caps 环境能力（可选字段，additive，js 0.7.4 起、py 0.7.4 续批起）**：对象，回答"这个节点的 shell / 终端 / 托管链路通不通、为什么"。部署到受限平台（distroless、无 shell、打包器部署）时一眼能看出哪条路通、哪条路不通。**仅随已认证响应下发**（与 `session_key` 同一门禁）：`caps` 含自举目录与数据目录的绝对路径，属主机布局信息，未认证请求（`/api/baseinfo` 在白名单内）不下发。**字段可能缺失**（go/java/java11 等非 js/py 端、旧版代理、未认证请求），客户端必须容忍缺失与未知取值；py 取值差异见 3.6.8。
+
+> **`cpu_name` 取值口径（js 0.7.4 起）**：以 `/proc/cpuinfo` 的 `model name` 原串为兜底事实源。systeminformation 的 `cpuBrandManufacturer` 会无条件去掉 `brand` 首词（它假设首词是厂商名），在只报两词型号的虚拟化平台（如 Prisma Compute / Unikraft 微虚机的 `model name: AMD EPYC`，无具体 SKU）上会把厂商名也剥掉只剩 `EPYC`；js 端现按以下规则还原：① `si.cpu().brand` 为空 → 用 `model name` 原串（非 Linux 或无该字段则空串）；② `brand` 为"被剥掉厂商前缀后的裸型号"（`manufacturer + ' ' + brand === model name`，且 `brand` 只有一个词，含空格或数字说明带型号信息不属误剥）→ 返回 `model name` 原串（`AMD EPYC`，对齐 py/go 端直读 `/proc/cpuinfo` 的结果）；③ 其余（常规主机多词 brand）→ 保持 `si.cpu().brand` 不变。注意**具体 SKU 型号（如 EPYC 9654）此类平台无来源**：`/proc/cpuinfo` 不给、无 DMI/SMBIOS、无 `lscpu`，只暴露 CPUID 的 family/model（`cpu family: 25`、`model: 1`）。该规则纯函数 `SystemInfoCollector.resolveCpuName(cpu, modelName)`，单测 `tests/js/test_cpu_name.js`。
+
+> **`os` 取值口径（js 0.7.4 起）**：以系统自带的 os-release 文件为兜底事实源。systeminformation 的 `osInfo()` 在 Linux 上靠子进程 `cat /etc/*-release /usr/lib/os-release …` 读发行版字段，distroless 平台（如 Prisma Compute：`/bin` 与 `/usr/bin` 全空、无 `sh`/`cat`）上该子进程直接失败，`distro` 与 `release` 恒为 `unknown`（面板显示 `unknown unknown`）。js 端现按以下规则装配 `os`：① `si.osInfo()` 的 `distro` 与 `release` 均已知（常规主机）→ 原样 `${distro} ${release}`，回归零变化；② 任一为 `unknown` → 以 `fs` 直读（纯只读本地文件，无子进程、无网络）：`/etc/os-release` 优先，缺失则 `/usr/lib/os-release`，按 `NAME`（缺则 `ID`）+ `VERSION_ID`（缺则 `VERSION` 去掉重复的 name 前缀；无 version 只留 name）拼成 `<发行版> <版本>`；无 `NAME`/`ID` 时用 `PRETTY_NAME`；③ 文件不可读或无关键字段 → 回落 `si` 原值（保持旧行为，可能仍为 `unknown unknown`）。在 Prisma Compute（Distroless/Debian 13 镜像）上结果为 `Debian GNU/Linux 13`。该规则纯函数 `SystemInfoCollector.resolveOsName(osInfo, osReleaseText)`（解析器 `_parseOsRelease`，读取 `_osReleaseText`），单测 `tests/js/test_os_name.js`。
+
+| 字段 | 取值 | 说明 |
+| :--- | :--- | :--- |
+| `runtime` / `runtime_version` | `node` \| `bun` | 实际运行时（打包器平台常把 Bun 改名为 `node`，`process.version` 不足以分辨） |
+| `shell` | 字符串 \| `null` | 终端实际使用的 shell 规格（自举形态下为 `<loader> <busybox> sh`） |
+| `shell_mode` | `shell` \| `direct` | `exec` 的执行方式（3.6.1） |
+| `shell_source` | `path` \| `exec_shell` \| `rootfs` \| `none` | shell 的来源：系统自带 / `EXEC_SHELL` 显式指定 / Alpine 自举 / 无 |
+| `shell_reason` | `null` \| 原因码 | `shell_source=none` 时的原因（`no_system_shell`、`exec_shell_missing: <路径>` 等） |
+| `pty` / `pty_state` / `pty_reason` | 实现名 \| `null`；`ready` \| `pending` \| `unavailable`；`null` \| `pty_unavailable` | PTY 实现选择结论（`pending` = 延迟选择尚未触发） |
+| `rootfs` | 对象 | Alpine 自举状态：`state` ∈ `idle` \| `pending` \| `ready` \| `failed` \| `disabled`，`version`（Alpine 版本号），`reason`（3.6.2 原因码），`dir`（自举目录） |
+| `pty_deps` | 对象 | PTY 原生依赖自举状态：`state` ∈ `idle` \| `installed` \| `failed` \| `disabled` \| `skipped`，`dir`（安装目录） |
+| `managed` / `persistent` | 布尔 | 是否由管理器拉起（十五）/ 任务持久化是否启用 |
+
+**`caps` 每请求装配、零探测**：全部字段是各模块进程内状态的一次读取，不触发任何 shell / 自举 / PTY 探测，因此**不进入 P 级或 T 级快照**（与 4.4 的分级规范不冲突：未定级字段不得入响应的约束，针对的是需要探测才能得出的字段）。
 
 > **字段缓存分级（P 级 / T 级）**：baseinfo 系统信息按字段分两级缓存——**P 级（进程级静态）**如 `marks`、`virtualization`、`os`、`kernel_version`、`arch` 等，在进程生命周期内只探测一次并一直复用快照（TTL 过期与密钥轮换都不重探）；**T 级（TTL 快照）**按各自 TTL 重探：`disk_total`/`mem_total`/`swap_total` 为 30 秒，`ipv4`/`ipv6` 为 3600 秒。`session_key`/`noise_key` 属每请求凭证材料，**绝不进入任何快照**。完整字段表、失效规则与验收断言见 4.4「字段分级缓存与快照语义」。
 
@@ -903,12 +1044,13 @@ agent 为纯入站服务端（面板 → agent 是入站连接），DNS 污染�
 | `ipv6` | T | **3600s** | **高**（同上） | 同上 |
 | `session_key` | 每请求 | — | 低 | 凭证材料，**绝不进入快照** |
 | `noise_key` | 每请求 | — | 低 | 同上 |
+| `caps` | 每请求（仅已认证） | — | **零**（纯进程内状态读取，无任何探测） | 环境能力快照（js 0.7.4 起、py 0.7.4 续批起，见 4.1 与 3.6/3.6.8）；含绝对路径，未认证请求不下发：各子状态由各自模块在**别的触发点**得出结论并缓存（shell 解析在首次 exec / 终端请求时、自举按需触发、PTY 选择在启动预取或首次终端时），本字段只做拼装。**不得**为了填 `caps` 而触发任何探测或自举 |
 | `status` | 响应信封 | — | 常量 | go 版固定 `"ok"`，不参与分级 |
 
 补充规则：
 
 - `marks` 归 P 级是硬性要求：参考实现（root/kvm/pterodactyl/systemd 四类，不含 fuse）实测 0.085 ms/次，但包含 `stat`/`open`/`mountinfo`/`environ` 读取，不应随每次 baseinfo 调用执行。
-- `ipv4`/`ipv6` 单独保持 3600s：单次探测最多 11 个外部 HTTPS（v4 4–7 个 + v6 2–4 个候选，TLS 握手 + 加解密），与"降 CPU"目标直接冲突；确需更快刷新时只调小该组 TTL（不建议低于 300s），**不得**把 IP 并入 30 秒的本地组。
+- `ipv4`/`ipv6` 单独保持 3600s：常规服务全失败时还会追加 5 个 `/cdn-cgi/trace` 兜底，单次探测最坏 21 个外部 HTTPS（v4 9–12 个 + v6 7–9 个候选，TLS 握手 + 加解密），与"降 CPU"目标直接冲突；确需更快刷新时只调小该组 TTL（不建议低于 300s），**不得**把 IP 并入 30 秒的本地组。
 - 新增字段必须先在本表定级并写明探测成本，未定级字段不得进入响应。
 - T 级 TTL 为各端实现常量；若后续开放配置，必须五端同名、同默认值，并另行登记文档。
 
@@ -1417,7 +1559,7 @@ X-Total-Chunks: 1
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `KSTORE_KEY` | （无） | 持久化加密密钥，**唯一密钥来源，不落盘**。接受 hex（64 字符）或 std base64，解码后必须恰为 **32 字节**。未设置或非法 → 持久化关闭（fail-closed，ERROR 日志），**绝不降级明文落盘** |
-| `KSTORE` | `$HOME/.tmp/store.enc` | 加密存储文件路径（目录不存在自动创建）；`off` / `0` / `none` / `false` 显式关闭持久化 |
+| `KSTORE` | `$HOME/.tmp` | 运行时数据根目录（0.7.4 定义），加密任务库固定为 `<root>/store.enc`（目录不存在自动创建）；同一目录亦为管理器数据目录（15.1）。**兼容旧语义**：取值 basename 为 `store.enc`（大小写不敏感）时取其所在目录，既有部署的任务库与协议文件位置不变。`off` / `0` / `none` / `false` 显式关闭持久化 |
 
 `$HOME` 解析链：`USERPROFILE` → `HOME` → `user.home`（py/js/java/java11，与 KMODE 域名文件一致）→ go `os.UserHomeDir()` → 全部不可用时降级当前工作目录。
 
@@ -1528,11 +1670,14 @@ incognito：可选，=1 时请求原生无痕会话（0.5.5+，旧版代理端�
 welcome 元数据帧（0.5.5+，仅 meta=1 时发送；Noise 模式下经加密通道推送，二进制帧内为 JSON）：
 
 ```
-{"type":"welcome","shell":"zsh","path":"/usr/bin/zsh","incognito":true}
+{"type":"welcome","shell":"zsh","path":"/usr/bin/zsh","incognito":true,"mode":"pty"}
 shell：归一化 shell 名（Unix 取 basename：bash/zsh/ash/sh；Windows：powershell/cmd/pwsh）。
 path：实际拉起的 shell 完整路径。
 incognito：本次会话原生无痕是否实际生效（面板请求 incognito=1 且代理端支持时为 true）。
+mode：本次会话后端 —— "pty" 真实终端 | "pipe" 管道回退（可选字段，0.7.4 起 js 与 py；缺省视为 "pty"）。管道模式无真实终端语义（resize 无效、无 TTY），面板可据此禁用依赖 TTY 的操作。
 ```
+
+**会话不可用时的关闭码（js，0.7.4 起，见 3.6.5）**：终端基础设施不可用时代理端以 **1011** 关闭，`reason` 为固定短码——`terminal unavailable: no usable shell [shell_unavailable]` / `… [shell_pending]`（环境自举未完成）/ `… [shell_spawn_failed]` / `… [pty_unavailable]`。其它端在不可用时同样以 1011 关闭并带各自原因文本。控制端应把 `reason` 原样呈现给操作者（原因码便于检索与报障归类），不得静默重试。
 
 原生无痕行为（0.5.5+，incognito=1 时）：代理端在 spawn 现场保证 shell 历史不落盘 —— Unix 向子进程环境注入 `HISTFILE=/dev/null`（bash/zsh/ash 通用，会话内 ↑↑ 历史保留）；Windows 对 PowerShell 附加启动参数 `-NoExit -Command "Set-PSReadLineOption -HistorySaveStyle SaveNothing"`（cmd.exe 本身无持久历史，无需处理）。旧版代理端不支持时由面板侧命令注入方案兜底。
 
@@ -2533,7 +2678,9 @@ MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，*
 - **`KISAMA_HOME`**（管理器注入，= 启动文件所在目录）：go/java/java11 的子进程不在启动文件目录里运行，`.env` 自举改从该目录读取（3.2）。py/js 的子进程运行的就是启动文件，不消费该变量。
 - **`KISAMA_MANAGED`**（管理器注入，= `<DATA>`）：子进程据此进入 managed 语义。**由管理器维护，不要手工设置**——手工设置后 `--alone` 进程会自认被看护，调用端点 34 / 35 时直接退出而无人拉起。
 - 管理器代码就是启动文件里的那一份，热升级**不刷新启动文件**：go/java/java11 要更新管理器自身，需替换启动文件后重启管理器（冷启动时副本按 mtime 规则刷新）。cgo 库、Bukkit 插件等不经 `main` 启动的内嵌形态没有管理器，恒为 alone 语义。
-- **数据目录 `<DATA>` = KSTORE 文件所在目录**（与 7.1 的 TaskStore 生效路径同口径）：`KSTORE` 取真实环境变量 → 启动文件同目录 `.env`；真实环境变量**存在即以其为准**（哪怕为空，此时 `.env` 不填补）；`off`/`0`/`none`/`false` 或未设置时取 `$HOME/.tmp`（HOME 不可用时降级为当前工作目录）。目录不存在时创建；不可用时管理器以退出码 2 结束并提示改用 `--alone`。同一 `<DATA>` 下各端文件名带端后缀，互不冲突；**同一端同一 `<DATA>` 只允许一个管理器**（第二个立即以退出码 2 退出）。
+- **数据目录 `<DATA>` = KSTORE 根目录**（0.7.4 定义，与 7.1 的 TaskStore 同口径：任务库 `<DATA>/store.enc`，协议文件与载荷目录均在 `<DATA>` 下）：`KSTORE` 取真实环境变量 → 启动文件同目录 `.env`；真实环境变量**存在即以其为准**（哪怕为空，此时 `.env` 不填补）；`off`/`0`/`none`/`false` 或未设置时取 `$HOME/.tmp`（HOME 不可用时降级为当前工作目录）。**兼容旧语义**：显式值以 `store.enc` 结尾（大小写不敏感）时取所在目录。目录不存在时创建；不可用时管理器以退出码 2 结束并提示改用 `--alone`。同一 `<DATA>` 下各端文件名带端后缀，互不冲突；**同一端同一 `<DATA>` 只允许一个管理器**（第二个立即以退出码 2 退出）。
+- **js 的数据目录回退链（0.7.4 起）**：distroless / 容器平台的 `$HOME` 常常不可写，`$HOME/.tmp` 落不了盘。`KSTORE` **显式指定时仍是权威**（不可用照旧退出码 2，不替用户换位置）；未设置（或 `off` 类取值）时沿候选链 **`$HOME/.tmp` → `$XDG_RUNTIME_DIR/.tmp` → `<系统临时目录>/.tmp` → `<启动目录>/.tmp`** 以**真实写探测**选第一个可用目录，已存在的目录**必须属于当前用户**（公共临时目录下固定名字的目录可能被他人预建或做成符号链接，而协议文件里有热升级载荷），属主不符则顺延；候选链全部不可用时交回缺省目录（照旧退出码 2）。发生回退时管理器打一行 WARN 日志说明原因（缺省阈值 `3` 下不输出，见 15.2 管理器日志），并**把子进程的 `HOME` / `USERPROFILE` 指到回退目录的父目录**——子进程的任务库（`$HOME/.tmp/store.enc`）、`domain.txt`、tempkey 状态都按 `$HOME` 定位，不改写就会与协议目录分家（Prisma Compute 实测回退到 `/tmp/.tmp`、子进程 `HOME=/tmp`）。
+- **载荷可替换性预检（端点 34 前置，js 0.7.4 起）**：py/js 的切换是把 `.new` 以 rename 换到启动文件上，需要启动目录可写；目录带粘滞位时（公共临时目录、平台托管的应用目录）还要求启动文件属于当前用户。不满足时端点 34 在**进入切换窗口之前**以 `409` 拒绝（见端点 34），端点 33 的 `switchable` / `switch_reason` 如实上报。另：`.new` 在数据目录、启动文件在另一文件系统时 rename 必然 `EXDEV`（数据目录在 `/tmp`、载荷在应用卷的容器平台），管理器回落为"目标目录内复制 + rename"，落位仍是原子的。
 
 ### 15.2 管理器协议 v1：文件、退出码与环境变量
 
@@ -2551,7 +2698,8 @@ MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，*
 - 协议文件一律**原子写**（同目录临时文件 + rename 覆盖），权限 0600（go 载荷副本 0700）。Windows 上目标文件恰被读方打开时 rename 会瞬时失败（控制端轮询端点 33 时 agent 就在读这些文件），写入方退避重试约 1 秒，用尽仍失败才视为写失败。
 - 管理器向进程发信号只有一个出口且带校验（go `signalPid`、py `_mgr_kill`、js `killPid`）：`pid <= 1` 一律拒绝——POSIX `kill(-1 / 0, sig)` 的对象是"全体进程"，一个算错的 pid 就等于向整机发信号；pid 1 永远不是管理器该杀的对象。java 走 `ProcessHandle.of(pid)`，非法 pid 自然落空。
 - **子进程退出码**：`80` = 请求重启；`81` = 请求切换版本（此时 `.new` 与 `.switch` 已写好）。其余退出码一律按崩溃处理。
-- **管理器日志**：恒输出到 stderr，前缀 `[kisama-manager]`，不受 `LOG_LEVEL` 控制。
+- **子进程环境变量与配置重读（0.7.4 起）**：管理器每次拉起子进程前重新组装环境，不再复用启动时的 `process.env` / `os.environ` 静态快照。管理器自身启动时同样会执行 py/js 文件头注入行（`_os.environ["K"]="V"` / `process.env["K"]="V"`）并读取 `.env`，这些**由配置注入或填充的键从子进程基础环境中剔除**，由子进程启动时按当前文件头与当下 `.env` 重新求值（真实环境变量仍恒优先于 `.env`，契约不变）；go 端 `.env` 自举改为在 agent 启动路径（`config.New` / `NewServiceFromEnv`）执行而非包 `init`，管理器进程不再固化 `.env`。效果：修改 `.env` 或 py/js 文件头的 `KPORT` / `KMODE` / `KSTORE` 等配置后，`POST /api/restart`、升级切换或崩溃自愈拉起的新子进程即时生效，**无需重启管理器**；正在运行的进程仍需经上述重启路径才会加载新配置（不会因磁盘文件被编辑而自动重载）。
+- **管理器日志**：按 3.4 的 `LOG_LEVEL` 阈值分级过滤后输出到 stderr，前缀 `[kisama-manager]`（不追加 `[级别]` 标签，输出格式不变）。阈值在管理器启动时解析：`LOG_LEVEL` 取真实环境变量（存在即为准，含空值，此时 `.env` 不填补）→ 否则读启动文件同目录 `.env`；显式 `0~3` 覆盖（py 高位频道 `11~15` 按 INFO 处理；go 另接受 `debug`/`info`/`warn`/`error` 名称），非法/越界回退 `3`；未显式设置时 `DEBUG=true` 接管为 `0`，否则缺省阈值 `3` **仅输出 ERROR**（正常启动的「管理模式启动」等 INFO 日志缺省不再输出）。分级口径：INFO = 正常生命周期（管理模式启动、管理器已停止、清理上一任遗留子进程、安装新版本、切换成功）；WARN = 可继续的降级（数据目录回退或候选全部不可用、协议文件写入失败、pid 复用跳过清理、拒绝向 `pid <= 1` 发信号、py 可选依赖缺失）；ERROR = 启动与看护故障（数据目录不可用、已有管理器在运行、无法确定启动文件或准备载荷、无法拉起子进程、子进程启动失败/未就绪超时、子进程退出重启、管理器异常、安装失败、回滚失败或切换失败回滚）。
 
 ### 15.3 看护行为
 
@@ -2576,7 +2724,9 @@ MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，*
   "pending": null,
   "last": {"result": "ok", "from": "0.7.2-go", "to": "0.7.3-go", "at": 1797685665},
   "data_dir": "/srv/kisama",
-  "staging": "/srv/kisama/kisama-agent-go.new"
+  "staging": "/srv/kisama/kisama-agent-go.new",
+  "switchable": true,
+  "switch_reason": null
 }
 ```
 
@@ -2588,6 +2738,7 @@ MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，*
 | `pending` | 切换窗口内为 `.switch` 的内容 `{"from","to","at"}`；否则 `null` |
 | `last` | 最近一次切换的结果 `.last`；从未切换过为 `null`。`result`：`ok` 切换成功 / `rolled_back` 新版本未通过健康门控、已回滚 / `failed` 新版本未能落位；后两者带 `reason` |
 | `data_dir` / `staging` | `<DATA>` 绝对路径 / 端点 34 path 模式的上传落点（`<DATA>/kisama-agent-<端>.new`）；alone 模式为 `null` |
+| `switchable` / `switch_reason` | 载荷可替换性预检结论（可选字段，additive，0.7.4 起 **js 与 py**；缺省视为可切换）：`switchable=false` 时端点 34 必然 409，`switch_reason` 取 `payload_readonly`（粘滞目录下启动文件不属于当前用户）/ `payload_dir_unwritable`（启动目录不可写）/ `payload_dir_missing` / `payload_missing`。控制端据此直接改走端点 35 `restart`，不必先试一次注定失败的升级。Prisma Compute 一类平台托管的应用目录即 `payload_readonly` |
 | `message` | 仅 alone 模式：说明不支持在线升级 / 重启 |
 
 alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":null,"pending":null,"last":null,"data_dir":null,"staging":null,"message":"当前为 --alone 单进程模式, 不支持在线升级/重启"}`。java/java11 的 Gson 省略值为 null 的字段（见 1.1 字段缺失语义）。
@@ -2623,6 +2774,7 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 | :--- | :---: | :--- |
 | 以 tempkey / MCP 密钥签名 | 403 | `static_key_required` |
 | `--alone` 单进程模式 | 409 | `unsupported_mode` |
+| 载荷不可替换（js 与 py，0.7.4 起；进入切换窗口**之前**判定） | 409 | `payload_readonly` / `payload_dir_unwritable` / `payload_dir_missing` / `payload_missing`（= 端点 33 的 `switch_reason`；`message` 提示改用端点 35 `restart`） |
 | 请求体不是 JSON 对象（畸形 JSON / 数组 / 缺字段 / 类型不符） | 422 | `invalid_request` |
 | `version` 不符合格式 | 422 | `invalid_version` |
 | `sha256` 不是 64 位十六进制 | 422 | `invalid_sha256` |
@@ -2641,7 +2793,7 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 
 ### 端点 35 · POST `/api/restart`（请求重启）
 
-门禁同端点 34（403 `static_key_required` / 409 `unsupported_mode`）。无请求体。成功响应 HTTP 200 `{"status":"ok","mode":"managed","result":"restarting"}`，约 1.5 秒后 agent 以退出码 80 交棒，管理器随即重新拉起（重新读取 `.env`、重新注册 KMODE 隧道）。切换瞬间在途请求与终端会话（端点 24）会中断，控制端应按既有重连逻辑处理。
+门禁同端点 34（403 `static_key_required` / 409 `unsupported_mode`）。无请求体。成功响应 HTTP 200 `{"status":"ok","mode":"managed","result":"restarting"}`，约 1.5 秒后 agent 以退出码 80 交棒，管理器随即重新拉起（重新读取 `.env` 与 py/js 文件头、重新注册 KMODE 隧道；管理器不给子进程固化旧的文件头 / `.env` 值，见 15.2）。切换瞬间在途请求与终端会话（端点 24）会中断，控制端应按既有重连逻辑处理。
 
 ### 15.7 py / js 的文件头注入（url 模式）
 
@@ -2650,7 +2802,7 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 - **格式与控制端逐字一致**：js 为 `#!/usr/bin/env node` 之后一行 `process.env["K"]="V";…`（多条串在同一行）；py 为 shebang 之后 `import os as _os` 与逐行 `_os.environ["K"] = "V"`。
 - **传入文件已含文件头 → 原样使用**（path 模式：控制端部署时已注入，不会二次注入）。
 - **不含文件头 → agent 补**（url 模式的原始产物）：从**当前运行文件头部**（前 16 KiB）提取条目（整行形态匹配、键限白名单、同键取首次出现），再叠加请求里的 `env`（同名覆盖）。控制端只需在 `env` 里带上当前两个公钥，换钥后升级也不会丢。
-- **键白名单**（`env` 可用键，也是可被提取的键）：`ECDSA_PUBKEY`、`ECIES_PUBKEY`、`KMODE`、`KPATH`、`KNAME`、`KNAME_KEY`、`KHUB`、`KHUB_PORTS`、`KHUB_GROUP`、`KSTORE_KEY`、`KSTORE`。
+- **键白名单**（`env` 可用键，也是可被提取的键）：`ECDSA_PUBKEY`、`ECIES_PUBKEY`、`KPORT`、`KMODE`、`KPATH`、`KNAME`、`KNAME_KEY`、`KHUB`、`KHUB_PORTS`、`KHUB_GROUP`、`KSTORE_KEY`、`KSTORE`（`KPORT` 0.7.4 起，与控制端 `PERSIST_ENV_KEYS` 对齐）。
 - 顺序固定：先按**原始字节**校验 `sha256` → 再注入文件头 → 写 `.new`。
 
 ### 15.8 安全边界与取舍（安全定性与拍板见 `docs/SECURITY-AUDIT.md`）
@@ -2673,12 +2825,17 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 | `env` 字段 | 文件头注入 | 文件头注入 | 忽略 | 忽略 |
 | null 字段 | 输出 `null` | 输出 `null` | 输出 `null` | Gson 省略 null 字段 |
 | 子进程启动命令 | `python <文件> --alone` | `node <文件> --alone`（不带 `--inspect*`） | `<DATA>/kisama-agent-go/agent[.exe] --alone` | `<java.home>/bin/java <父进程 JVM 参数> -jar <载荷> --alone`（需以 `java -jar` 启动；无法确定 jar 时退出码 2） |
+| 数据目录回退链（0.7.4 起） | **有**（同 js 候选链与子进程 HOME 回退，py 0.7.4 续批） | **有**：缺省目录不可用时沿 `$HOME/.tmp` → `$XDG_RUNTIME_DIR/.tmp` → 系统临时目录 → 启动目录以真实写探测回退，并把子进程 `HOME` 指到回退目录的父目录（15.1） | 无 | 无 |
+| 进程身份识别（相对路径启动，0.7.4 起） | — | 命令行含载荷路径；`npm start` 一类以相对路径启动（`node index.js`）时按 `/proc/<pid>/cwd` 解析后比对 | — | — |
+| 载荷可替换性预检（0.7.4 起） | **有**（同 js：GET `switchable` / POST 409 前置） | **有**：端点 33 的 `switchable` / `switch_reason`，端点 34 前置 409（15.1） | 不适用（载荷是数据目录内的副本） | 不适用（同左） |
+| 跨文件系统落位（0.7.4 起） | **有**（`_mgr_replace` EXDEV 同目录临时文件复制 + 原子 rename，py 0.7.4 续批） | `.new` 与启动文件不在同一文件系统时 rename 报 `EXDEV`，回落为"目标目录内复制 + rename" | 不适用 | 不适用 |
 
 ### 15.10 已知限制
 
 - **热升级不安装依赖**：py / js 新版本若引入新的第三方包，需事先在宿主装好；缺依赖导致启动失败由回滚兜底，但不会自动升级成功。
 - **path 模式与 FILE_ROOT**：path 模式上传走端点 6。`py` / `js` / `java` / `java11` 与 PHP 副本自 2026-12-23 起不再以 `FILE_ROOT` 限制文件访问，<DATA> 位于 `FILE_ROOT` 之外时可用 `../` 或绝对路径访问（PHP 以前导 `/` 拼接 `FILE_ROOT` 为准）；`go` 端文件接口仍以 `FILE_ROOT` 为边界，`<DATA>` 不在 `FILE_ROOT` 之内时需改用 url 模式。
-- **js 需在有 `node_modules` 的目录运行**（既有行为）：管理器不改变启动文件位置，热升级同理。
+- **js 需在有 `node_modules` 的目录运行**（既有行为）：管理器不改变启动文件位置，热升级同理。打包器部署平台上依赖由打包器按 `js/package.json` 装入，原生件（`.node` / rust 库 / optional 平台包）会被丢弃——js 自 0.7.4 起按需自举到 `<DATA>/pty-deps`（3.6.4）。
+- **平台托管的应用目录上在线升级不可用**（js，0.7.4 起）：载荷目录带粘滞位且文件不属于运行用户时（Prisma Compute 等），切换无法替换启动文件。端点 34 在进入切换窗口之前即以 `409 payload_readonly` 拒绝并提示改用端点 35 `restart`；要更新版本需经平台重新部署。
 - **孤儿进程回收**：py / go 的管理器在类 Unix 上一并回收被托管到本进程的孤儿僵尸；Node / Java 的管理器作为容器 PID 1 运行时不回收非亲生子进程，建议容器加 `--init` / tini，或改用 `--alone`。
 - **KMODE=1/2/3 下重启会重新注册隧道**（域名可能变化）；退避上限 60 秒意味着持续崩溃时最长每分钟注册一次。
 - **go / java / java11 手工替换启动文件时须让 mtime 更新**：保留旧 mtime 的覆盖不会触发副本刷新，此时可删除 `<DATA>/kisama-agent-<端>/` 下的载荷副本再重启。
@@ -2689,7 +2846,7 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 
 ### 15.11 测试覆盖与文档
 
-- 跨端 e2e（同一驱动跑五端，另加 py / js 混淆体）：`tests/manager/e2e_manager.py`——alone 模式 409、数据目录口径（`KSTORE` 仅在 `.env` / `KSTORE=off`）、冷启动就绪、重启、强杀自愈、坏版本回滚、好版本切换、url 模式（302 跳转 + `env` 覆盖 + 文件头注入）、入参校验矩阵、管理器被杀后的孤儿清理、单实例、收尾无残留。
+- 跨端 e2e（同一驱动跑五端，另加 py / js 混淆体）：`tests/manager/e2e_manager.py`——alone 模式 409、数据目录口径（`KSTORE` 仅在 `.env` 根目录 / 旧语义 `store.enc` 路径 / `KSTORE=off`）、冷启动就绪、重启、强杀自愈、坏版本回滚、好版本切换、url 模式（302 跳转 + `env` 覆盖 + 文件头注入）、入参校验矩阵、管理器被杀后的孤儿清理、单实例、收尾无残留。
 - 单元测试：`tests/py/test_manager.py`、`tests/js/test_manager.js`（版本比较、数据目录与 TaskStore 对账、文件头与控制端格式互认、载荷准备、路径边界、门禁与错误体、原子写重试）；`go/manager/manager_test.go`（数据目录、版本比较、状态与暂存校验、url 模式，以及以测试二进制自扮子进程的完整状态机：冷启停、重启、崩溃退避、未就绪超时、切换成功、回滚、冷启动待处理切换、安装失败记录、遗留清理、单实例、看护循环异常兜底、原子写重试）。
 - 服务脚本：`go/kisama_service.sh` / `go/kisama_service.ps1` 已识别数据目录内的载荷副本进程（stop / status / remove）。
 - 验证范围（如实记录）：五端 e2e 与 py / js 单测在 Windows 实机完成；**Linux 实机**上 go 管理器单测全套 20 项通过（Alpine 3.20 / 6.18 内核），**py e2e 51/51、java11 e2e 48/48（OpenJDK 11.0.15，java11 jar 首次在目标 JDK 上运行）**（Ubuntu 20.04 / 6.8 内核 / 非 root 用户），**java e2e 48/48 两轮（OpenJDK 21.0.12.1 与 Temurin 17.0.21.1）、js e2e 51/51（Node 22.23.3）**（Debian 13 / 6.18 内核 / KVM），**js e2e 51/51（Node 26.13.0）**（Debian 13 容器 / 非 root 用户）；go 另做 linux（amd64 / arm64）与 darwin（arm64）交叉编译与 `go vet`。至此五端的类 Unix 运行时全部有 e2e 覆盖。

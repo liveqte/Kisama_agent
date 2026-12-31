@@ -70,6 +70,21 @@ class TaskStoreKeyTest(unittest.TestCase):
         self.assertTrue(s.enabled)
         self.assertEqual(Path(s.path), Path(d) / ".tmp" / "store.enc")
 
+    def test_kstore_is_root_dir_with_legacy_compat(self):
+        d = tempfile.mkdtemp()
+        # 新语义: KSTORE 即运行时数据根目录, 任务库固定落在 <root>/store.enc
+        s = make_store(d, path=d)
+        self.assertTrue(s.enabled)
+        self.assertEqual(Path(s.path), Path(d) / "store.enc")
+        self.assertTrue(s.save(["echo root"], {}))
+        self.assertTrue((Path(d) / "store.enc").is_file())
+        # 旧语义兼容: 取值仍指向 store.enc 文件路径时取所在目录, 任务库位置不变
+        legacy = make_store(d, path=str(Path(d) / "store.enc"))
+        self.assertTrue(legacy.enabled)
+        self.assertEqual(Path(legacy.path), Path(d) / "store.enc")
+        onetasks, _ = legacy.load()
+        self.assertEqual(onetasks, ["echo root"])
+
 
 class TaskStoreRoundTripTest(unittest.TestCase):
 

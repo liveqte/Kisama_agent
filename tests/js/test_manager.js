@@ -1,22 +1,30 @@
 // 管理器协议 (0.7.3 起, docs/API.MD 十五) 离线单元测试 (js 版, 不启动 agent):
 // 1. 版本号比较: 纯数字段按整数 (0.7.10 > 0.7.9), 端后缀不参与, "07" 与 "7" 相等
-// 2. 数据目录口径与 TaskStore 生效路径对账: 环境变量 / 存在但为空 (≠ 未设置) / off 取值 / 缺省 $HOME/.tmp / 相对路径
+// 2. 数据目录口径与 TaskStore 生效路径对账: 环境变量 / 存在但为空 (≠ 未设置) / off 取值 / 缺省 $HOME/.tmp / 相对路径;
+//    缺省目录不可用时的回退链 ($HOME → $XDG_RUNTIME_DIR → 系统临时目录 → 启动目录, 真实写探测 + 属主校验) 与子进程 HOME 改写
 //    ("未设置时读启动文件同目录 .env" 由 tests/manager/e2e_manager.py 的 D1/D2 场景实跑覆盖)
 // 3. 文件头提取与注入: 与 panel buildJsEnvHeader / extractPersistEnvEntries 逐字互认, 整行形态, 首次出现优先, 键限白名单
 // 4. 载荷准备: 已含文件头原样使用; 否则补文件头 (请求 env); 非 UTF-8 拒绝
 // 5. 协议路径 / 门禁 (tempkey → 403, alone → 409) / 错误对象 / 就绪报到
 // 全部离线: 不起进程、不联网、不改动仓库文件。
 // 运行: node tests/js/test_manager.js
-const { TaskStore, __kisamaMgr: mgr } = require('../../js/agent.js');
-const assert = require('assert');
+// 数据目录回退链用例依赖 os.tmpdir(): 指到本进程专属的临时目录, 不受多用户主机上 /tmp 里他人预建目录的影响
+// (os.tmpdir() 在模块加载时读取 TMPDIR, 必须先于 agent.js 设置)。收尾时由测试末尾清理
+const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const path = require('path');
+const TEST_TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'kisama-mgr-tmpdir-'));
+process.env.TMPDIR = process.env.TEMP = process.env.TMP = TEST_TMP_ROOT;
+process.on('exit', () => { try { fs.rmSync(TEST_TMP_ROOT, { recursive: true, force: true }); } catch (e) { /* 占用 */ } });
+
+const { TaskStore, __kisamaMgr: mgr } = require('../../js/agent.js');
+const assert = require('assert');
+const cp = require('child_process');
 
 const TEST_KEY_HEX = 'aa'.repeat(32);
 
 // ---- panel agent-source.ts 的同名实现, 按源码照抄作为互认基准 (只认 PERSIST 白名单, 不含公钥键) ----
-const PERSIST_ENV_KEYS = ['KMODE', 'KPATH', 'KNAME', 'KNAME_KEY', 'KHUB', 'KHUB_PORTS', 'KHUB_GROUP', 'KSTORE_KEY', 'KSTORE'];
+const PERSIST_ENV_KEYS = ['KPORT', 'KMODE', 'KPATH', 'KNAME', 'KNAME_KEY', 'KHUB', 'KHUB_PORTS', 'KHUB_GROUP', 'KSTORE_KEY', 'KSTORE'];
 const JSON_STR_RE = '"(?:[^"\\\\]|\\\\.)*"';
 const JS_ENV_LINE_RE = new RegExp(`^[\\t ]*(?:process\\.env\\[${JSON_STR_RE}\\]\\s*=\\s*${JSON_STR_RE}\\s*;?[\\t ]*)+$`);
 const ENV_PAIR_RE = new RegExp(`(?:process\\.env|_os\\.environ)\\[(${JSON_STR_RE})\\]\\s*=\\s*(${JSON_STR_RE})\\s*;?`, 'g');
@@ -101,10 +109,13 @@ function testDataDir() {
       assert.strictEqual(norm(mgr.dataDir()), norm(expect), `${label}: 管理器数据目录`);
       assert.strictEqual(norm(storeDir), norm(expect), `${label}: TaskStore 生效路径所在目录`);
     };
-    // 环境变量给出 KSTORE: 数据目录 = 其所在目录 (相对路径相对 cwd)
-    const abs = path.join(tmp, 'a', 'store.enc');
-    withEnv({ ...base, KSTORE: abs }, () => check(path.dirname(abs), '绝对路径'));
-    withEnv({ ...base, KSTORE: path.join('rel', 'store.enc') }, () => check(path.join(process.cwd(), 'rel'), '相对路径'));
+    // 环境变量给出 KSTORE: 新语义即数据根目录; 旧语义 store.enc 路径取所在目录 (相对路径相对 cwd)
+    const root = path.join(tmp, 'a');
+    const abs = path.join(root, 'store.enc');
+    withEnv({ ...base, KSTORE: root }, () => check(root, '根目录 (绝对路径)'));
+    withEnv({ ...base, KSTORE: abs }, () => check(root, '旧 store.enc 路径 (绝对路径)'));
+    withEnv({ ...base, KSTORE: path.join('rel', 'store.enc') }, () => check(path.join(process.cwd(), 'rel'), '旧 store.enc 路径 (相对路径)'));
+    withEnv({ ...base, KSTORE: path.join('rel', 'root') }, () => check(path.join(process.cwd(), 'rel', 'root'), '根目录 (相对路径)'));
     // 真实环境变量存在但为空 ≠ 未设置: .env 不填补, 两边同取缺省目录
     withEnv({ ...base, KSTORE: '' }, () => check(def, '存在但为空'));
     for (const off of ['off', '0', 'none', 'false', ' FALSE ']) {
@@ -112,20 +123,161 @@ function testDataDir() {
     }
     // dataDirFor: 与环境无关的纯口径 (缺省目录仍跟随 HOME 环境变量)
     withEnv(base, () => {
-      assert.strictEqual(norm(mgr.dataDirFor('  ' + path.join(tmp, 'b', 's.enc') + '  ')), norm(path.join(tmp, 'b')));
+      assert.strictEqual(norm(mgr.dataDirFor('  ' + path.join(tmp, 'b') + '  ')), norm(path.join(tmp, 'b')));
+      assert.strictEqual(norm(mgr.dataDirFor(path.join(tmp, 'b', 'store.enc'))), norm(path.join(tmp, 'b')));
       assert.strictEqual(norm(mgr.dataDirFor(undefined)), norm(def));
       assert.strictEqual(norm(mgr.dataDirFor(null)), norm(def));
       assert.strictEqual(norm(mgr.dataDirFor(' \t ')), norm(def));
     });
     // dataDir 不受 KISAMA_MANAGED 影响 (那是 agent 一侧的协议目录)
-    withEnv({ ...base, KSTORE: abs, KISAMA_MANAGED: tmp }, () => check(path.dirname(abs), 'managed 下相同'));
+    withEnv({ ...base, KSTORE: root, KISAMA_MANAGED: tmp }, () => check(root, 'managed 下相同'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
   console.log('✅ 数据目录口径与 TaskStore 对账');
 }
 
-const ENTRIES = [['ECDSA_PUBKEY', 'AxLjwYMr0CZ1W5HkfakURXdgpUVqbgJUirB4ZkRZu7k3'], ['KMODE', '3'],
+// 数据目录回退链 (受限环境兼容批次): distroless 类容器的 $HOME 常常不可写, 缺省目录落不了盘时沿候选链
+// 找第一个真正可用的目录; 显式 KSTORE 仍是权威
+async function testDataDirFallback() {
+  const tmp = tempDir('kisama-mgr-fb-');
+  const realUsable = mgr.dirUsable.bind(mgr);
+  const reset = () => { mgr.lastDirReason = null; mgr.childHome = null; mgr.dirUsable = realUsable; };
+  try {
+    // HOME 是个普通文件 → $HOME/.tmp 建不出来
+    const home = path.join(tmp, 'home-file');
+    fs.writeFileSync(home, 'not a directory');
+    const xdg = path.join(tmp, 'run');
+    const env = { USERPROFILE: undefined, HOME: home, XDG_RUNTIME_DIR: xdg, KSTORE: undefined };
+
+    // 1. 缺省目录不可用 → 回退到 $XDG_RUNTIME_DIR/.tmp; 子进程的 HOME 指到回退目录的父目录
+    //    (子进程的任务库 / domain.txt / tempkey 状态都按 $HOME 定位, 不改写就会与协议目录分家)
+    withEnv(env, () => {
+      reset();
+      assert.deepStrictEqual(mgr.dataDirCandidates().map(norm),
+        [home, xdg, os.tmpdir(), process.cwd()].map((b) => norm(path.join(b, '.tmp'))), '候选链顺序: $HOME → $XDG_RUNTIME_DIR → 系统临时目录 → 启动目录');
+      assert.strictEqual(norm(mgr.dataDir()), norm(path.join(xdg, '.tmp')), '回退到 $XDG_RUNTIME_DIR/.tmp');
+      assert.strictEqual(mgr.childHome, xdg, '子进程 HOME = 回退目录的父目录');
+      assert.ok(typeof mgr.lastDirReason === 'string' && mgr.lastDirReason.length > 0, `缺省目录不可用的原因应被记录: ${mgr.lastDirReason}`);
+      assert.ok(fs.existsSync(path.join(xdg, '.tmp')), '回退目录已建出');
+    });
+
+    // 2. 候选链全部不可用 → 按协议交回缺省目录 (main 对其 mkdir 失败后以退出码 2 结束), 不静默换到别处
+    withEnv(env, () => {
+      reset();
+      mgr.dirUsable = () => 'EACCES';
+      assert.strictEqual(norm(mgr.dataDir()), norm(path.join(home, '.tmp')));
+      assert.strictEqual(mgr.childHome, null, '没有可用候选时不改写 HOME');
+    });
+
+    // 3. 显式 KSTORE 仍权威: 新语义为根目录 (兼容旧 store.enc 路径), 缺省目录不可用也不换位置、不改写 HOME
+    withEnv({ ...env, KSTORE: path.join(tmp, 'k') }, () => {
+      reset();
+      assert.strictEqual(norm(mgr.dataDir()), norm(path.join(tmp, 'k')));
+      assert.strictEqual(mgr.childHome, null);
+      assert.strictEqual(mgr.dirUsable(path.join(tmp, 'k')), null, 'dirUsable: 可建、可写、属主为本用户 → null');
+    });
+    withEnv({ ...env, KSTORE: path.join(tmp, 'k2', 'store.enc') }, () => {
+      reset();
+      assert.strictEqual(norm(mgr.dataDir()), norm(path.join(tmp, 'k2')));
+    });
+
+    // 4. 候选目录已被他人预建 → 顺延 (公共临时目录下固定名字的目录可能被预建或做成符号链接, 而协议文件里有热升级载荷)
+    withEnv(env, () => {
+      reset();
+      mgr.dirUsable = (dir) => (norm(dir) === norm(path.join(xdg, '.tmp')) ? 'owned by uid 1' : realUsable(dir));
+      assert.strictEqual(norm(mgr.dataDir()), norm(path.join(os.tmpdir(), '.tmp')), '属主不符的候选被跳过');
+      assert.strictEqual(mgr.childHome, os.tmpdir());
+    });
+    reset();
+    assert.ok(typeof mgr.dirUsable(home) === 'string', '路径是普通文件 → 不可用并给出原因');
+    assert.strictEqual(mgr.dirUsable(path.join(tmp, 'fresh')), null, '不存在的目录可建 → 可用');
+
+    // 5. sameProcess: 命令行含载荷路径; 相对路径启动 (npm start 的 "node index.js") 按 /proc/<pid>/cwd 解析
+    const script = path.join(tmp, 'payload.js');
+    fs.writeFileSync(script, 'setTimeout(function () {}, 20000)');
+    const spawnWait = (args) => new Promise((resolve) => {
+      const child = cp.spawn(process.execPath, args, { cwd: tmp, stdio: 'ignore' });
+      child.on('spawn', () => setTimeout(() => resolve(child), 300));
+    });
+    let child = await spawnWait([script]);
+    try {
+      assert.strictEqual(mgr.sameProcess(child.pid, script), true, '绝对路径启动: 命令行含载荷路径');
+      assert.strictEqual(mgr.sameProcess(child.pid, path.join(tmp, 'other.js')), false, '别的路径不算同一进程');
+    } finally {
+      await new Promise((resolve) => { child.on('exit', resolve); child.kill(); });
+    }
+    if (process.platform !== 'win32') {
+      child = await spawnWait(['payload.js']);
+      try {
+        assert.strictEqual(mgr.sameProcess(child.pid, script), true, '相对路径启动: 按进程 cwd 解析后比对');
+        assert.strictEqual(mgr.sameProcess(child.pid, path.join(tmp, 'other.js')), false, '相对路径启动: 别的路径不算');
+      } finally {
+        await new Promise((resolve) => { child.on('exit', resolve); child.kill(); });
+      }
+    }
+  } finally {
+    reset();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  console.log('✅ 数据目录回退链 / 子进程 HOME / sameProcess 相对路径');
+}
+
+// 载荷可替换性预检与跨文件系统落位 (受限环境兼容批次): 切换前判定"载荷换不换得掉", 换不掉如实拒绝而不是
+// 进入切换窗口后安装失败; rename 遇 EXDEV (数据目录与载荷不在同一文件系统) 回落为"目标目录内复制 + rename"
+async function testPayloadSwitchable() {
+  const tmp = tempDir('kisama-mgr-sw-');
+  const posix = process.platform !== 'win32';
+  try {
+    const dir = path.join(tmp, 'app');
+    fs.mkdirSync(dir);
+    const file = path.join(dir, 'agent.js');
+    fs.writeFileSync(file, 'v1');
+    assert.deepStrictEqual(mgr.payloadSwitchable(file), { switchable: true, switch_reason: null }, '普通目录 + 自己的文件 → 可切换');
+    assert.deepStrictEqual(fs.readdirSync(dir), ['agent.js'], '预检不留临时文件');
+    assert.deepStrictEqual(mgr.payloadSwitchable(path.join(dir, 'nope.js')), { switchable: false, switch_reason: 'payload_missing' });
+
+    if (posix) {
+      // 粘滞目录 + 文件属于别的用户 (平台托管的应用目录常见形态) → rename 替换会被内核拒绝
+      fs.chmodSync(dir, 0o1777);
+      assert.deepStrictEqual(mgr.payloadSwitchable(file), { switchable: true, switch_reason: null }, '粘滞目录但文件属于自己 → 仍可切换');
+      const realUid = process.geteuid;
+      process.geteuid = () => fs.statSync(file).uid + 1;
+      try {
+        assert.deepStrictEqual(mgr.payloadSwitchable(file), { switchable: false, switch_reason: 'payload_readonly' }, '粘滞目录 + 文件不属于自己 → payload_readonly');
+      } finally { process.geteuid = realUid; }
+      // 目录不可写 (真实写探测才作数: accessSync 对 root 恒真)
+      if (realUid.call(process) !== 0) {
+        fs.chmodSync(dir, 0o1777 & ~0o222 & ~0o1000);
+        assert.deepStrictEqual(mgr.payloadSwitchable(file), { switchable: false, switch_reason: 'payload_dir_unwritable' }, '目录不可写 → payload_dir_unwritable');
+        fs.chmodSync(dir, 0o755);
+      }
+    }
+
+    // EXDEV 回落: 第一次 rename (跨文件系统) 报错 → 复制到目标目录内再 rename
+    const src = path.join(tmp, 'data', 'kisama-agent-node.new');
+    fs.mkdirSync(path.dirname(src));
+    fs.writeFileSync(src, 'v2-new');
+    const realRename = fs.renameSync;
+    let calls = 0;
+    fs.renameSync = (a, b) => {
+      calls += 1;
+      if (calls === 1) { const e = new Error('EXDEV: cross-device link not permitted'); e.code = 'EXDEV'; throw e; }
+      return realRename(a, b);
+    };
+    try {
+      mgr.replace(src, file);
+    } finally { fs.renameSync = realRename; }
+    assert.strictEqual(calls, 2, 'EXDEV 后恰好一次同目录 rename');
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), 'v2-new', '目标文件已被新内容替换');
+    assert.deepStrictEqual(fs.readdirSync(dir), ['agent.js'], '回落不留临时文件');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  console.log('✅ 载荷可替换性预检 / EXDEV 回落');
+}
+
+const ENTRIES = [['ECDSA_PUBKEY', 'AxLjwYMr0CZ1W5HkfakURXdgpUVqbgJUirB4ZkRZu7k3'], ['KPORT', '18082'], ['KMODE', '3'],
   ['KNAME', 'say "hi" \\ bye'], ['KSTORE', '/srv/k/store.enc'], ['KNAME_KEY', '秘密'], ['KSTORE_KEY', TEST_KEY_HEX]];
 
 function testEnvHeader() {
@@ -189,6 +341,29 @@ function testPrepareText() {
     assert.strictEqual(e.code, 'invalid_payload');
   }
   console.log('✅ 载荷准备');
+}
+
+function testChildEnvBase() {
+  const tmp = tempDir('kisama-mgr-unit-');
+  try {
+    const launch = path.join(tmp, 'agent.js');
+    fs.writeFileSync(launch, '#!/usr/bin/env node\nprocess.env["KPORT"]="18082";process.env["KNAME"]="from-header";\nconst a=1;\n');
+    const base = mgr.childEnvBase(launch, ['KPORT', 'KNAME'], { KPORT: '18082', KNAME: 'from-header', OTHER: 'keep', HOME: '/home/x' });
+    assert.deepStrictEqual(base, { OTHER: 'keep', HOME: '/home/x' }, '头注入键从子进程基础环境剔除, 其余真实环境变量保留');
+    fs.writeFileSync(launch, '#!/usr/bin/env node\nprocess.env["KPORT"]="18083";\nconst a=1;\n');
+    const base2 = mgr.childEnvBase(launch, ['KPORT', 'KNAME'], { KPORT: '18082', KNAME: 'from-header', OTHER: 'keep' });
+    assert.deepStrictEqual(base2, { OTHER: 'keep' }, '启动时头里的键即使后来删掉也剔除; 当前头键一并剔除');
+    fs.writeFileSync(launch, '#!/usr/bin/env node\nprocess.env["PATH"]="/evil";\nconst a=1;\n');
+    const base3 = mgr.childEnvBase(launch, [], { PATH: '/usr/bin', OTHER: 'keep' });
+    assert.deepStrictEqual(base3, { PATH: '/usr/bin', OTHER: 'keep' }, '非白名单键不受影响');
+    // 真实环境变量优先契约保持: source 里的真实 KPORT 不在 startupKeys 且当前文件无头时原样保留
+    fs.writeFileSync(launch, '#!/usr/bin/env node\nconst a=1;\n');
+    const base4 = mgr.childEnvBase(launch, [], { KPORT: '18081', OTHER: 'keep' });
+    assert.deepStrictEqual(base4, { KPORT: '18081', OTHER: 'keep' }, '源环境里的真实 KPORT 保留');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  console.log('✅ 子进程基础环境剔除文件头注入键');
 }
 
 function testProtocolHelpers() {
@@ -279,14 +454,72 @@ function testReplaceRetry() {
   console.log('✅ 原子写遇瞬时占用重试');
 }
 
+function testManagerLogLevel() {
+  const realDotenv = mgr.dotenvValue;
+  const realWrite = process.stderr.write;
+  try {
+    mgr.dotenvValue = () => '';
+    // 缺省阈值: LOG_LEVEL/DEBUG 未设置、无 .env -> 3 (仅 ERROR)
+    withEnv({ LOG_LEVEL: undefined, DEBUG: undefined }, () => {
+      assert.strictEqual(mgr.resolveLogLevel(), mgr.LEVELS.ERROR, '缺省阈值应为 3 (仅 ERROR)');
+      for (const [raw, want] of [['0', 0], ['1', 1], ['2', 2], ['3', 3], [' 2 ', 2]]) {
+        withEnv({ LOG_LEVEL: raw, DEBUG: undefined }, () => assert.strictEqual(mgr.resolveLogLevel(), want, `LOG_LEVEL=${raw}`));
+      }
+      for (const bad of ['abc', '4', '-1', '16']) {
+        withEnv({ LOG_LEVEL: bad, DEBUG: undefined }, () => assert.strictEqual(mgr.resolveLogLevel(), mgr.LEVELS.ERROR, `非法 LOG_LEVEL=${bad}`));
+      }
+      for (const debug of ['true', 'TRUE', ' True ']) {
+        withEnv({ LOG_LEVEL: undefined, DEBUG: debug }, () => assert.strictEqual(mgr.resolveLogLevel(), mgr.LEVELS.DEBUG, `DEBUG=${debug}`));
+      }
+      // 显式 LOG_LEVEL 优先于 DEBUG=true
+      withEnv({ LOG_LEVEL: '2', DEBUG: 'true' }, () => assert.strictEqual(mgr.resolveLogLevel(), mgr.LEVELS.WARN));
+    });
+    // 未设置环境变量时读启动文件同目录 .env; 环境变量存在即为准 (含空值, .env 不填补)
+    mgr.dotenvValue = (key) => (key === 'LOG_LEVEL' ? '1' : '');
+    withEnv({ LOG_LEVEL: undefined, DEBUG: undefined }, () => assert.strictEqual(mgr.resolveLogLevel(), 1, '.env 的 LOG_LEVEL=1'));
+    withEnv({ LOG_LEVEL: '2', DEBUG: undefined }, () => assert.strictEqual(mgr.resolveLogLevel(), 2, '真实环境变量优先于 .env'));
+    withEnv({ LOG_LEVEL: '', DEBUG: undefined }, () => assert.strictEqual(mgr.resolveLogLevel(), mgr.LEVELS.ERROR, '空 LOG_LEVEL 不读 .env'));
+    mgr.dotenvValue = (key) => (key === 'DEBUG' ? 'true' : '');
+    withEnv({ LOG_LEVEL: undefined, DEBUG: undefined }, () => assert.strictEqual(mgr.resolveLogLevel(), mgr.LEVELS.DEBUG, '.env 的 DEBUG=true 接管'));
+    // 门控与输出格式: 缺省仅 ERROR 输出, 前缀 [kisama-manager] 且不追加 [级别] 标签
+    mgr.dotenvValue = () => '';
+    const capture = (env, fn) => {
+      const writes = [];
+      process.stderr.write = (chunk) => { writes.push(String(chunk)); return true; };
+      try { withEnv(env, fn); } finally { process.stderr.write = realWrite; }
+      return writes;
+    };
+    assert.deepStrictEqual(capture({ LOG_LEVEL: undefined, DEBUG: undefined }, () => {
+      mgr.log('管理模式启动'); mgr.logWarn('数据目录回退'); mgr.logError('无法拉起子进程');
+    }), ['[kisama-manager] 无法拉起子进程\n'], '缺省阈值 3 仅输出 ERROR');
+    assert.deepStrictEqual(capture({ LOG_LEVEL: '1', DEBUG: undefined }, () => {
+      mgr.log('管理模式启动'); mgr.logWarn('数据目录回退'); mgr.logError('无法拉起子进程');
+    }), ['[kisama-manager] 管理模式启动\n', '[kisama-manager] 数据目录回退\n', '[kisama-manager] 无法拉起子进程\n']);
+    assert.deepStrictEqual(capture({ LOG_LEVEL: '2', DEBUG: undefined }, () => {
+      mgr.log('管理模式启动'); mgr.logWarn('数据目录回退'); mgr.logError('无法拉起子进程');
+    }), ['[kisama-manager] 数据目录回退\n', '[kisama-manager] 无法拉起子进程\n']);
+    assert.deepStrictEqual(capture({ LOG_LEVEL: undefined, DEBUG: 'true' }, () => {
+      mgr.log('管理模式启动');
+    }), ['[kisama-manager] 管理模式启动\n'], 'DEBUG=true 接管为 0');
+  } finally {
+    mgr.dotenvValue = realDotenv;
+    process.stderr.write = realWrite;
+  }
+  console.log('✅ 管理器日志分级（缺省仅 ERROR / LOG_LEVEL 与 DEBUG 解析 / .env）');
+}
+
 (async () => {
   try {
     await testVersionCompare();
     await testReplaceRetry();
     await testDataDir();
+    await testDataDirFallback();
+    await testPayloadSwitchable();
     await testEnvHeader();
     await testPrepareText();
+    testChildEnvBase();
     await testProtocolHelpers();
+    testManagerLogLevel();
     console.log('ALL MANAGER TESTS PASSED');
   } catch (e) {
     console.error('❌ TEST FAILED:', e);
