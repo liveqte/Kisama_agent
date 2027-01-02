@@ -96,6 +96,20 @@ async function testVersionCompare() {
   console.log('✅ 版本比较与协议常量');
 }
 
+function testSwitchFailReason() {
+  // 切换窗口内失败的 .last.reason: 拉起即败带 OS 错误原文 / 未就绪写超时秒数 / 信号致死写信号名 / 普通退出写退出码。
+  // 此前拉起失败与就绪超时共用一句"未能在 N 秒内稳定运行", 与事实不符
+  const reason = (code, detail) => mgr.switchFailReason(code, detail);
+  assert.strictEqual(reason(null, '无法拉起: spawn /x/agent ENOENT'), '新版本无法拉起: spawn /x/agent ENOENT');
+  assert.strictEqual(reason(null, '未能在 120 秒内就绪'), '新版本未能在 120 秒内就绪');
+  assert.strictEqual(reason(null, '被信号终止 (signal SIGKILL)'), '新版本被信号终止 (signal SIGKILL)');
+  assert.strictEqual(reason(3, ''), '新版本启动后退出 (code=3)');
+  for (const [code, detail] of [[null, '无法拉起: x'], [null, '未能在 120 秒内就绪'], [128, ''], [3, '']]) {
+    assert.ok(!reason(code, detail).includes('稳定运行'), reason(code, detail));
+  }
+  console.log('✅ 切换失败原因文案');
+}
+
 function testDataDir() {
   const tmp = tempDir('kisama-mgr-unit-');
   try {
@@ -511,6 +525,7 @@ function testManagerLogLevel() {
 (async () => {
   try {
     await testVersionCompare();
+    testSwitchFailReason();
     await testReplaceRetry();
     await testDataDir();
     await testDataDirFallback();

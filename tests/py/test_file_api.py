@@ -173,7 +173,11 @@ class FileAPIContractTest(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         copied = self.root / "dest/link.txt"
         self.assertTrue(copied.is_symlink())
-        self.assertEqual(copied.readlink(), outside)
+        # 两侧都用 readlink() 取值再比较: Windows 上 Path.readlink() 对某些目标返回带 \\?\ 前缀的
+        # 路径 (Python 3.12 实测), 与原始 Path 对象直接比较会误报; 同一 API 取值则各平台自洽
+        self.assertEqual(copied.readlink(), (self.root / "src/link.txt").readlink())
+        # 目标经解析后确为容器外的 outside.txt (复制过程未跟随、未改指向)
+        self.assertTrue(copied.resolve(strict=True).samefile(outside))
         self.assertEqual((self.root / "dest/a.txt").read_text(encoding="utf-8"), "A")
 
     def test_all_failed_and_empty_batches(self):

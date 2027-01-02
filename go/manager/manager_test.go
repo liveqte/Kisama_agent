@@ -746,7 +746,9 @@ func TestSupervisorLoopSurvivesPanic(t *testing.T) {
 	}, 10*time.Second) {
 		t.Error("异常兜底回滚后载荷应还原为经过验证的版本")
 	}
-	if fileExists(f.switchMark) {
+	// 标记清除在 rollback 里排在 note (写 .last) 与载荷还原之后: 上面的 .last 断言一命中就查,
+	// 会落在两步之间而误报 (GitHub Linux runner 四跑三败)。与载荷还原同样等它落定
+	if !waitUntil(func() bool { return !fileExists(f.switchMark) }, 10*time.Second) {
 		t.Error("回滚后应清除切换标记")
 	}
 	time.Sleep(1500 * time.Millisecond) // 每轮都 panic: 循环仍在退避重试, 而不是带着 panic 退出

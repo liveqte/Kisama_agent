@@ -35,8 +35,10 @@ def _spawn(rows=24, cols=80):
     return backend
 
 
-def _read_until(backend, marker, timeout=15.0):
-    """读取终端输出直到包含 marker（或超时），避免阻塞读卡死整个测试"""
+def _read_until(backend, marker, timeout=15.0, need=None):
+    """读取终端输出直到包含 marker（或超时），避免阻塞读卡死整个测试。
+    need: 额外必须出现的片段 —— ConPTY 会先回显输入行（含 marker），该回显本身可能先于换行到达，
+    断言 CRLF 时若只看 marker 会在换行尚未输出时提前返回（Windows runner 实证竞态）。"""
     q = queue.Queue()
     stop = threading.Event()
 
@@ -68,7 +70,7 @@ def _read_until(backend, marker, timeout=15.0):
             except queue.Empty:
                 continue
             collected += chunk
-            if marker in collected:
+            if marker in collected and (need is None or need in collected):
                 return bytes(collected)
         raise AssertionError(f"等待 {marker!r} 超时, 已收集: {bytes(collected)!r}")
     finally:
@@ -79,7 +81,7 @@ def _assert_echo(backend, command, marker):
     try:
         time.sleep(0.8)  # 等待 shell 完成启动
         backend.write(command + b"\r\nexit\r\n")
-        out = _read_until(backend, marker)
+        out = _read_until(backend, marker, need=b"\r\n")
         assert marker in out
         assert b"\r\n" in out  # 真实终端换行行为（与 Unix PTY 对齐）
     finally:

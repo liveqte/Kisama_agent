@@ -1,0 +1,7 @@
+# GitHub Actions e2e 工作流 (.github/workflows/agent-e2e.yml) 的作业级 Python 依赖。
+# 与 py/requirements.txt 一并安装: 控制端 tools/control.py / generate_keys.py 所需的
+# ecdsa / cryptography / noiseprotocol / pycryptodome 都在那份清单里, 各端统一装, 不另维护一份。
+pytest>=8
+# 以下两项只被测试代码用到 (agent 运行不需要), 干净 checkout 上缺了会 collection error (首跑实证):
+httpx     # starlette.testclient.TestClient 的运行依赖 (tests/py/test_file_api / test_mcp / test_upload_atomic_replay 等)
+loguru    # tests/py/test_ws*.py 终端 WS 原型用例 (POSIX-only, 仅 Linux 作业收集)

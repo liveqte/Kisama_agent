@@ -25,7 +25,7 @@ const assert = require('assert');
 
 const m = require(path.join(__dirname, '..', '..', 'js', 'agent.js'));
 const {
-  QuicKeys, QuicReader, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint,
+  QuicKeys, QuicReader, QuicConnection, quicInitialKeys, quicNextKeys, quicWriteVarint, quicReadVarint,
   quicDecodePacketNumber, quicEncodeTransportParameters, quicDecodeTransportParameters,
   quicEncodeAck, quicRangesFromAck, hkdfExpandLabel, CapnpBuilder, capnpMessages, capnpWords,
   capnpReturnResult, capnpConnectRequest, capnpConnectResponse, buildQuicRequest, verifyEdgeQuicCertificate,
@@ -93,6 +93,37 @@ function testInitialKeys() {
   const derived = hkdfExpandLabel('sha256', Buffer.alloc(32), 'quic key', Buffer.alloc(0), 16);
   assert.strictEqual(derived.length, 16);
   console.log('✅ quicInitialKeys 对称性 + QuicKeys 结构 + hkdfExpandLabel');
+}
+
+
+function testRetryRekeysAndKeepsPacketNumber() {
+  // RFC 9001 5.2: Retry 后 Initial 密钥必须以 Retry 的 SCID (= 新 DCID) 重新派生;
+  // RFC 9000 17.2.5.3: 收到 Retry 后任何包号空间不得归零。
+  // 旧实现两者都错 (不重派生 + pnSend[INITIAL]=0): 边缘用 Retry SCID 派生密钥解不开
+  // 重发的 Initial, 长期静默丢弃 → 握手超时; 远程干净网络 2027-01-02 抓包取证。
+  const logger = { debug() {} };
+  const QUIC_EPOCH_INITIAL = 0;   // 模块内部常量, 值固定为 0 (与 agent.js 一致)
+  const conn = new QuicConnection({ host: '127.0.0.1', port: 7844, logger });
+  conn.keys[QUIC_EPOCH_INITIAL] = quicInitialKeys(conn.peerCid, true);
+  conn.cryptoSend[QUIC_EPOCH_INITIAL].append(conn.tls.buildClientHello(), false);
+  conn.cryptoSend[QUIC_EPOCH_INITIAL].take(4096);
+  conn.pnSend[QUIC_EPOCH_INITIAL] = 1;
+  const oldCid = conn.peerCid;
+  const newScid = Buffer.alloc(20, 1);
+
+  conn._handleRetry({ token: Buffer.from('retry-token'), scid: newScid });
+
+  assert.strictEqual(conn.peerToken.toString(), 'retry-token', '应保存 Retry token');
+  assert.strictEqual(conn.peerCid.toString('hex'), newScid.toString('hex'), '新 DCID 应为 Retry 的 SCID');
+  assert.strictEqual(conn.pnSend[QUIC_EPOCH_INITIAL], 1, 'Retry 后包号不得归零 (RFC 9000 17.2.5.3)');
+  const rekeyed = quicInitialKeys(newScid, true);
+  const stale = quicInitialKeys(oldCid, true);
+  assert.strictEqual(conn.keys[QUIC_EPOCH_INITIAL].send.key.toString('hex'), rekeyed.send.key.toString('hex'),
+    'Initial 密钥应用新 DCID 重新派生');
+  assert.notStrictEqual(conn.keys[QUIC_EPOCH_INITIAL].send.key.toString('hex'), stale.send.key.toString('hex'),
+    '不得沿用旧 DCID 派生的密钥');
+  assert.ok(conn.cryptoSend[QUIC_EPOCH_INITIAL].pending.length, '未确认的 ClientHello 应重新进入待发队列 (同一 CH)');
+  console.log('✅ Retry 重派生 Initial 密钥 + 包号不归零');
 }
 
 function testSealOpen() {
@@ -632,9 +663,26 @@ function testCapnpReturnResult() {
   console.log('✅ capnpReturnResult 实机抓包回归 (bootstrap 跳过 + 注册成功 + location)');
 }
 
+
+async function testHandshakeTimeout() {
+  // UDP 7844 被封 / 边缘无应答时: connect() 必须按 handshakeTimeout 拒绝 (对齐 py connect(timeout=20)
+  // 与 java connect(20000)), 否则 idleTimeout (缺省 300s) 逐边缘拖 40 分钟, QUIC→h2 回退永远等不到。
+  const conn = new QuicConnection({ host: '127.0.0.1', port: 7844, logger, handshakeTimeout: 120 });
+  conn._transmit = function () {};   // 不向真实网络发任何包
+  const started = Date.now();
+  await assert.rejects(() => conn.connect(), /handshake timeout/, '握手上限到应拒绝并带 handshake timeout');
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 3000, '应很快按 handshakeTimeout 拒绝 (实测 ' + elapsed + 'ms)');
+  // 定时器必须已清理, 否则测试进程被悬挂 timer 拖住
+  assert.strictEqual(conn.handshakeTimer, null, '超时拒绝后应清理 handshakeTimer');
+  console.log('✅ QUIC 握手超时: handshakeTimeout 到点 reject handshake timeout + 定时器清理');
+}
+
 async function main() {
   testVarint();
   testInitialKeys();
+  testRetryRekeysAndKeepsPacketNumber();
+  await testHandshakeTimeout();
   testSealOpen();
   testProtection();
   testPacketNumber();

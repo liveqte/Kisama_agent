@@ -617,6 +617,24 @@ def _mgr_poll(child):
     return child.returncode
 
 
+def _mgr_switch_fail_reason(code, detail):
+    """切换窗口内失败时写进 .last.reason 的文案 (go switchFailReason / js switchFailReason / java 同构)。
+    控制端 (面板 / 技能) 只能读到协议文件, 管理器 stderr 在容器平台上通常拿不到, 所以原因必须自带诊断信息:
+    拉起即败带 OS 错误原文 ("无法拉起: [Errno 8] Exec format error"), 未就绪写超时秒数, 被信号杀死写信号号
+    (类 Unix 上 waitstatus_to_exitcode 对信号致死返回负的信号号), 普通退出写退出码。
+    此前三种结局共用一句"未能在 N 秒内稳定运行", 与事实不符 (2026-12-31 arm64 节点实测: 安装到回滚不到 1 秒)"""
+    if detail:
+        return f"新版本{detail}"
+    if code is not None and code < 0:
+        signum = -code
+        try:
+            name = f" {signal.Signals(signum).name}"
+        except ValueError:
+            name = ""
+        return f"新版本被信号终止 (signal {signum}{name})"
+    return f"新版本启动后退出 (code={code})"
+
+
 def _manager_main(user_args):
     """管理器主循环; 返回进程退出码"""
     self_path = os.path.abspath(__file__)
@@ -677,7 +695,7 @@ def _manager_main(user_args):
                 env["USERPROFILE"] = _MGR_CHILD_HOME
         return env
 
-    state = {"fails": 0, "stopping": False, "switch_ok": False}
+    state = {"fails": 0, "stopping": False, "switch_ok": False, "fail_detail": ""}
     child = None
 
     def on_signal(signum, _frame):
@@ -741,11 +759,13 @@ def _manager_main(user_args):
         """拉起并看护一次; 返回 (outcome, 退出码), outcome ∈ exit / not_ready / rollback / stop / protocol_fail"""
         nonlocal child
         state["switch_ok"] = False
+        state["fail_detail"] = ""
         _mgr_remove(ready)
         try:
             child = subprocess.Popen(cmd, env=build_child_env())   # stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
         except OSError as exc:
             _mgr_log(f"无法拉起子进程: {exc}", _MGR_LOG_ERROR)
+            state["fail_detail"] = f"无法拉起: {exc}"   # 原因留给切换窗口写进 .last.reason (控制端读不到管理器 stderr)
             return "not_ready", None
         try:
             _mgr_write_json(pidfile, {"manager_pid": os.getpid(), "manager_start": my_start,
@@ -783,6 +803,7 @@ def _manager_main(user_args):
                     ready_at = now
                 elif now - started > _MGR_READY_TIMEOUT:
                     _mgr_log(f"子进程 {int(now - started)}s 内未就绪, 终止后重试", _MGR_LOG_ERROR)
+                    state["fail_detail"] = f"未能在 {_MGR_READY_TIMEOUT}s 内就绪"
                     kill_child()
                     return "not_ready", None
             else:
@@ -824,7 +845,7 @@ def _manager_main(user_args):
         if outcome == "protocol_fail":
             return True                     # 协议登记失败: run_child 已回收子进程, 管理器以退出码 2 结束
         if gated and not state["switch_ok"]:
-            rollback(f"新版本未能在 {_MGR_READY_TIMEOUT}s 内稳定运行" if code is None else f"新版本启动后退出 (code={code})")
+            rollback(_mgr_switch_fail_reason(code, state["fail_detail"]))
             state["fails"] = 0
             pause(1)
             return False
@@ -1883,7 +1904,7 @@ class Config:
     DOH_SERVERS = os.getenv("KISAMA_DOH_SERVERS", "").strip()
 
     # 代理版本信息
-    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.4-python")
+    AGENT_VERSION = os.getenv("AGENT_VERSION", "0.7.5-python")
     
     # ================= 启动校验 =================
     
@@ -3886,25 +3907,17 @@ class AuthEncryptMiddleware(BaseHTTPMiddleware):
                     status_code=status.HTTP_403_FORBIDDEN,
                     content={"error": "Decryption rejected for unauthenticated requests"}
                 )
-                    
-        has_returned_body = False
-        
-        async def wrapped_receive():
-            nonlocal has_returned_body
-            if decrypted_body_bytes is not None:
-                if not has_returned_body:
-                    has_returned_body = True
-                    return {"type": "http.request", "body": decrypted_body_bytes, "more_body": False}
-                else:
-                    return {"type": "http.request", "body": b"", "more_body": False}
-            else:
-                # 🔐 body 已在签名校验阶段预读，这里原样回放，下游路由仍能拿到完整请求体
-                if not has_returned_body:
-                    has_returned_body = True
-                    return {"type": "http.request", "body": raw_request_body, "more_body": False}
-                return {"type": "http.request", "body": b"", "more_body": False}
 
-        request._receive = wrapped_receive
+        # 🔐 请求体已在签名校验阶段 `await request.body()` 预读, starlette 的 _CachedRequest 自带
+        # 请求体缓存, 下游路由经其 wrapped_receive 拿到的就是这份缓存; AES 解密路径在上方直接改写
+        # request._body 即可让下游读到解密后的字节。
+        # ⚠️ 这里不得重写 request._receive (2027-01-01 E2E 首跑 DLENC 场景实证, starlette 1.11):
+        # 此前把 _receive 换成"回放一次 body、其后恒回空 http.request"的包装, 而 FileResponse 的
+        # 流式分支发完文件后会 await receive() 等断连 —— _CachedRequest.wrapped_receive 在已消费
+        # 分支里 await self.receive() 落到该包装, 拿到 http.request 即抛 Unexpected message,
+        # 文件体一帧未发即被取消, h11 报 "Too little data for declared Content-Length"。
+        # 六变体最小复现结论: 凡重写 _receive (恒回 http.request / 委托原始 receive) 必败,
+        # 不重写 (_CachedRequest 缓存 + 改 _body) 则下载与解密路径均正常。
 
         # === 阶段 2: 处理业务逻辑 ===
         try:
@@ -9382,7 +9395,9 @@ class QuicConnection:
     def _handle_retry(self, parsed):
         self.peer_token = bytes(parsed["token"])
         self.peer_cid = bytes(parsed["scid"])
-        self.pn_send[QUIC_EPOCH_INITIAL] = 0
+        # RFC 9001 §5.2: Retry 后 Initial 密钥必须用服务端选的 CID (Retry 的 SCID = 新 DCID) 重新派生
+        self.keys[QUIC_EPOCH_INITIAL] = quic_initial_keys(self.peer_cid, True)
+        # RFC 9000 §17.2.5.3: 收到 Retry 后包号不得归零 (服务端可据此中止连接)
         self.in_flight[QUIC_EPOCH_INITIAL] = []
         self.crypto_send[QUIC_EPOCH_INITIAL].loss()
         self.initial_sent = 0
@@ -11937,6 +11952,8 @@ class ArgoTunnelInfo(BaseModel):
     last_error_at: Optional[str] = Field(default=None, description="最近失败时间 (ISO8601 UTC)", examples=["2026-11-09T14:20:00Z"])
     consecutive_failures: Optional[int] = Field(default=None, description="连续失败轮数", examples=[0])
     last_registered_at: Optional[str] = Field(default=None, description="最近成功注册时间 (ISO8601 UTC)", examples=["2026-11-09T14:10:36Z"])
+    # 边缘传输: 隧道对象上恒有值 (h2|quic, QUIC 连续失败自动回退 h2), 与 POST 响应同声明保持 additive
+    transport: Optional[str] = Field(default=None, description="边缘传输: h2|quic", examples=["h2"])
     # 0.6.8 动态绑定 shz.al 上报 (docs/API.MD 十): 未绑定 null, 绑定后恒可见; 管理密钥不下发
     shz_name: Optional[str] = Field(default=None, description="绑定上报名 (缺省派生 KNAME-端口, 接口可显式指定)", examples=["myname-8000"])
     shz_url: Optional[str] = Field(default=None, description="绑定上报地址 (shz.al 发布页完整 URL)", examples=["https://shz.al/~myname-8000"])
@@ -13285,7 +13302,9 @@ class TaskStore:
         """损坏文件隔离改名, 避免反复加载失败; 失败也不抛出"""
         try:
             if self.path and os.path.isfile(self.path):
-                bad = f"{self.path}.bad-{time.time_ns()}"
+                # 隔离名带随机后缀: 纳秒时间戳已极难碰撞, 但 os.replace 为覆盖语义, 一旦同纳秒即静默
+                # 丢掉一份损坏证据 (js 端用毫秒时间戳已在 Linux 实测到); 五端统一加随机后缀
+                bad = f"{self.path}.bad-{time.time_ns()}-{secrets.token_hex(4)}"
                 os.replace(self.path, bad)
                 Logger.error(f"[TaskStore] ❌ {reason}, 原文件已隔离: {bad}")
             else:
@@ -14627,9 +14646,13 @@ async def _mcp_internal_request(method, path, query=None, body=None):
         hdrs.append((b"content-type", b"application/json"))
         hdrs.append((b"content-length", str(len(raw_body)).encode("ascii")))
     qs = urlencode({k: v for k, v in (query or {}).items() if v is not None})
+    # spec_version 2.4 (ASGI 规范: 应用发完响应后保证不再 receive()) —— 与本函数的真实行为一致。
+    # 此前照抄 uvicorn 声明 2.3, starlette 1.11 的 FileResponse 据此走流式分支, 发完文件后再
+    # await receive() 等断连, 拿到恒回的 http.request 即抛 "Unexpected message received" (外层
+    # 包成 unhandled errors in a TaskGroup), MCP 文件下载工具全挂 (2027-01-01 E2E 首跑实证)。
     scope = {
         "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
         "http_version": "1.1",
         "method": method.upper(),
         "scheme": "http",
@@ -14643,17 +14666,19 @@ async def _mcp_internal_request(method, path, query=None, body=None):
         "kisama_internal_mcp": True,
     }
     sent = False
+    status_code = 500
+    resp_headers = []
+    chunks = []
 
     async def receive():
         nonlocal sent
         if not sent:
             sent = True
             return {"type": "http.request", "body": raw_body, "more_body": False}
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    status_code = 500
-    resp_headers = []
-    chunks = []
+        # 进程内没有真实连接: 请求体耗尽后不应再回 http.request (ASGI 规范; 亦会触发 starlette
+        # 的 Unexpected message)。按规范语义回 http.disconnect。正常路径下这一支不会被走到 ——
+        # spec_version 2.4 已声明应用发完响应后不再 receive; 仅作旧版 starlette / 其他下游的兜底。
+        return {"type": "http.disconnect"}
 
     async def send(message):
         nonlocal status_code, resp_headers

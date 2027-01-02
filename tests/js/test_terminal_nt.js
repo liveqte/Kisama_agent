@@ -71,7 +71,9 @@ function spawnPipeBackend(shell) {
 }
 
 // 收集输出直到包含 marker (或超时), 避免阻塞读卡死整个测试
-function collectUntil(backend, marker, timeoutMs = 15000) {
+// need: 额外必须出现的片段 —— ConPTY 会先回显输入行 (含 marker), 该回显本身可能先于换行到达,
+// 断言 CRLF 时若只看 marker 会在换行尚未输出时提前返回 (Windows runner 实证竞态)
+function collectUntil(backend, marker, timeoutMs = 15000, need = null) {
     return new Promise((resolve, reject) => {
         let collected = '';
         let done = false;
@@ -81,12 +83,13 @@ function collectUntil(backend, marker, timeoutMs = 15000) {
             clearTimeout(timer);
             if (err) reject(err); else resolve(val);
         };
+        const ready = () => collected.includes(marker) && (need === null || collected.includes(need));
         const timer = setTimeout(() => {
             finish(new Error(`等待 ${marker} 超时, 已收集: ${JSON.stringify(collected.slice(-500))}`));
         }, timeoutMs);
         backend.onData((data) => {
             collected += data;
-            if (collected.includes(marker)) finish(null, collected);
+            if (ready()) finish(null, collected);
         });
     });
 }
@@ -109,7 +112,7 @@ test('Windows 终端可交互: 命令回显 + CRLF 换行 (对齐 py test_conpty
     try {
         await sleep(800); // 等待 shell 完成启动
         backend.write('echo JSOK\r\nexit\r\n');
-        const out = await collectUntil(backend, 'JSOK');
+        const out = await collectUntil(backend, 'JSOK', 15000, '\r\n');
         assert.ok(out.includes('JSOK'), `输出应包含 JSOK, 实际: ${JSON.stringify(out.slice(-300))}`);
         assert.ok(out.includes('\r\n'), `输出应为真实终端 CRLF 换行, 实际: ${JSON.stringify(out.slice(-300))}`);
     } finally {

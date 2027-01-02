@@ -499,6 +499,10 @@ func Stage(req UpgradeRequest, currentVersion string) (map[string]any, error) {
 	if !hmac.Equal([]byte(actual), []byte(expected)) {
 		return nil, reject(422, "sha256_mismatch", "sha256 不符 (实际 %s)", actual)
 	}
+	// 架构预检: 可执行文件与当前进程架构不符时 exec 必然失败, 在写 .new / .switch 之前拒绝 (payload_arch.go)
+	if why := payloadArchMismatch(raw, runtime.GOOS, runtime.GOARCH); why != "" {
+		return nil, reject(422, "invalid_payload", "%s", why)
+	}
 	f := protocolAt(Dir())
 	tmp := fmt.Sprintf("%s.%d.tmp", f.newF, os.Getpid())
 	if err := os.WriteFile(tmp, raw, payloadPerm); err != nil {
@@ -657,6 +661,7 @@ type supervisor struct {
 	f            protocolFiles
 	args, env    []string
 	myStart      string
+	failDetail   string // 本轮拉起失败的具体原因 (拉起即败 / 未就绪超时), 只在切换窗口内写进 .last.reason
 	fails        int
 	switchOK     bool
 	stop         chan struct{}
@@ -762,13 +767,31 @@ func (m *supervisor) rollback(reason string) {
 	logError("⏪ 切换到 %s 失败 (%s), 已回滚到 %s", to, reason, from)
 }
 
+// switchFailReason 把切换窗口内的失败翻译成 .last.reason。控制端 (面板 / 技能) 只能读到协议文件,
+// 管理器 stderr 在容器平台上通常拿不到, 所以原因必须自带诊断信息: 拉起即败带 OS 错误原文
+// ("无法拉起: fork/exec …: exec format error"), 未就绪写超时秒数, 被信号杀死写信号号, 普通退出写退出码。
+// 此前三种结局共用一句"未能在 120 秒内稳定运行", 与事实不符 (exited() 对信号致死返回负的信号号)。
+func switchFailReason(code int, detail string) string {
+	switch {
+	case detail != "":
+		return "新版本" + detail
+	case code < 0:
+		return fmt.Sprintf("新版本被信号终止 (signal %d: %s)", -code, syscall.Signal(-code))
+	default:
+		return fmt.Sprintf("新版本启动后退出 (code=%d)", code)
+	}
+}
+
 // runChild 拉起并看护一次; 返回 outcome ∈ exit / not_ready / rollback / stop 及退出码。
 func (m *supervisor) runChild(gated bool) (string, int) {
 	m.switchOK = false
+	m.failDetail = ""
 	_ = os.Remove(m.f.ready)
 	child, err := spawnChild(m.args, m.env)
 	if err != nil {
 		logError("无法拉起子进程: %v%s", err, execHint(err))
+		// 原因留给切换窗口写进 .last.reason: 控制端只能读到协议文件, 管理器 stderr 在容器平台上拿不到
+		m.failDetail = fmt.Sprintf("无法拉起: %v%s", err, execHint(err))
 		return "not_ready", -1
 	}
 	m.child = child
@@ -796,6 +819,7 @@ func (m *supervisor) runChild(gated bool) (string, int) {
 				readyAt = now
 			} else if now.Sub(started) > readyTimeout {
 				logError("子进程 %d 秒内未就绪, 终止后重试", int(now.Sub(started).Seconds()))
+				m.failDetail = fmt.Sprintf("未能在 %d 秒内就绪", int(readyTimeout.Seconds()))
 				m.killChild()
 				return "not_ready", -1
 			}
@@ -858,11 +882,7 @@ func (m *supervisor) iterate() (stop bool) {
 		return true
 	}
 	if gated && !m.switchOK {
-		reason := fmt.Sprintf("新版本启动后退出 (code=%d)", code)
-		if code < 0 {
-			reason = fmt.Sprintf("新版本未能在 %d 秒内稳定运行", int(readyTimeout.Seconds()))
-		}
-		m.rollback(reason)
+		m.rollback(switchFailReason(code, m.failDetail))
 		m.fails = 0
 		m.pause(time.Second)
 		return false

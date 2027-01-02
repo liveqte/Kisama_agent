@@ -114,6 +114,21 @@ class TestVersionCompare(unittest.TestCase):
             self.assertIsNone(agent._MGR_VERSION_RE.match(bad), bad)
         self.assertIsNotNone(agent._MGR_VERSION_RE.match("0.7.3-python"))
 
+    def test_switch_fail_reason(self):
+        """切换窗口内失败的 .last.reason: 拉起即败带 OS 错误原文 / 未就绪写超时秒数 / 信号致死写信号号 / 普通退出写退出码。
+        此前三种结局共用一句"未能在 N 秒内稳定运行", 与事实不符 (2026-12-31 arm64 节点实测: 安装到回滚不到 1 秒)"""
+        reason = agent._mgr_switch_fail_reason
+        self.assertEqual(reason(None, "无法拉起: [Errno 8] Exec format error: '/root/.tmp/kisama-agent-python'"),
+                         "新版本无法拉起: [Errno 8] Exec format error: '/root/.tmp/kisama-agent-python'")
+        self.assertEqual(reason(None, "未能在 120 秒内就绪"), "新版本未能在 120 秒内就绪")
+        self.assertEqual(reason(3, ""), "新版本启动后退出 (code=3)")
+        if os.name != "nt":
+            # 类 Unix: os.waitstatus_to_exitcode 对信号致死返回负的信号号, 不得再记成就绪超时
+            self.assertEqual(reason(-9, ""), "新版本被信号终止 (signal 9 SIGKILL)")
+            self.assertEqual(reason(-11, ""), "新版本被信号终止 (signal 11 SIGSEGV)")
+        for code, detail in ((None, "无法拉起: x"), (None, "未能在 120 秒内就绪"), (-9, ""), (3, "")):
+            self.assertNotIn("稳定运行", reason(code, detail), (code, detail))
+
 
 class TestDataDir(unittest.TestCase):
     def setUp(self):

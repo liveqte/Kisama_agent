@@ -1820,7 +1820,7 @@ MCP 扁平字段生命周期测试见十四末节：`tests/py/test_mcp.py`、`te
 | tunnels[].tunnel_domain | string | 临时隧道公网域名（含 `https://` 前缀，守护重注册后为最新域名） |
 | tunnels[].port | number | 隧道转发的本地端口 |
 | tunnels[].created_at | string | 创建时间（ISO8601 UTC，如 `2026-08-18T10:00:00Z`） |
-| tunnels[].transport | string | 边缘传输 `h2` / `quic`（0.6.2 additive）。**按端不对称**：GET 响应仅 js 返回（py 被 FastAPI 响应模型过滤、java/java11 GET 不含该键）；缺失 = 未知，不猜 |
+| tunnels[].transport | string | 边缘传输 `h2` / `quic`（0.6.2 additive；**0.7.5 起四端统一**，此前的按端不对称已消除）。js / java / java11 自 0.7.1 起返回；py 的 `list_tunnels()` 一直输出该键，但 GET 响应模型此前未声明而被 FastAPI 过滤，0.7.5 补齐。QUIC 连续建连失败自动回退 h2 后由 `quic` 变为 `h2`。go 不实现 `/api/argo` |
 | tunnels[].status | string | 隧道状态三态（0.6.4 additive，四端统一）：`alive`=存活 / `reconnecting`=中断自动重连中 / `failed`=重注册亦失败（守护循环仍低频巡检，非终态） |
 | tunnels[].last_error | string \| null | 最近一次失败原因（截断 ≤300 字符，仅连接类异常文本，不含密钥）；无失败为 `null`。java/java11 的 null 值省略字段（Gson 默认不序列化 null） |
 | tunnels[].last_error_at | string \| null | 最近一次失败时间（ISO8601 UTC）；无失败为 `null`（java/java11 省略） |
@@ -1912,7 +1912,7 @@ MCP 扁平字段生命周期测试见十四末节：`tests/py/test_mcp.py`、`te
 | tunnel_domain | string | 创建成功时返回临时隧道域名；失败时无此字段 |
 | port | number | 本次请求的转发端口 |
 | created_at | string | 创建时间（ISO8601 UTC）；失败时无此字段 |
-| transport | string | 边缘传输 `h2` / `quic`（0.6.2 additive）。**按端不对称**：仅 js / java 返回（py 被 FastAPI 响应模型过滤、java11 无此字段）；缺失 = 未知，不猜 |
+| transport | string | 边缘传输 `h2` / `quic`（0.6.2 additive；**0.7.5 起四端统一**）。js（0.6.2 起）、py / java（0.6.4 起）、java11（0.7.1 起）均返回；go 不实现 `/api/argo` |
 | tunnel_status | string | 隧道状态（0.6.4 additive，四端统一）：新创建恒为 `alive`。字段名为 `tunnel_status` 以避免与信封 `status` 撞名 |
 | last_error | string \| null | 最近一次失败原因（新建成功恒为 `null`；java/java11 省略） |
 | last_error_at | string \| null | 最近一次失败时间（新建成功恒为 `null`；java/java11 省略） |
@@ -2736,7 +2736,7 @@ MCP handler 只做 JSON-RPC 解析、鉴权后工具白名单校验与调用，*
 | `version` | 当前运行版本（即 `baseinfo` 的 agent 版本） |
 | `pid` | agent 进程自身的 pid（与 `.ready` 记录的一致）；alone 模式为 `null`。供控制端确认"进程确实换过了"——重启 / 切换的下线窗口可能不足一秒，靠轮询连通性未必观测得到 |
 | `pending` | 切换窗口内为 `.switch` 的内容 `{"from","to","at"}`；否则 `null` |
-| `last` | 最近一次切换的结果 `.last`；从未切换过为 `null`。`result`：`ok` 切换成功 / `rolled_back` 新版本未通过健康门控、已回滚 / `failed` 新版本未能落位；后两者带 `reason` |
+| `last` | 最近一次切换的结果 `.last`；从未切换过为 `null`。`result`：`ok` 切换成功 / `rolled_back` 新版本未通过健康门控、已回滚 / `failed` 新版本未能落位；后两者带 `reason`。`reason` 自带诊断信息（0.7.5 起五端统一，管理器需为该版本及以上）：`新版本无法拉起: <OS 错误原文>`（如 `fork/exec …/agent: exec format error`）/ `新版本未能在 120 秒内就绪` / `新版本被信号终止 (signal N …)`（go/py/js；java/java11 看不到信号，按退出码记）/ `新版本启动后退出 (code=N)` / `管理器异常: …`。此前版本的管理器把拉起即败与未就绪一并写成"未能在 120 秒内稳定运行"，真实原因只在管理器 stderr |
 | `data_dir` / `staging` | `<DATA>` 绝对路径 / 端点 34 path 模式的上传落点（`<DATA>/kisama-agent-<端>.new`）；alone 模式为 `null` |
 | `switchable` / `switch_reason` | 载荷可替换性预检结论（可选字段，additive，0.7.4 起 **js 与 py**；缺省视为可切换）：`switchable=false` 时端点 34 必然 409，`switch_reason` 取 `payload_readonly`（粘滞目录下启动文件不属于当前用户）/ `payload_dir_unwritable`（启动目录不可写）/ `payload_dir_missing` / `payload_missing`。控制端据此直接改走端点 35 `restart`，不必先试一次注定失败的升级。Prisma Compute 一类平台托管的应用目录即 `payload_readonly` |
 | `message` | 仅 alone 模式：说明不支持在线升级 / 重启 |
@@ -2784,7 +2784,7 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 | `path` 非绝对路径 / 不在 `<DATA>` 内 / 不是普通文件 | 422 | `invalid_path` |
 | `url` 非 http/https | 422 | `invalid_url` |
 | 实际 SHA-256 与 `sha256` 不符 | 422 | `sha256_mismatch` |
-| 升级包不是 UTF-8 文本（仅 py/js） | 422 | `invalid_payload` |
+| 升级包不是可用载荷：非 UTF-8 文本（py/js）；**go 可执行文件架构与当前进程不符**（识别出 ELF `e_machine` / PE Machine / Mach-O `cputype` 且与 `runtime.GOARCH` 不一致，0.7.5 起；识别不出格式的字节放行，交给健康门控） | 422 | `invalid_payload` |
 | 超过大小上限（py/js 64 MiB；go/java/java11 256 MiB） | 413 | `too_large` |
 | 下载失败（非 200 / 跳转超限 / 跳到非 http(s) / 连接或超时失败） | 502 | `download_failed` |
 | 写 `.new` / `.switch` 失败、读取上传文件失败 | 500 | `stage_failed` |
@@ -2823,6 +2823,7 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 | 就绪点 | uvicorn 监听建立后 | `app.listen` 回调首行 | `service.Start()` 返回后 | `Spark.awaitInitialization()` 之后（端口被占时 Spark 默认以退出码 100 结束进程，管理器按未就绪重试） |
 | `.env` 基准 | 启动文件目录（不变） | 启动文件目录（不变） | `KISAMA_HOME` | `KISAMA_HOME` |
 | `env` 字段 | 文件头注入 | 文件头注入 | 忽略 | 忽略 |
+| 升级包内容预检 | 非 UTF-8 文本 → 422 `invalid_payload` | 非 UTF-8 文本 → 422 `invalid_payload` | 可执行文件架构与当前进程不符 → 422 `invalid_payload`（0.7.5，端点 34） | 无 |
 | null 字段 | 输出 `null` | 输出 `null` | 输出 `null` | Gson 省略 null 字段 |
 | 子进程启动命令 | `python <文件> --alone` | `node <文件> --alone`（不带 `--inspect*`） | `<DATA>/kisama-agent-go/agent[.exe] --alone` | `<java.home>/bin/java <父进程 JVM 参数> -jar <载荷> --alone`（需以 `java -jar` 启动；无法确定 jar 时退出码 2） |
 | 数据目录回退链（0.7.4 起） | **有**（同 js 候选链与子进程 HOME 回退，py 0.7.4 续批） | **有**：缺省目录不可用时沿 `$HOME/.tmp` → `$XDG_RUNTIME_DIR/.tmp` → 系统临时目录 → 启动目录以真实写探测回退，并把子进程 `HOME` 指到回退目录的父目录（15.1） | 无 | 无 |
@@ -2833,6 +2834,7 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 ### 15.10 已知限制
 
 - **热升级不安装依赖**：py / js 新版本若引入新的第三方包，需事先在宿主装好；缺依赖导致启动失败由回滚兜底，但不会自动升级成功。
+- **go 发布产物按架构分文件，控制端必须按节点架构选用**：`go/agent` 是 linux/amd64，arm64 Linux 为 `go/agent-linux-arm64`，Windows 为 `go/agent-windows-amd64.exe` / `go/agent-windows-arm64.exe`（节点架构取 `baseinfo.arch`）。把 x86-64 产物装到 arm64 节点（Apple Silicon / Graviton / ARM 开发板与容器的常见情形）时 exec 必然失败：0.7.3 / 0.7.4 的代理要交棒、落位、拉起失败、回滚一整圈，`.last.reason` 还误记为"未能在 120 秒内稳定运行"；0.7.5 起在写 `.new` / `.switch` 之前即 422 `invalid_payload`，进程不退出。
 - **path 模式与 FILE_ROOT**：path 模式上传走端点 6。`py` / `js` / `java` / `java11` 与 PHP 副本自 2026-12-23 起不再以 `FILE_ROOT` 限制文件访问，<DATA> 位于 `FILE_ROOT` 之外时可用 `../` 或绝对路径访问（PHP 以前导 `/` 拼接 `FILE_ROOT` 为准）；`go` 端文件接口仍以 `FILE_ROOT` 为边界，`<DATA>` 不在 `FILE_ROOT` 之内时需改用 url 模式。
 - **js 需在有 `node_modules` 的目录运行**（既有行为）：管理器不改变启动文件位置，热升级同理。打包器部署平台上依赖由打包器按 `js/package.json` 装入，原生件（`.node` / rust 库 / optional 平台包）会被丢弃——js 自 0.7.4 起按需自举到 `<DATA>/pty-deps`（3.6.4）。
 - **平台托管的应用目录上在线升级不可用**（js，0.7.4 起）：载荷目录带粘滞位且文件不属于运行用户时（Prisma Compute 等），切换无法替换启动文件。端点 34 在进入切换窗口之前即以 `409 payload_readonly` 拒绝并提示改用端点 35 `restart`；要更新版本需经平台重新部署。
@@ -2846,8 +2848,8 @@ alone 模式的响应：`{"status":"ok","mode":"alone","version":"…","pid":nul
 
 ### 15.11 测试覆盖与文档
 
-- 跨端 e2e（同一驱动跑五端，另加 py / js 混淆体）：`tests/manager/e2e_manager.py`——alone 模式 409、数据目录口径（`KSTORE` 仅在 `.env` 根目录 / 旧语义 `store.enc` 路径 / `KSTORE=off`）、冷启动就绪、重启、强杀自愈、坏版本回滚、好版本切换、url 模式（302 跳转 + `env` 覆盖 + 文件头注入）、入参校验矩阵、管理器被杀后的孤儿清理、单实例、收尾无残留。
-- 单元测试：`tests/py/test_manager.py`、`tests/js/test_manager.js`（版本比较、数据目录与 TaskStore 对账、文件头与控制端格式互认、载荷准备、路径边界、门禁与错误体、原子写重试）；`go/manager/manager_test.go`（数据目录、版本比较、状态与暂存校验、url 模式，以及以测试二进制自扮子进程的完整状态机：冷启停、重启、崩溃退避、未就绪超时、切换成功、回滚、冷启动待处理切换、安装失败记录、遗留清理、单实例、看护循环异常兜底、原子写重试）。
+- 跨端 e2e（同一驱动跑五端，另加 py / js 混淆体）：`tests/manager/e2e_manager.py`——alone 模式 409、数据目录口径（`KSTORE` 仅在 `.env` 根目录 / 旧语义 `store.enc` 路径 / `KSTORE=off`）、冷启动就绪、重启、强杀自愈、坏版本回滚（含回滚原因断言）、好版本切换、url 模式（302 跳转 + `env` 覆盖 + 文件头注入）、入参校验矩阵、管理器被杀后的孤儿清理、单实例、收尾无残留；go 端另有"架构不符的可执行文件 → 422 `invalid_payload` 且进程不重启"与"拉不起来的载荷 → 回滚原因写真实拉起错误"两景（0.7.5）。
+- 单元测试：`tests/py/test_manager.py`、`tests/js/test_manager.js`（版本比较、数据目录与 TaskStore 对账、文件头与控制端格式互认、载荷准备、路径边界、门禁与错误体、原子写重试、切换失败原因文案）；`go/manager/manager_test.go`（数据目录、版本比较、状态与暂存校验、url 模式，以及以测试二进制自扮子进程的完整状态机：冷启停、重启、崩溃退避、未就绪超时、切换成功、回滚、冷启动待处理切换、安装失败记录、遗留清理、单实例、看护循环异常兜底、原子写重试）、`go/manager/payload_arch_test.go`（ELF / PE / Mach-O 架构预检、`Stage` 对架构不符载荷的 422、切换失败原因文案、拉不起来的载荷的回滚原因）。
 - 服务脚本：`go/kisama_service.sh` / `go/kisama_service.ps1` 已识别数据目录内的载荷副本进程（stop / status / remove）。
 - 验证范围（如实记录）：五端 e2e 与 py / js 单测在 Windows 实机完成；**Linux 实机**上 go 管理器单测全套 20 项通过（Alpine 3.20 / 6.18 内核），**py e2e 51/51、java11 e2e 48/48（OpenJDK 11.0.15，java11 jar 首次在目标 JDK 上运行）**（Ubuntu 20.04 / 6.8 内核 / 非 root 用户），**java e2e 48/48 两轮（OpenJDK 21.0.12.1 与 Temurin 17.0.21.1）、js e2e 51/51（Node 22.23.3）**（Debian 13 / 6.18 内核 / KVM），**js e2e 51/51（Node 26.13.0）**（Debian 13 容器 / 非 root 用户）；go 另做 linux（amd64 / arm64）与 darwin（arm64）交叉编译与 `go vet`。至此五端的类 Unix 运行时全部有 e2e 覆盖。
 - 仍待 Linux 实机验证（遗留，见 `UPDATE.MD` 0.7.3 条目）：`kisama_service.sh` 的 systemd / OpenRC / oneshot 回归；管理器自身作为容器 PID 1 的僵尸回收；各端管理器 RSS；Ctrl+C 行为。

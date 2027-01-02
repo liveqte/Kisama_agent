@@ -1,0 +1,212 @@
+name: Agent E2E 功能测试
+
+# 发布前功能测试: 测试工具与被测 agent 同机运行于 GitHub 托管 runner, 本机不参与 (说明见 tests/online/README.md)。
+# 矩阵 = 端 (py/js/go/java/java11) × 形态 (ubuntu 宿主 / windows 宿主 / docker 容器内非 root Linux), 15 个作业并行,
+# 每个作业只调 tests/online/matrix_job.py: deps → unit → e2e → probe → func。
+# 隧道全量场景 (tools/verify_all.py --kmode-full) 只在实现了 KMODE 的四端 (py/js/java/java11) 且 tunnel_scope
+# 允许的形态上追加; 其失败为 advisory (::warning::, 作业仍绿), 稳定后给 matrix_job.py 加 --tunnel-blocking 改阻断。
+# 构建链门禁: 本工作流在 main 上成功完成 (workflow_run conclusion=success) 才会触发 Obfuscate Agent →
+# Build and Commit Multi-Language Agents → release 分支; 失败时构建链不启动 (见 .github/workflows/obfuscate-agent.yml)。
+
+on:
+  push:
+    branches:
+      - main
+      - 'ci-boot/**'    # 临时试跑分支: 只含本批文件的提交推到 ci-boot/<名> 即可触发, 不动 main (用完删分支)
+    paths:
+      - py/agent.py
+      - py/requirements.txt
+      - js/agent.js
+      - js/package.json
+      - go/**
+      - java/**
+      - java11/**
+      - tests/**
+      - tools/control.py
+      - tools/verify_all.py
+      - tools/generate_keys.py
+      - tools/kisama_crypto.py
+      - tools/js_build_extras.js
+      - kisama-skill.zip
+      - .github/workflows/agent-e2e.yml
+      - .github/workflows/obfuscate-agent.yml
+      - .github/workflows/multi-build.yml
+      - .github/workflows/docker-publish.yml
+  workflow_dispatch:
+    inputs:
+      ends:
+        description: "端, 逗号分隔 (py,js,go,java,java11); 留空 = 全部"
+        default: ""
+      tunnel_scope:
+        description: "隧道全量场景范围: host 仅宿主作业 / all 含容器作业 / off 不跑"
+        type: choice
+        options: [host, all, off]
+        default: host
+      tunnel_blocking:
+        description: "隧道场景失败是否阻断作业 (缺省 advisory, 仅 ::warning::)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # push 事件没有 inputs, 按缺省 host 处理
+  E2E_TUNNEL_SCOPE: ${{ inputs.tunnel_scope || 'host' }}
+
+jobs:
+  # ── plan: 按 inputs.ends 过滤矩阵并以 JSON 输出。作业级 if 在矩阵展开前求值、不能引用 matrix 上下文,
+  #    "手动只跑指定端"的过滤只能前置到这里 (留空 = 全部 15 个) ──
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Build matrix
+        id: plan
+        env:
+          ENDS: ${{ inputs.ends }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          apt = "python3 python3-venv openssl procps"
+          entries = [
+              # ubuntu 宿主: Linux + 干净网络, 含本机跑不了的 POSIX-only 用例
+              {"os": "ubuntu-latest", "runtime": "host", "end": "py"},
+              {"os": "ubuntu-latest", "runtime": "host", "end": "js"},
+              {"os": "ubuntu-latest", "runtime": "host", "end": "go"},
+              {"os": "ubuntu-latest", "runtime": "host", "end": "java"},
+              {"os": "ubuntu-latest", "runtime": "host", "end": "java11"},
+              # windows 宿主: ConPTY / PowerShell / taskkill 路径
+              {"os": "windows-latest", "runtime": "host", "end": "py"},
+              {"os": "windows-latest", "runtime": "host", "end": "js"},
+              {"os": "windows-latest", "runtime": "host", "end": "go"},
+              {"os": "windows-latest", "runtime": "host", "end": "java"},
+              {"os": "windows-latest", "runtime": "host", "end": "java11"},
+              # docker 容器内非 root Linux: 无 systemd / 无 sudo / marks 无特权标记
+              {"os": "ubuntu-latest", "runtime": "container", "end": "py", "base": "python:3.12-bookworm", "apt": "openssl procps"},
+              {"os": "ubuntu-latest", "runtime": "container", "end": "js", "base": "node:20-bookworm", "apt": apt},
+              {"os": "ubuntu-latest", "runtime": "container", "end": "go", "base": "golang:1.26-bookworm", "apt": apt},
+              {"os": "ubuntu-latest", "runtime": "container", "end": "java", "base": "maven:3.9-eclipse-temurin-17", "apt": apt},
+              {"os": "ubuntu-latest", "runtime": "container", "end": "java11", "base": "maven:3.9-eclipse-temurin-11", "apt": apt},
+          ]
+          wanted = [e.strip() for e in os.environ.get("ENDS", "").split(",") if e.strip()]
+          if wanted:
+              entries = [e for e in entries if e["end"] in wanted]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("matrix=" + json.dumps({"include": entries}) + "\n")
+          print(f"{len(entries)} jobs: " + ", ".join(f"{e['end']}@{e['runtime']}" for e in entries))
+          EOF
+
+  e2e:
+    needs: plan
+    name: ${{ matrix.end }} @ ${{ matrix.os }} (${{ matrix.runtime }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      # ── 宿主作业的工具链 (容器作业的工具链在 harness 镜像里) ──
+      - name: Set up Python
+        if: matrix.runtime == 'host'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Set up Node
+        if: matrix.runtime == 'host' && matrix.end == 'js'
+        uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+      - name: Set up Go
+        if: matrix.runtime == 'host' && matrix.end == 'go'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Set up JDK
+        if: matrix.runtime == 'host' && (matrix.end == 'java' || matrix.end == 'java11')
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ matrix.end == 'java11' && '11' || '17' }}
+          distribution: temurin
+
+      # ── 容器作业: 构建 harness 镜像 (不推送; gha 缓存按需求文件层复用) ──
+      - name: Set up Docker Buildx
+        if: matrix.runtime == 'container'
+        uses: docker/setup-buildx-action@v4
+      - name: Build harness image
+        if: matrix.runtime == 'container'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: tests/online/container/Dockerfile
+          load: true
+          push: false
+          tags: kisama-e2e-${{ matrix.end }}:local
+          build-args: |
+            BASE=${{ matrix.base }}
+            APT=${{ matrix.apt }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ── 执行: 宿主作业直接跑; 容器作业以宿主 uid (非 root) 跑, TMPDIR 落在挂载的 workspace 里以便留日志 ──
+      - name: Run e2e stages (host)
+        if: matrix.runtime == 'host'
+        run: python tests/online/matrix_job.py all --end ${{ matrix.end }} --tunnel-scope "$E2E_TUNNEL_SCOPE" ${{ inputs.tunnel_blocking == true && '--tunnel-blocking' || '' }}
+      - name: Run e2e stages (container, non-root)
+        if: matrix.runtime == 'container'
+        run: |
+          mkdir -p tests/online/results/tmp
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp/home -e TMPDIR=/ws/tests/online/results/tmp -e KISAMA_E2E_RUNTIME=container \
+            -v "$PWD:/ws" -w /ws \
+            kisama-e2e-${{ matrix.end }}:local \
+            python tests/online/matrix_job.py all --end ${{ matrix.end }} --tunnel-scope "$E2E_TUNNEL_SCOPE" ${{ inputs.tunnel_blocking == true && '--tunnel-blocking' || '' }}
+
+      # ── 失败时把 verify_all 运行目录 (系统临时目录) 收进 workspace, 随结果一起上传;
+      #    运行目录里该轮现场生成的 keys/ (控制端测试私钥) 一律剔除, 密钥不进产物 ──
+      - name: Collect verify_all run directory
+        if: failure() || cancelled()
+        run: |
+          PY="$(command -v python || command -v python3)"
+          "$PY" - <<'EOF'
+          import glob, json, os, shutil
+          for f in glob.glob("tests/online/results/*.json"):
+              with open(f, encoding="utf-8") as fh:
+                  data = json.load(fh)
+              rr = (data.get("state") or {}).get("run_root")
+              if rr and os.path.isdir(rr) and not rr.startswith(os.getcwd()):
+                  shutil.copytree(rr, os.path.join("tests/online/results", "run_root-" + data["end"]), dirs_exist_ok=True)
+          EOF
+          # 结果目录可能尚未生成就失败 (如执行器启动即崩): find 对不存在目录报错, 用 || true 兜底
+          find tests/online/results -type d -name keys -prune -exec rm -rf {} + || true
+      - name: Upload results and logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v6
+        with:
+          name: e2e-${{ matrix.end }}-${{ runner.os }}-${{ matrix.runtime }}    # 含 OS: 同端两种宿主的产物不能同名
+          path: tests/online/results/
+          retention-days: 7
+      - name: Job summary
+        if: always()
+        run: |
+          for f in tests/online/results/summary-*.md; do
+            [ -f "$f" ] || continue
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          done
+          true

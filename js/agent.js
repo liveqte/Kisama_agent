@@ -393,7 +393,7 @@ const __kisamaMgr = {
       }
       return env;
     };
-    const state = { fails: 0, stopping: false, switchOk: false };
+    const state = { fails: 0, stopping: false, switchOk: false, failDetail: '' };
     let child = null;
     const onStop = () => { state.stopping = true; };
     for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
@@ -443,8 +443,10 @@ const __kisamaMgr = {
     };
 
     const runChild = async (gated) => {
-      // 拉起并看护一次; 返回 [outcome, 退出码], outcome ∈ exit / not_ready / rollback / stop
+      // 拉起并看护一次; 返回 [outcome, 退出码], outcome ∈ exit / not_ready / rollback / stop;
+      // 拉起即败 / 未就绪 / 被信号杀死的具体原因记在 state.failDetail, 只在切换窗口内写进 .last.reason
       state.switchOk = false;
+      state.failDetail = '';
       this.remove(F.ready);
       let spawnError = null;
       try {
@@ -452,6 +454,7 @@ const __kisamaMgr = {
         child.on('error', (e) => { spawnError = e; });   // 不挂监听的话 spawn 失败会以未处理 error 事件击穿管理器
       } catch (e) {
         this.logError(`无法拉起子进程: ${e.message}`);
+        state.failDetail = `无法拉起: ${e.message}`;
         return ['not_ready', null];
       }
       this.writeJson(F.pid, { manager_pid: process.pid, agent_pid: child.pid });
@@ -460,10 +463,12 @@ const __kisamaMgr = {
       while (!state.stopping) {
         if (spawnError) {
           this.logError(`无法拉起子进程: ${spawnError.message}`);
+          state.failDetail = `无法拉起: ${spawnError.message}`;
           return ['not_ready', null];
         }
         if (child.exitCode !== null || child.signalCode !== null) {
           const code = child.exitCode === null ? 128 : child.exitCode;
+          if (child.signalCode) state.failDetail = `被信号终止 (signal ${child.signalCode})`;   // 退出码 128 不带信号名, 信号致死只能从 signalCode 得知
           if (!readyAt) {
             this.logError(`子进程启动失败 (未就绪即退出, code=${code})`);
             return ['not_ready', code];
@@ -477,6 +482,7 @@ const __kisamaMgr = {
             readyAt = now;
           } else if (now - started > this.READY_TIMEOUT * 1000) {
             this.logError(`子进程 ${Math.floor((now - started) / 1000)}s 内未就绪, 终止后重试`);
+            state.failDetail = `未能在 ${this.READY_TIMEOUT} 秒内就绪`;
             await this.stopChild(child);
             return ['not_ready', null];
           }
@@ -520,9 +526,7 @@ const __kisamaMgr = {
           const [outcome, code] = await runChild(gated);
           if (outcome === 'stop') break;
           if (gated && !state.switchOk) {
-            rollback(code === null
-              ? `新版本未能在 ${this.READY_TIMEOUT}s 内稳定运行`
-              : `新版本启动后退出 (code=${code})`);
+            rollback(this.switchFailReason(code, state.failDetail));
             state.fails = 0;
             await pause(1);
             continue;
@@ -602,6 +606,12 @@ const __kisamaMgr = {
       }
     }
     return 0;
+  },
+  switchFailReason(code, detail) {
+    // 切换窗口内失败时写进 .last.reason 的文案 (go / py / java 的同名实现): 拉起即败带 OS 错误原文、未就绪写
+    // 超时秒数、被信号杀死写信号名、普通退出写退出码。控制端只能读到协议文件, 管理器 stderr 在容器平台上
+    // 通常拿不到 —— 此前拉起失败与就绪超时共用一句"未能在 N 秒内稳定运行", 与事实不符
+    return detail ? `新版本${detail}` : `新版本启动后退出 (code=${code})`;
   },
 
   extractEnvHeader(text) {
@@ -2821,7 +2831,7 @@ class Config {
   static DNS_MODE = (process.env.KISAMA_DNS || 'off').trim().toLowerCase();
   static DOH_SERVERS = (process.env.KISAMA_DOH_SERVERS || '').trim();
   static DOH_SERVERS_DEFAULT = ['https://223.5.5.5/resolve', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/resolve'];
-  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.4-js';
+  static AGENT_VERSION = process.env.AGENT_VERSION || '0.7.5-js';
   static SESSION_KEY = crypto.randomBytes(32).toString('base64');
   // static SESSION_KEY =""
   static NOISE_KEYS_INTERNAL = NoiseKeyGenerator.generatePair();
@@ -6149,7 +6159,9 @@ class TaskStore {
     try {
       const state = TaskStore.state;
       if (state.path && fs.existsSync(state.path)) {
-        const bad = `${state.path}.bad-${Date.now()}`;
+        // 隔离名带随机后缀: 只用毫秒时间戳时, 同一毫秒内的两次隔离会互相覆盖 (Linux 实测,
+        // 单测 testQuarantine 期望 2 个文件实得 1), 丢掉一份损坏证据
+        const bad = `${state.path}.bad-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
         fs.renameSync(state.path, bad);
         Logger.error(`[TaskStore] ❌ ${reason}, 原文件已隔离: ${bad}`);
       } else {
@@ -9256,6 +9268,9 @@ class QuicConnection {
         this.alpn = options.alpn || QUIC_ALPN;
         this.maxPacket = options.maxPacket || QUIC_MAX_PACKET;
         this.idleTimeout = options.idleTimeout === undefined ? 30000 : options.idleTimeout;
+        // 握手死线 (对齐 py connect(timeout=20) / java connect(20000)): UDP 被封时边缘永不应答,
+        // 只靠 idleTimeout (缺省 300s) 会让逐边缘建连拖到 40 分钟, h2 回退永远等不到
+        this.handshakeTimeout = options.handshakeTimeout === undefined ? 20000 : options.handshakeTimeout;
         this.keepAlive = options.keepAlive === undefined ? 1000 : options.keepAlive;
         this.maxInflight = options.maxInflight || 256;
         this.localMaxData = options.localMaxData || 1 << 22;
@@ -9340,6 +9355,7 @@ class QuicConnection {
         this.pingPending = false;
         this.initialSent = 0;
         this.interval = null;
+        this.handshakeTimer = null;
         this.peerToken = Buffer.alloc(0);
         this.remoteParameters = null;
         this.stats = { rx: 0, tx: 0, rxBytes: 0, txBytes: 0, dropped: 0, retransmits: 0 };
@@ -9361,6 +9377,11 @@ class QuicConnection {
     connect() {
         return new Promise((resolve, reject) => {
             this.settle = { resolve: resolve, reject: reject };
+            this.handshakeTimer = setTimeout(() => {
+                if (!this.handshakeComplete && !this.closed) {
+                    this._fail('handshake timeout');
+                }
+            }, this.handshakeTimeout);
             this.socket = dgram.createSocket('udp4');
             this.socket.on('message', (message) => {
                 try {
@@ -9962,7 +9983,9 @@ this.stats.tx += 1;
         this.log.debug('rx retry token=' + parsed.token.length + 'B scid=' + parsed.scid.toString('hex'));
         this.peerToken = Buffer.from(parsed.token);
         this.peerCid = Buffer.from(parsed.scid);
-        this.pnSend[QUIC_EPOCH_INITIAL] = 0;
+        // RFC 9001 §5.2: Retry 后 Initial 密钥必须用服务端选的 CID (Retry 的 SCID = 新 DCID) 重新派生
+        this.keys[QUIC_EPOCH_INITIAL] = quicInitialKeys(this.peerCid, true);
+        // RFC 9000 §17.2.5.3: 收到 Retry 后包号不得归零 (服务端可据此中止连接)
         this.inFlight[QUIC_EPOCH_INITIAL] = [];
         this.cryptoSend[QUIC_EPOCH_INITIAL].loss();
         this.initialSent = 0;
@@ -10436,6 +10459,10 @@ this.stats.tx += 1;
                     this.log.warning('server Finished verify_data mismatch');
                 }
                 this.log.debug('quic handshake complete alpn=' + (this.tls.negotiatedAlpn || '?'));
+                if (this.handshakeTimer) {
+                    clearTimeout(this.handshakeTimer);
+                    this.handshakeTimer = null;
+                }
                 if (this.settle !== null) {
                     const settle = this.settle;
                     this.settle = null;
@@ -10473,6 +10500,10 @@ this.stats.tx += 1;
         if (this.interval !== null) {
             clearInterval(this.interval);
             this.interval = null;
+        }
+        if (this.handshakeTimer) {
+            clearTimeout(this.handshakeTimer);
+            this.handshakeTimer = null;
         }
         if (this.socket !== null) {
             try {

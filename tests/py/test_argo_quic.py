@@ -506,9 +506,40 @@ def test_cert_verify():
         shutil.rmtree(dir_path, ignore_errors=True)
 
 
+def test_retry_rekeys_and_keeps_packet_number():
+    # RFC 9001 §5.2: Retry 后 Initial 密钥必须以 Retry 的 SCID (= 新 DCID) 重新派生;
+    # RFC 9000 §17.2.5.3: 收到 Retry 后任何包号空间不得归零。
+    # 旧实现两者都错 (不重派生 + pn_send[INITIAL]=0): 边缘用 Retry SCID 派生密钥解不开
+    # 重发的 Initial, 长期静默丢弃 → 握手超时; 远程干净网络 2027-01-02 抓包取证。
+    class _Logger:
+        def debug(self, *args):
+            pass
+
+    conn = agent.QuicConnection("127.0.0.1", 7844, _Logger())
+    conn.keys[agent.QUIC_EPOCH_INITIAL] = agent.quic_initial_keys(conn.peer_cid, True)
+    conn.crypto_send[agent.QUIC_EPOCH_INITIAL].append(conn.tls.build_client_hello(), False)
+    conn.crypto_send[agent.QUIC_EPOCH_INITIAL].take(4096)
+    conn.pn_send[agent.QUIC_EPOCH_INITIAL] = 1
+    old_cid = conn.peer_cid
+    new_scid = b"" * 20
+
+    conn._handle_retry({"token": b"retry-token", "scid": new_scid})
+
+    assert conn.peer_token == b"retry-token", "应保存 Retry token"
+    assert conn.peer_cid == new_scid, "新 DCID 应为 Retry 的 SCID"
+    assert conn.pn_send[agent.QUIC_EPOCH_INITIAL] == 1, "Retry 后包号不得归零 (RFC 9000 §17.2.5.3)"
+    rekeyed = agent.quic_initial_keys(new_scid, True)
+    stale = agent.quic_initial_keys(old_cid, True)
+    assert conn.keys[agent.QUIC_EPOCH_INITIAL]["send"].key == rekeyed["send"].key, "Initial 密钥应用新 DCID 重新派生"
+    assert conn.keys[agent.QUIC_EPOCH_INITIAL]["send"].key != stale["send"].key, "不得沿用旧 DCID 派生的密钥"
+    assert conn.crypto_send[agent.QUIC_EPOCH_INITIAL].pending, "未确认的 ClientHello 应重新进入待发队列 (同一 CH)"
+    print("✅ Retry 重派生 Initial 密钥 + 包号不归零")
+
+
 def main():
     test_varint()
     test_initial_keys()
+    test_retry_rekeys_and_keeps_packet_number()
     test_seal_open()
     test_protection()
     test_packet_number()

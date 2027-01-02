@@ -16,6 +16,12 @@ const TOOL = path.join(__dirname, '..', '..', 'tools', 'obfuscator.js');
 const SRC = path.join(__dirname, '..', '..', 'js', 'agent.js');
 const X = require(path.join(__dirname, '..', '..', 'tools', 'js_build_extras.js'));
 
+// tools/obfuscator.js 不入库 (本地 npm 发布清洗工具): 干净 checkout (如 GitHub Actions e2e 矩阵) 上跳过
+if (!fs.existsSync(TOOL)) {
+  console.log('⏭ SKIP: tools/obfuscator.js 未入库, 跳过 (npm 发布清洗工具, 仅本机构建时存在)');
+  process.exit(0);
+}
+
 // 加载清洗工具的源码 (去掉入口调用), 在隔离上下文里求值并取出内部函数。file 缺省为仓库里的当前版本
 function loadTools(file = TOOL) {
   const code = fs.readFileSync(file, 'utf8').replace(/\nmain\(\);\s*$/, '\n');

@@ -24,7 +24,9 @@ import hashlib
 import http.client
 import json
 import os
+import platform
 import re
+import struct
 import shlex
 import shutil
 import signal
@@ -155,6 +157,15 @@ def port_serves(port, timeout=2):
         return status == 200
     except OSError:
         return False
+
+
+def foreign_arch_elf():
+    """与宿主架构不同的最小 ELF 头 (只用于触发 go 端升级预检的"架构不符"拒绝, 不是可执行文件)"""
+    machine = 183 if platform.machine().lower() in ("x86_64", "amd64") else 62   # 宿主 x86-64 → arm64 头, 其余 → x86-64 头
+    raw = bytearray(64)
+    raw[0:7] = b"\x7fELF\x02\x01\x01"                                            # 魔数 + ELFCLASS64 + 小端 + EV_CURRENT
+    struct.pack_into("<H", raw, 18, machine)                                         # e_machine
+    return bytes(raw)
 
 
 def inject_header(end, content):
@@ -532,9 +543,34 @@ def run_managed(ctx):
     result = ctx.next_last(prev)
     pid4 = ctx.ready_pid(not_in=(pid1, pid2, pid3))
     ck.ok("S4 坏版本启动即退 → 自动回滚", result == "rolled_back", f"last={ctx.read('.last')}")
+    ck.ok("S4 回滚原因记录新版本退出 (启动后退出 + 退出码)",
+          "退出" in str((ctx.read(".last") or {}).get("reason")), f"last={ctx.read('.last')}")
     ck.ok("S4 回滚后原版本重新就绪", pid4, f"子进程 pid={pid4}")
     ck.ok("S4 回滚后载荷字节与升级前一致", digest(payload) == before)
     ck.ok("S4 切换标记已清除", not ctx.exists(".switch"))
+
+    if args.end == "go":
+        # S4b 拉不起来的载荷 (纯文本: 类 Unix exec 报 exec format error, Windows 报不是有效的 Win32 程序)。
+        # 回滚原因必须写真实的拉起错误 —— 此前拉起即败 / 未就绪 / 信号致死共用"未能在 120 秒内稳定运行",
+        # 而拉起失败从安装到回滚不到 1 秒 (2026-12-31 moorhost arm64 节点: 控制端喂了 amd64 产物)
+        staged_text = ctx.base + ".in-text"
+        with open(staged_text, "wb") as f:
+            f.write(b"this is not an executable\n")
+        before = digest(payload)
+        prev = ctx.read(".last")
+        status, body = http_json(port, "POST", "/api/upgrade", {
+            "version": f"{HIGH}.0.4", "path": staged_text, "sha256": digest(staged_text)})
+        ck.ok("S4b POST /api/upgrade (path, 拉不起来的载荷): 受理为 switching",
+              status == 200 and isinstance(body, dict) and body.get("result") == "switching", f"{status} {body}")
+        result = ctx.next_last(prev)
+        pid4b = ctx.ready_pid(not_in=(pid1, pid2, pid3, pid4))
+        reason4b = str((ctx.read(".last") or {}).get("reason"))
+        ck.ok("S4b 拉不起来的版本 → 自动回滚, 原版本重新就绪", result == "rolled_back" and bool(pid4b),
+              f"result={result} 子进程 pid={pid4b}")
+        ck.ok("S4b 回滚原因如实记录拉起错误, 不再写成 120 秒稳定运行超时",
+              "无法拉起" in reason4b and "稳定运行" not in reason4b, f"reason={reason4b!r}")
+        ck.ok("S4b 回滚后载荷字节与升级前一致", digest(payload) == before)
+        ck.ok("S4b 切换标记已清除", not ctx.exists(".switch"))
 
     # S5 path 模式 → 好版本 (py/js 取自已带文件头的启动文件: 不得二次注入)
     staged_good = ctx.base + ".in-good"
@@ -612,6 +648,22 @@ def run_managed(ctx):
         status, body = http_json(port, "POST", "/api/upgrade", raw=raw)
         ck.ok(f"S7 请求体是{label} → 422 invalid_request",
               status == 422 and isinstance(body, dict) and body.get("code") == "invalid_request", f"{status} {body}")
+    if args.end == "go":
+        # S7 架构不符的可执行文件 (如 x86-64 产物装到 arm64 节点): 写 .new / .switch 之前即拒绝, 进程不退出、不进切换窗口
+        staged_foreign = ctx.base + ".in-foreign"
+        with open(staged_foreign, "wb") as f:
+            f.write(foreign_arch_elf())
+        pid_before = (ctx.read(".ready") or {}).get("pid")
+        status, body = http_json(port, "POST", "/api/upgrade", {
+            "version": f"{HIGH}.0.7", "path": staged_foreign, "sha256": digest(staged_foreign)})
+        ck.ok("S7 架构与节点不符的可执行文件 → 422 invalid_payload (原因写明架构不符)",
+              status == 422 and isinstance(body, dict) and body.get("code") == "invalid_payload"
+              and "架构" in str(body.get("message")), f"{status} {body}")
+        time.sleep(2.5)                                  # 越过 1.5s 的延迟退出窗口: 被拒的请求不得导致进程退出
+        status, body = http_json(port, "GET", "/api/upgrade")
+        ck.ok("S7 架构预检拒绝后进程未重启, 无切换标记与暂存文件",
+              isinstance(body, dict) and body.get("pid") == pid_before and body.get("pending") is None
+              and not ctx.exists(".switch") and not ctx.exists(".new"), f"{status} {body}")
     status, body = http_json(port, "POST", "/api/upgrade", {
         "version": f"{HIGH}.0.6", "path": staged_good, "sha256": "0" * 64})
     ck.ok("S7 sha256 不符 → 422 sha256_mismatch",

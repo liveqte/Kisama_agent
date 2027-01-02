@@ -1,15 +1,11 @@
 name: Obfuscate Agent
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - py/agent.py
-      - js/agent.js
-      - js/package.json
-      - tools/js_build_extras.js
-
+  # 构建链前置门禁: 只有 Agent E2E 功能测试 (push / 手动) 在 main 上成功完成后才触发混淆与后续构建
+  workflow_run:
+    workflows: ["Agent E2E 功能测试"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch: {}
 
 permissions:
@@ -17,16 +13,18 @@ permissions:
 
 jobs:
   obfuscate:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           persist-credentials: true
-          ref: ${{ github.head_ref || github.ref_name }}
+          # 构建必须与通过功能验证的同一提交对齐 (workflow_run 时取上游 head_sha)
+          ref: ${{ github.event.workflow_run.head_sha || github.ref_name }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 

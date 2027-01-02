@@ -9,19 +9,23 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: '1.23'
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
           cache: true
 
-      # 引入高度稳定的 Zig 编译器环境
+      # 引入 Zig 编译器环境 (官方 tarball + sha256 固定, 不再用 node20 action)
       - name: Set up Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: '0.13.0'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
 
       - name: Install build dependencies
         run: |
@@ -158,7 +162,7 @@ jobs:
           echo "SKIP: libkisama-*.so shared libraries and win/arm64 stay uncompressed"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: musl-go-builds
           path: go/dist/*

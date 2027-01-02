@@ -276,7 +276,7 @@ public class kisama {
     // 其余 (无 opt-in 头/超阈值) 保持原始字节流——旧客户端零适配, 大文件不付 Base64+33% 与
     // 整读内存的代价。0 = 关闭加密 (恒明文)。
     private static final long DOWNLOAD_ENCRYPT_MAX = Long.parseLong(DOTENV.getOrDefault("DOWNLOAD_ENCRYPT_MAX", "4194304"));
-    private static final String AGENT_VERSION = "0.7.4-java";
+    private static final String AGENT_VERSION = "0.7.5-java";
     // 内置加密 DNS (DoH, docs/API.MD 3.5): off=系统解析 (默认, 零行为变化);
     // on=全部出站域名解析走 DoH JSON API 防污染。KISAMA_DOH_SERVERS 逗号分隔自定义链,
     // 缺省 阿里 223.5.5.5 → Cloudflare 1.1.1.1 → Google 8.8.8.8
@@ -4750,7 +4750,9 @@ public class kisama {
     private void quarantineTaskStore(String reason) {
         try {
             if (this.taskStorePath != null && Files.isRegularFile(Paths.get(this.taskStorePath))) {
-                String bad = this.taskStorePath + ".bad-" + System.currentTimeMillis();
+                // 隔离名带随机后缀: 只用毫秒时间戳时, 同一毫秒内的两次隔离会互相覆盖 (js 端 Linux 实测), 丢掉一份损坏证据
+                String bad = this.taskStorePath + ".bad-" + System.currentTimeMillis() + "-"
+                        + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 8);
                 Files.move(Paths.get(this.taskStorePath), Paths.get(bad), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 logError("[TaskStore] ❌ " + reason + ", 原文件已隔离: " + bad);
                 return;
@@ -5878,6 +5880,8 @@ public class kisama {
             volatile Process child;
             volatile boolean stopping;
             boolean switchOK;
+            /** 本轮拉起失败的具体原因 (拉起即败 / 未就绪超时), 只在切换窗口内写进 .last.reason */
+            String failDetail;
             int fails;
 
             Supervisor(Path launch, Path data) {
@@ -5921,8 +5925,7 @@ public class kisama {
                                 break;
                             }
                             if (gated && !switchOK) {
-                                rollback(code < 0 ? "新版本未能在 " + READY_TIMEOUT_MS / 1000 + " 秒内稳定运行"
-                                        : "新版本启动后退出 (code=" + code + ")");
+                                rollback(switchFailReason(code, failDetail));
                                 fails = 0;
                                 pause(1000);
                                 continue;
@@ -5963,6 +5966,7 @@ public class kisama {
             /** 拉起并看护一次; 返回 {outcome, 退出码}, outcome ∈ exit / not_ready / rollback / stop */
             private Object[] runChild(boolean gated) {
                 switchOK = false;
+                failDetail = null;
                 remove(fReady);
                 Process p;
                 try {
@@ -5971,6 +5975,7 @@ public class kisama {
                     p = pb.inheritIO().start(); // stdio 全继承: 日志照旧, KMODE=1 的 stdin 照旧
                 } catch (IOException e) {
                     logError("无法拉起子进程: " + e);
+                    failDetail = "无法拉起: " + e; // 原因留给切换窗口写进 .last.reason (控制端读不到管理器 stderr)
                     return new Object[]{"not_ready", -1};
                 }
                 child = p;
@@ -5997,6 +6002,7 @@ public class kisama {
                             readyAt = now;
                         } else if (now - started > READY_TIMEOUT_MS * 1_000_000L) {
                             logError("子进程 " + (now - started) / 1_000_000_000L + " 秒内未就绪, 终止后重试");
+                            failDetail = "未能在 " + READY_TIMEOUT_MS / 1000 + " 秒内就绪";
                             killChild();
                             return new Object[]{"not_ready", -1};
                         }
@@ -6018,6 +6024,19 @@ public class kisama {
                 }
                 killChild();
                 return new Object[]{"stop", 0};
+            }
+
+            /**
+             * 切换窗口内失败时写进 .last.reason 的文案 (go / py / js 的同名实现): 拉起即败带 OS 错误原文、未就绪写超时秒数、
+             * 普通退出写退出码。控制端只能读到协议文件, 管理器 stderr 在容器平台上通常拿不到 —— 此前拉起失败与就绪超时
+             * 共用一句"未能在 N 秒内稳定运行", 与事实不符。JVM 看不到信号 (Process.exitValue 对信号致死只给 128+信号号),
+             * 故不区分信号致死。
+             */
+            private String switchFailReason(int code, String detail) {
+                if (detail != null) {
+                    return "新版本" + detail;
+                }
+                return "新版本启动后退出 (code=" + code + ")";
             }
 
             private void killChild() {
@@ -13617,7 +13636,9 @@ public class kisama {
                 pos += tokenLen;
             }
             if (type == 3) {
-                return new Object[]{Long.valueOf(version), Integer.valueOf(type), dcid, scid, token,
+                // RFC 9000 17.2.5: Retry 的 token 在 SCID 之后、末尾 16 字节 integrity tag 之前
+                byte[] retryToken = java.util.Arrays.copyOfRange(packet, pos, packet.length - 16);
+                return new Object[]{Long.valueOf(version), Integer.valueOf(type), dcid, scid, retryToken,
                         Integer.valueOf(0), Integer.valueOf(0), Boolean.TRUE};
             }
             long[] lf = quicReadVarint(packet, pos);
@@ -13631,7 +13652,9 @@ public class kisama {
         private void _handleRetry(byte[] scid, byte[] token) {
             peerToken = token.clone();
             peerCid = scid.clone();
-            pnSend[QUIC_EPOCH_INITIAL] = 0;
+            // RFC 9001 5.2: Retry 后 Initial 密钥必须用服务端选的 CID (Retry 的 SCID = 新 DCID) 重新派生
+            keys[QUIC_EPOCH_INITIAL] = quicInitialKeys(peerCid, true);
+            // RFC 9000 17.2.5.3: 收到 Retry 后包号不得归零 (服务端可据此中止连接)
             inFlight[QUIC_EPOCH_INITIAL].clear();
             cryptoSend[QUIC_EPOCH_INITIAL].lossAll();
             initialSent = 0;

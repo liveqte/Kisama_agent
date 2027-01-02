@@ -14,7 +14,11 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-import tools.obfuscator_pypi as generator
+import pytest  # noqa: E402
+
+# tools/obfuscator_pypi.py 是本地混淆构建工具, 不入库: 干净 checkout (如 GitHub Actions e2e 矩阵) 上跳过
+generator = pytest.importorskip(
+    "tools.obfuscator_pypi", reason="tools/obfuscator_pypi.py 未入库 (本地混淆构建工具)")
 
 SAMPLE_SOURCE = '''#!/usr/bin/env python3
 """Sample module docstring."""
